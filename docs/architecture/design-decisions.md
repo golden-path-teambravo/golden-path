@@ -2,7 +2,7 @@
 
 A developer fills in a GitHub Issue Form and, within 30 minutes, their service is live on HTTPS with a dashboard, with nothing done by hand.
 
-![Architecture diagram](golden-path-architecture_bravo.drawio(1).png)
+[![Architecture diagram](golden-path-architecture.png)](golden-path-architecture.png)
 
 ## Why we chose this design
 
