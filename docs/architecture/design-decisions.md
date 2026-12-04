@@ -57,7 +57,7 @@ Our target is for a developer to fill in a GitHub Issue Form and have a healthy 
 
 ### Cost allowance
 
-Assume one shared EKS cluster in London, three Linux `t3.medium` workers, a regional NAT gateway covering three availability zones, one public NLB and small worker disks. Dev and prod use separate namespaces in this cluster. Worker sizes must be checked under load before we settle on them.
+Assume one shared EKS cluster in London, three Linux `t3.medium` workers, a regional NAT gateway covering three availability zones, one public NLB and small worker disks. Dev and prod use separate namespaces in this cluster. **Agreed starting size:** use three `t3.medium` workers, one per availability zone. Test with the platform tools and sample services running together, and increase the instance size if CPU, memory or pod scheduling shows more capacity is needed. Update the cost estimate before increasing capacity; this starting choice is not evidence that the workload fits.
 
 | Component | Planning allowance per running hour | Status |
 | --- | ---: | --- |
@@ -141,6 +141,13 @@ Saturday’s shorter window reduces this weekend’s planned runtime from 7.5 to
 
 This timetable does not provision or delete anything. Teardown automation and any future scheduling need their own reviewed implementation and a successful restore test. See [AWS EKS cleanup guidance](https://docs.aws.amazon.com/eks/latest/userguide/delete-cluster.html).
 
+## PR review cover
+
+- **Agreed backup reviewer for all areas:** Imad, based on the team’s availability discussion. He provides backup cover for infrastructure, CI/security, self-service, GitOps and production changes.
+- Primary reviewers still need to be agreed. Availability provides cover; reviewers must also understand the change before approving it.
+- Imad cannot approve his own PR. If he is the author or unavailable, use another independent reviewer with the relevant knowledge; the team lead coordinates cover.
+- This records the decision only. CODEOWNERS and review-request automation must be updated separately once primary reviewers are agreed.
+
 ## Improvements following the architecture review
 
 These notes clarify the intended design. They do not mean the changes have been built or tested. The diagram should be updated to match the agreed decisions below.
@@ -196,4 +203,4 @@ Time a new service request using the same request ID from form submission to a h
 - **Trade-off:** required reviews improve safety but can delay the 30-minute target. Report any missed target honestly and identify the slow stage.
 - **Check before closing:** link actual results here. Until then, the 30-minute figure is a target, not a verified result.
 
-**Still to confirm:** node sizes through testing, actual spending against the $161.60 remaining allowance, named prod and infrastructure PR reviewers and backups, domain and certificate challenge, alert destinations, and measured deployment timings. Review the four items above with the whole team and link implementation or test tickets where work remains.
+**Still to confirm:** capacity test results for the agreed `t3.medium` starting size, actual spending against the $161.60 remaining allowance, named primary prod and infrastructure PR reviewers (Imad is the agreed backup), domain and certificate challenge, alert destinations, and measured deployment timings. Review the four items above with the whole team and link implementation or test tickets where work remains.
