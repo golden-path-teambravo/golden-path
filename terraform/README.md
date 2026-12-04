@@ -19,7 +19,7 @@ managed independently of the Terraform state bucket.
 | Tool | Version |
 |---|---|
 | AWS CLI | 2.32.0 or later |
-| Terraform CLI | 1.16.2 (agreed team and CI version) |
+| Terraform CLI | 1.16.2 (pinned in the repository and CI; team confirmation pending) |
 | Terraform CLI constraint | >= 1.15.0, < 2.0.0 |
 | AWS provider | 6.74.0 |
 | AWS provider constraint | >= 6.23.0, < 7.0 |
@@ -72,7 +72,8 @@ testing and must be removed once testing is complete.
 |---|---|
 | Project | Linkly |
 | AWS account ID | 264724983119 |
-| AWS region | eu-north-1 |
+| Platform deployment region | eu-west-2 (London) |
+| Existing state bucket region | eu-north-1 (Stockholm) |
 | CLI profile | linkly |
 | State bucket | linkly-tfstate-264724983119-eu-north-1 |
 | Bootstrap state key | bootstrap/terraform.tfstate |
@@ -109,7 +110,7 @@ AWS project identity and temporary credentials.
 
 ```powershell
 aws --version
-aws configure set region eu-north-1 --profile linkly
+aws configure set region eu-west-2 --profile linkly
 aws login --profile linkly
 $env:AWS_PROFILE = "linkly"
 aws sts get-caller-identity
@@ -120,7 +121,7 @@ terraform version
 
 ```bash
 aws --version
-aws configure set region eu-north-1 --profile linkly
+aws configure set region eu-west-2 --profile linkly
 aws login --profile linkly
 export AWS_PROFILE=linkly
 aws sts get-caller-identity
@@ -159,8 +160,22 @@ These decisions support the requirements of the Golden Path
 project while minimising unnecessary infrastructure and
 operational overhead.
 
-The implementation uses eu-north-1 (Stockholm), in accordance
-with the team's agreed AWS region.
+The agreed platform deployment region is eu-west-2 (London).
+The platform AWS provider uses London. The existing Terraform
+state bucket and both S3 backend blocks remain in eu-north-1
+(Stockholm), where the bucket was originally created.
+
+The backend region locates the state bucket; the provider region
+controls where platform resources are deployed. They do not
+have to match. The bootstrap provider remains in Stockholm to
+manage the existing bucket. Commands that inspect the bucket
+must use `--region eu-north-1` where an explicit region is needed.
+
+Do not rename or recreate the bucket just to match London, and
+do not change the backend region without a reviewed state
+migration. Any later bucket move is separate work. Before adding
+platform AWS resources, review a plan for existing resources
+that might be affected by the provider-region change.
 
 ## One-time S3 backend bootstrap
 
@@ -747,8 +762,15 @@ authenticated team members to demonstrate access to the
 same Terraform state and verify that concurrent Terraform
 operations are prevented by state locking.
 
-As agreed by the team, the two-person acceptance test
-will be performed after merging.
+Complete the two-person acceptance test on the PR branch before
+approval and merging. Record the evidence, clean up the temporary
+resource, and rerun CI after pushing the cleanup commit.
+
+The test is still pending unless evidence is linked below or in
+the PR. A passing CI validation does not prove AWS access or
+concurrent state locking. The current CI sets `TF_INPUT=false`;
+the interactive manual test below must run with interactive input
+enabled (`TF_INPUT=true` or unset) so Tester A can hold the prompt.
 
 A temporary Terraform resource is used for testing:
 
