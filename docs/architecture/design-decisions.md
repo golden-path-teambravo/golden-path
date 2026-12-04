@@ -145,7 +145,7 @@ This timetable does not provision or delete anything. Teardown automation and an
 
 - **Agreed backup reviewer for all areas:** Imad, based on the team’s availability discussion. He provides backup cover for infrastructure, CI/security, self-service, GitOps and production changes.
 - Primary reviewers still need to be agreed. Availability provides cover; reviewers must also understand the change before approving it.
-- Imad cannot approve his own PR. If he is the author or unavailable, use another independent reviewer with the relevant knowledge; the team lead coordinates cover.
+- **Reviewer for Imad’s PRs:** Eid Abokor (team lead). Imad cannot approve his own PR. If Eid is also a co-author or unavailable, arrange another independent reviewer with the relevant knowledge before merging.
 - This records the decision only. CODEOWNERS and review-request automation must be updated separately once primary reviewers are agreed.
 
 ## Improvements following the architecture review
