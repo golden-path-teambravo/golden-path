@@ -1,0 +1,194 @@
+# Independent Terraform plan permissions boundary
+data "aws_iam_policy_document" "plan_boundary" {
+  source_policy_documents = [
+    data.aws_iam_policy_document.state_access.json
+  ]
+
+  statement {
+    sid    = "ReadInfrastructure"
+    effect = "Allow"
+
+    actions = [
+      "ec2:Describe*",
+      "eks:Describe*",
+      "eks:List*",
+      "iam:GetRole",
+      "iam:ListAttachedRolePolicies",
+      "iam:ListRolePolicies",
+      "iam:GetPolicy",
+      "iam:GetPolicyVersion",
+      "iam:GetRolePolicy"
+    ]
+
+    resources = ["*"]
+  }
+}
+
+resource "aws_iam_policy" "plan_boundary" {
+  name        = "${var.project_name}-plan-boundary"
+  description = "Maximum permissions for Terraform planning"
+  policy      = data.aws_iam_policy_document.plan_boundary.json
+
+  tags = var.tags
+}
+
+# Independent Terraform apply permissions boundary
+data "aws_iam_policy_document" "foundation_boundary" {
+  source_policy_documents = [
+    data.aws_iam_policy_document.plan_boundary.json,
+    data.aws_iam_policy_document.state_write.json
+  ]
+
+  statement {
+    sid    = "ManageNetworking"
+    effect = "Allow"
+
+    actions = [
+      "ec2:CreateVpc",
+      "ec2:DeleteVpc",
+      "ec2:ModifyVpcAttribute",
+      "ec2:CreateSubnet",
+      "ec2:DeleteSubnet",
+      "ec2:ModifySubnetAttribute",
+      "ec2:CreateInternetGateway",
+      "ec2:DeleteInternetGateway",
+      "ec2:AttachInternetGateway",
+      "ec2:DetachInternetGateway",
+      "ec2:CreateNatGateway",
+      "ec2:DeleteNatGateway",
+      "ec2:AllocateAddress",
+      "ec2:ReleaseAddress",
+      "ec2:CreateRouteTable",
+      "ec2:DeleteRouteTable",
+      "ec2:AssociateRouteTable",
+      "ec2:DisassociateRouteTable",
+      "ec2:CreateRoute",
+      "ec2:DeleteRoute",
+      "ec2:ReplaceRoute",
+      "ec2:CreateTags",
+      "ec2:DeleteTags"
+    ]
+
+    resources = ["*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestedRegion"
+      values   = [var.aws_region]
+    }
+  }
+
+  statement {
+    sid    = "ManageEKS"
+    effect = "Allow"
+
+    actions = [
+      "eks:CreateCluster",
+      "eks:DeleteCluster",
+      "eks:UpdateClusterConfig",
+      "eks:UpdateClusterVersion",
+      "eks:CreateNodegroup",
+      "eks:DeleteNodegroup",
+      "eks:UpdateNodegroupConfig",
+      "eks:UpdateNodegroupVersion",
+      "eks:CreateAddon",
+      "eks:UpdateAddon",
+      "eks:DeleteAddon",
+      "eks:CreatePodIdentityAssociation",
+      "eks:UpdatePodIdentityAssociation",
+      "eks:DeletePodIdentityAssociation",
+      "eks:TagResource",
+      "eks:UntagResource"
+    ]
+
+    resources = ["*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestedRegion"
+      values   = [var.aws_region]
+    }
+  }
+
+  statement {
+    sid     = "PassApprovedRoles"
+    effect  = "Allow"
+    actions = ["iam:PassRole"]
+
+    resources = [
+      aws_iam_role.eks_cluster.arn,
+      aws_iam_role.eks_node.arn,
+      aws_iam_role.vpc_cni.arn
+    ]
+
+    condition {
+      test     = "StringEquals"
+      variable = "iam:PassedToService"
+      values   = ["eks.amazonaws.com"]
+    }
+  }
+
+  statement {
+    sid     = "CreateEKSServiceLinkedRoles"
+    effect  = "Allow"
+    actions = ["iam:CreateServiceLinkedRole"]
+
+    resources = ["*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "iam:AWSServiceName"
+
+      values = [
+        "eks.amazonaws.com",
+        "eks-nodegroup.amazonaws.com"
+      ]
+    }
+  }
+
+  statement {
+    sid    = "DenyIAMEscalation"
+    effect = "Deny"
+
+    actions = [
+      "iam:CreateUser",
+      "iam:CreateAccessKey",
+      "iam:CreateRole",
+      "iam:DeleteRole",
+      "iam:AttachRolePolicy",
+      "iam:DetachRolePolicy",
+      "iam:PutRolePolicy",
+      "iam:DeleteRolePolicy",
+      "iam:UpdateAssumeRolePolicy",
+      "iam:CreatePolicy",
+      "iam:DeletePolicy",
+      "iam:CreatePolicyVersion",
+      "iam:DeletePolicyVersion",
+      "iam:SetDefaultPolicyVersion",
+      "iam:PutRolePermissionsBoundary",
+      "iam:DeleteRolePermissionsBoundary"
+    ]
+
+    resources = ["*"]
+  }
+
+  statement {
+    sid     = "DenyUnapprovedPassRole"
+    effect  = "Deny"
+    actions = ["iam:PassRole"]
+
+    not_resources = [
+      aws_iam_role.eks_cluster.arn,
+      aws_iam_role.eks_node.arn,
+      aws_iam_role.vpc_cni.arn
+    ]
+  }
+}
+
+resource "aws_iam_policy" "foundation_boundary" {
+  name        = "${var.project_name}-foundation-boundary"
+  description = "Security guardrails for foundation automation"
+  policy      = data.aws_iam_policy_document.foundation_boundary.json
+
+  tags = var.tags
+}

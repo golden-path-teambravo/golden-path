@@ -17,3 +17,25 @@ variable "tags" {
     error_message = "Tags must contain non-empty team, service, environment and cost-centre values."
   }
 }
+
+# GitHub Actions configuration
+variable "github_repository" {
+  description = "GitHub repository authorised to access AWS"
+  type        = string
+}
+
+# Terraform remote state configuration
+variable "state_bucket_name" {
+  description = "S3 bucket storing Terraform remote state"
+  type        = string
+}
+
+variable "platform_state_key" {
+  description = "S3 object key for platform Terraform state"
+  type        = string
+}
+
+variable "aws_region" {
+  description = "Approved AWS deployment region"
+  type        = string
+}
