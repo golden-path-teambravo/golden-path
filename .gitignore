@@ -1,7 +1,8 @@
+
 # Terraform working directories
 .terraform/
 
-# Terraform state files
+# Terraform state files and backups
 *.tfstate
 *.tfstate.*
 .terraform.tfstate.lock.info
@@ -14,7 +15,7 @@
 *.tfplan
 tfplan
 
-# Crash logs
+# Terraform crash logs
 crash.log
 crash.*.log
 
@@ -22,3 +23,16 @@ crash.*.log
 .env
 .env.*
 *.pem
+
+# Temporary bootstrap backend configuration
+backend.tf.disabled
+
+# Local Terraform overrides
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Terraform CLI configuration
+.terraformrc
+terraform.rc
