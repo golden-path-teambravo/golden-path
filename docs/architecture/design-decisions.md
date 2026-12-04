@@ -98,9 +98,9 @@ Sources: [EKS pricing](https://aws.amazon.com/eks/pricing/), [EC2 pricing](https
 | Marwa | 17:00–20:00 | Available; exact times to confirm | Available; exact times to confirm | Weekday setup before the team joins, then joint testing |
 | Imad | 09:00–15:00 and 17:00–21:00 | Anytime | Anytime | Daytime preparation, evening testing and cleanup |
 | Feras | After 17:00 until 02:00 the next day | Anytime | Anytime | Evening testing and cleanup; earlier availability next week is not yet scheduled |
-| Rowaida | From 10:00; finishing time not stated | From 12:00; finishing time not stated | 19:00–20:00 | Daytime preparation, Saturday testing and the Sunday joint test |
+| Rowaida | From 10:00 | From 12:00 | 19:00–20:00 | Daytime preparation, Saturday testing and the Sunday joint test |
 
-**Wider availability:** Imad has explicit daytime and evening windows; Feras has the latest stated weekday finish; Rowaida has broad weekday availability but needs to confirm her finishing time. Eid and Marwa have narrower weekday windows. Use this to arrange handovers, not to assume people with wider availability should take more work. Confirm each person's actual weekly capacity at stand-up.
+**Wider availability:** Imad has explicit daytime and evening windows; Feras has the latest stated weekday finish; Rowaida is available from 10:00 on weekdays and from 12:00 on Saturdays. Eid and Marwa have narrower weekday windows. Use this to arrange handovers, not to assume people with wider availability should take more work. Confirm each person's actual weekly capacity at stand-up.
 
 ### Proposed weekly testing windows
 
@@ -111,8 +111,8 @@ Sources: [EKS pricing](https://aws.amazon.com/eks/pricing/), [EC2 pricing](https
 | Sunday | 18:00–19:00 | 19:00–20:00 | 20:00–20:30 | 2.5 hours |
 | **Maximum if every window is used** | | | | **22.5 hours/week** |
 
-- **Weekday team overlap:** 18:00–20:00, subject to Rowaida confirming her finishing time. End new tests at 19:30 so Marwa can join cleanup before 20:00.
-- **Saturday overlap:** from 12:00, subject to Marwa confirming her weekend hours and Rowaida's finishing time.
+- **Weekday team overlap:** 18:00–20:00. End new tests at 19:30 so Marwa can join cleanup before 20:00.
+- **Saturday overlap:** from 12:00, subject to Marwa confirming her weekend hours.
 - **Sunday overlap:** 19:00–20:00 fits Rowaida's stated window; confirm Marwa's weekend hours. Other available implementers handle setup beforehand and cleanup afterwards.
 - **Suggested weekday setup pool:** Marwa, Imad, Feras or Rowaida, after confirming they can attend. Choose one operator and one backup for each used session; do not assign them automatically from availability.
 - **Cleanup cover:** select an operator and backup who can stay until the end of that day's window. Sunday cleanup must not depend on Rowaida being available after 20:00.
