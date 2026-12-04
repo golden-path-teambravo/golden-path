@@ -51,6 +51,85 @@ Our target is for a developer to fill in a GitHub Issue Form and have a healthy 
 | Region | London, Stockholm | London (`eu-west-2`) | Code, diagram and cost estimates must use the same region |
 | Outgoing internet | Zonal NAT, regional NAT | Regional NAT gateway + teardown | NAT hours are charged for each configured AZ, plus usage |
 
+## Budget and shared AWS testing timetable
+
+**Planning date: 4 December 2026.** This is a proposed timetable based on the availability shared on 3 December. All times are UK time (GMT during this project). Confirm the rota at stand-up; availability does not assign someone work or guarantee attendance.
+
+### Cost allowance
+
+Assume one shared EKS cluster in London, three Linux `t3.medium` workers, a regional NAT gateway covering three availability zones, one public NLB and small worker disks. Dev and prod use separate namespaces in this cluster. Worker sizes must be checked under load before we settle on them.
+
+| Component | Planning allowance per running hour | Status |
+| --- | ---: | --- |
+| EKS control plane, standard Kubernetes support | $0.10 | Published cluster fee; avoid extended-support pricing |
+| Three EC2 workers | $0.18 | Rounded allowance; confirm the London instance rate and sizing |
+| Regional NAT across three configured AZs | $0.15 | London planning rate of $0.05 per AZ-hour; confirm in saved estimate |
+| One NLB, before traffic charges | $0.04 | Rounded allowance; confirm London pricing |
+| Public IPv4 addresses | $0.03 | Assumes six addresses at $0.005 each/hour; verify actual count |
+| Small worker disks | $0.01 | Rounded allowance; confirm disk sizes and retained monitoring storage |
+| **Base total** | **$0.51/hour** | **Estimate, not a spending cap or an account bill** |
+
+The earlier research supports a planning estimate, not a guaranteed quote. Save an AWS Pricing Calculator estimate for London before deployment. Confirm NAT, EC2, NLB, storage and address counts against Terraform, then compare the first test session with actual billing. Recalculate if the configuration changes.
+
+Extra costs include NAT data processing, load-balancer traffic, cross-zone/internet transfer, logs, retained volumes and snapshots, ECR/S3 storage and requests, DNS/domain registration, secrets, CPU-credit surcharges and applicable taxes. Resources retained between sessions still cost money. Do not subtract credits or assume free-tier coverage until eligibility and remaining balance are confirmed in the account.
+
+| Scenario over four weeks | Shared AWS hours | Estimated base cost |
+| --- | ---: | ---: |
+| Leave the platform running continuously | 672 | $342.72 |
+| Use every proposed window below | 90 | $45.90 |
+| Proposed windows plus 30 hours for overruns/retests | 120 | $61.20 |
+| Initial maximum planned runtime, including all setup and cleanup | 160 | $81.60 |
+
+These are four-week comparisons, not a claim that the remaining project has four full weeks left. Count actual hours from the billing start date. Several people using one cluster at once do not multiply its running hours; additional clusters or resources do add cost.
+
+- **Initial $200 allocation:** $100 for planned runtime, $50 for other usage and retained resources, and $50 held as a reserve. Review remaining money and hours weekly rather than treating the runtime allowance as permission to spend it all.
+- **Existing payment:** Eid reported $38.40 for GitHub. Track it separately. Confirm whether the $200 is AWS-only or covers all project expenses; if it includes this payment, only $161.60 remains before any AWS charges and the allocation above must be reduced.
+- **Budget notifications:** propose actual-spend alerts at $50, $100 and $150, plus a forecast alert against the agreed AWS budget. Send them to Eid and an agreed backup. Review cumulative project spend even if the project crosses a monthly billing boundary.
+- **Daily check:** the session operator records runtime, retained resources, actual charges and remaining budget in the shared cost tracker. Budget notifications can be delayed and do not stop ordinary AWS spending.
+- **S3 access:** use an S3 gateway endpoint where suitable to avoid sending S3 traffic through NAT. Gateway endpoints have no additional endpoint charge; interface endpoints have different pricing and need a separate cost check.
+
+Sources: [EKS pricing](https://aws.amazon.com/eks/pricing/), [EC2 pricing](https://aws.amazon.com/ec2/pricing/on-demand/), [VPC and NAT pricing](https://aws.amazon.com/vpc/pricing/), [NLB pricing](https://aws.amazon.com/elasticloadbalancing/pricing/), [EBS pricing](https://aws.amazon.com/ebs/pricing/), [gateway endpoints](https://docs.aws.amazon.com/vpc/latest/privatelink/gateway-endpoints.html) and [AWS Budgets guidance](https://docs.aws.amazon.com/cost-management/latest/userguide/budgets-managing-costs.html).
+
+### Team availability
+
+| Person | Weekdays | Saturday | Sunday | Where their availability helps |
+| --- | --- | --- | --- | --- |
+| Eid | After 18:00 | Anytime | Anytime | Evening decisions, reviews and coordination; not the default infrastructure operator |
+| Marwa | 17:00–20:00 | Available; exact times to confirm | Available; exact times to confirm | Weekday setup before the team joins, then joint testing |
+| Imad (IA) | 09:00–15:00 and 17:00–21:00 | Anytime | Anytime | Daytime preparation, evening testing and cleanup |
+| Feras | After 17:00 until 02:00 the next day | Anytime | Anytime | Evening testing and cleanup; earlier availability next week is not yet scheduled |
+| Rowaida | From 10:00; finishing time not stated | From 12:00; finishing time not stated | 19:00–20:00 | Daytime preparation, Saturday testing and the Sunday joint test |
+
+**Wider availability:** Imad has explicit daytime and evening windows; Feras has the latest stated weekday finish; Rowaida has broad weekday availability but needs to confirm her finishing time. Eid and Marwa have narrower weekday windows. Use this to arrange handovers, not to assume people with wider availability should take more work. Confirm each person's actual weekly capacity at stand-up.
+
+### Proposed weekly testing windows
+
+| Day | Spin-up and readiness checks | Joint testing | Cleanup and verification | Total AWS window |
+| --- | --- | --- | --- | ---: |
+| Monday–Friday, only when tests are ready | 17:00–18:00 | 18:00–19:30 | 19:30–20:00 | 3 hours/day; 15 hours/week |
+| Saturday | 12:00–13:00 | 13:00–16:00 | 16:00–17:00 | 5 hours |
+| Sunday | 18:00–19:00 | 19:00–20:00 | 20:00–20:30 | 2.5 hours |
+| **Maximum if every window is used** | | | | **22.5 hours/week** |
+
+- **Weekday team overlap:** 18:00–20:00, subject to Rowaida confirming her finishing time. End new tests at 19:30 so Marwa can join cleanup before 20:00.
+- **Saturday overlap:** from 12:00, subject to Marwa confirming her weekend hours and Rowaida's finishing time.
+- **Sunday overlap:** 19:00–20:00 fits Rowaida's stated window; confirm Marwa's weekend hours. Other available implementers handle setup beforehand and cleanup afterwards.
+- **Suggested weekday setup pool:** Marwa, Imad, Feras or Rowaida, after confirming they can attend. Choose one operator and one backup for each used session; do not assign them automatically from availability.
+- **Cleanup cover:** select an operator and backup who can stay until the end of that day's window. Sunday cleanup must not depend on Rowaida being available after 20:00.
+- **No automatic deployments:** these are bookable windows, not a configured scheduler. Skip unused windows. Do local work, PR reviews, Terraform validation and Helm rendering without a running cluster where possible.
+- **Readiness and overruns:** provision times are allowances, not measured guarantees. If setup takes longer, shorten testing or record an agreed extension against the 30-hour retest buffer. Do not leave infrastructure running unattended because a test ran late.
+
+### Session checklist and cleanup ownership
+
+1. Before spin-up, post the test goal, operator, backup and planned end time in the team thread. Check remaining budget, existing resources and that the required code and reviews are ready.
+2. Start the runtime record when the first billable resource is created. Confirm the cluster and required add-ons are healthy before timing the self-service deployment target; still count setup time in AWS costs.
+3. Run the agreed tests and capture evidence. Use small test data and short monitoring retention. No extra environment or load balancer without updating the cost estimate.
+4. Stop new tests at the cleanup time. Remove Kubernetes resources that create load balancers while the controllers still work, then follow the reviewed Terraform teardown procedure for the temporary stack. Keep the Terraform backend and explicitly agreed persistent resources separate from teardown.
+5. Verify the EKS cluster, workers, NAT and NLB are deleted, and check for leftover public IPs, EBS volumes and snapshots. Retain only named resources with an owner and a cost allowance. Allow for controller cleanup and billed partial hours; cleanup is complete when resources are gone, not when the command starts.
+6. Post the finish time, resources retained, any cleanup failure and test results. If cleanup fails, the operator stays responsible and hands over explicitly to the backup; do not silently leave it overnight. Check billing again the following day because charges can appear later.
+
+This timetable does not provision or delete anything. Teardown automation and any future scheduling need their own reviewed implementation and a successful restore test. See [AWS EKS cleanup guidance](https://docs.aws.amazon.com/eks/latest/userguide/delete-cluster.html).
+
 ## Improvements following the architecture review
 
 These notes clarify the intended design. They do not mean the changes have been built or tested. The diagram should be updated to match the agreed decisions below.
