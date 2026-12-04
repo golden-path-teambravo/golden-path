@@ -96,7 +96,7 @@ Sources: [EKS pricing](https://aws.amazon.com/eks/pricing/), [EC2 pricing](https
 | --- | --- | --- | --- | --- |
 | Eid | After 18:00 | Anytime | Anytime | Evening decisions, reviews and coordination; not the default infrastructure operator |
 | Marwa | 17:00–20:00 | Available; exact times to confirm | Available; exact times to confirm | Weekday setup before the team joins, then joint testing |
-| Imad (IA) | 09:00–15:00 and 17:00–21:00 | Anytime | Anytime | Daytime preparation, evening testing and cleanup |
+| Imad | 09:00–15:00 and 17:00–21:00 | Anytime | Anytime | Daytime preparation, evening testing and cleanup |
 | Feras | After 17:00 until 02:00 the next day | Anytime | Anytime | Evening testing and cleanup; earlier availability next week is not yet scheduled |
 | Rowaida | From 10:00; finishing time not stated | From 12:00; finishing time not stated | 19:00–20:00 | Daytime preparation, Saturday testing and the Sunday joint test |
 
