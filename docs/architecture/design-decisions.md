@@ -9,7 +9,7 @@ Our target is for a developer to fill in a GitHub Issue Form and have a healthy 
 - **Git is the only way in:** every change is a reviewed PR with a record of who asked and who approved (Amara).
 - **Two repos:** Platform holds how we build (code, templates, workflows, Terraform); GitOps holds what runs (Helm chart, ApplicationSets, values, digests).
 - **One cluster, one Helm chart:** every service looks the same (Jas), no Kubernetes YAML for developers (Priya), workers can turn ingress off (Tom).
-- **Safe and cheap:** OIDC, Pod Identity, a permissions boundary, one NAT, tags and teardown keep us inside $200 (Dan).
+- **Access and budget controls:** OIDC, Pod Identity and a permissions boundary limit access. Tags, cost tracking and teardown help us manage the $200 budget (Dan); the full cost still needs checking.
 
 ## How it works
 
@@ -48,19 +48,22 @@ Our target is for a developer to fill in a GitHub Issue Form and have a healthy 
 | AWS access | Keys, IRSA, Pod Identity | Pod Identity + PR | Review adds time |
 | Pipelines | Per service, reusable | Reusable + OIDC | Bad release hits all |
 | Ingress | LB per service, ALB | NLB + Traefik | Shared failure point |
-| Cost | NAT per AZ, one NAT | One zonal NAT gateway + teardown | Outgoing access depends on one AZ |
+| Region | London, Stockholm | London (`eu-west-2`) | Code, diagram and cost estimates must use the same region |
+| Outgoing internet | Zonal NAT, regional NAT | Regional NAT gateway + teardown | NAT hours are charged for each configured AZ, plus usage |
 
 ## Improvements following the architecture review
 
 These notes clarify the intended design. They do not mean the changes have been built or tested. The diagram should be updated to match the agreed decisions below.
 
-### NAT: make the label match the design
+### Region and NAT: London with a regional NAT gateway
 
-- **Current design choice:** one zonal NAT gateway in one public subnet. Private subnets use it for outgoing internet access.
-- **Why:** sharing one gateway reduces the running cost compared with a gateway in each availability zone.
-- **Trade-off:** if its availability zone fails, private workloads in the other zones also lose this outgoing route. Cross-zone traffic and NAT data processing can add cost.
-- **Diagram improvement:** replace the ambiguous `NAT GW (regional)` label with `NAT gateway — single AZ` if Terraform follows this design.
-- **Check before closing:** confirm the Terraform gateway type, routes and cost estimate. If the team chooses a Regional NAT Gateway instead, review its pricing and behaviour and update this decision and the diagram together.
+- **Agreed region:** London (`eu-west-2`), using `eu-west-2a`, `eu-west-2b` and `eu-west-2c` in the diagram.
+- **Agreed NAT choice:** a Regional NAT Gateway provides outgoing internet access for private workloads across the availability zones. In automatic mode, AWS manages its availability-zone expansion as workloads require it.
+- **Why:** the team manages one regional gateway rather than separate zonal gateways, and outgoing access can operate across multiple zones.
+- **Trade-off:** one regional gateway does not mean one flat gateway charge. AWS charges gateway hours for each configured availability zone, plus data processing and other applicable charges. Check the full running cost against $200 before deployment.
+- **Diagram:** keep the London labels and `Regional NAT gateway`. Its zone coverage must match the deployed configuration; automatic expansion can take up to 60 minutes.
+- **Check before closing:** confirm Terraform creates the regional gateway and the correct routes. Align deployment settings and cost estimates with London. The remote-state PR currently uses Stockholm; handle any backend-region change separately, with a reviewed migration if state already exists.
+- **References:** [AWS Regional NAT Gateway documentation](https://docs.aws.amazon.com/vpc/latest/userguide/nat-gateways-regional.html) and [AWS VPC pricing](https://aws.amazon.com/vpc/pricing/).
 
 ### Alerts: show how a notification reaches the team
 
@@ -79,7 +82,7 @@ These notes clarify the intended design. They do not mean the changes have been 
 - **Why:** two repositories separate build/platform code from deployment settings without creating a new repository for every small service.
 - **Trade-off:** service folders share repository access and workflows. CODEOWNERS helps route reviews but does not provide folder-level read isolation; workflows must select the right service.
 - **Diagram improvement:** replace `Service repos — one per service` with `Service folders in golden-path`; keep the app-build and GitOps flows visible.
-- **Check before closing:** confirm this approach with the whole team. A move to separate service repositories is a design change that must update the form, workflows, these notes and the diagram together.
+- **Agreed approach:** keep these two repositories, with service folders in `golden-path`. Update the diagram's service-repository box and the form description to match. A future move to separate service repositories would require a design change.
 
 ### Deployment timings: record measurements, not guesses
 
