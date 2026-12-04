@@ -9,7 +9,7 @@ Our target is for a developer to fill in a GitHub Issue Form and have a healthy 
 - **Git is the only way in:** every change is a reviewed PR with a record of who asked and who approved (Amara).
 - **Two platform repos, plus service repos:** `golden-path` holds templates, reusable workflows and Terraform; `golden-path-gitops` holds the shared Helm chart, ApplicationSets, values and image digests. Each application has its own repository for code, tests, Dockerfile and a workflow that calls the shared CI workflow.
 - **One cluster, one Helm chart:** every service looks the same (Jas), no Kubernetes YAML for developers (Priya), workers can turn ingress off (Tom).
-- **Access and budget controls:** OIDC, Pod Identity and a permissions boundary limit access. Tags, cost tracking and teardown help us manage the $200 budget (Dan); the full cost still needs checking.
+- **Access and budget controls:** OIDC, Pod Identity and a permissions boundary limit access. Tags, cost tracking and teardown help us manage the $200 budget (Dan); pricing is recorded below, and actual spending will be checked during testing.
 
 ## How it works
 
@@ -69,7 +69,7 @@ Assume one shared EKS cluster in London, three Linux `t3.medium` workers, a regi
 | Small worker disks | $0.01 | Rounded allowance; confirm disk sizes and retained monitoring storage |
 | **Base total** | **$0.51/hour** | **Estimate, not a spending cap or an account bill** |
 
-The earlier research supports a planning estimate, not a guaranteed quote. Save an AWS Pricing Calculator estimate for London before deployment. Confirm NAT, EC2, NLB, storage and address counts against Terraform, then compare the first test session with actual billing. Recalculate if the configuration changes.
+**Pricing status:** Eid confirmed the pricing review is complete and recorded in these design notes. The figures remain estimates rather than guaranteed charges; rows labelled as rounded allowances should still be treated as allowances. During implementation, check the deployed resource counts against this plan and compare actual billing after the first test session. Recalculate if the configuration changes.
 
 Extra costs include NAT data processing, load-balancer traffic, cross-zone/internet transfer, logs, retained volumes and snapshots, ECR/S3 storage and requests, DNS/domain registration, secrets, CPU-credit surcharges and applicable taxes. Resources retained between sessions still cost money. Do not subtract credits or assume free-tier coverage until eligibility and remaining balance are confirmed in the account.
 
@@ -82,9 +82,9 @@ Extra costs include NAT data processing, load-balancer traffic, cross-zone/inter
 
 These are four-week comparisons, not a claim that the remaining project has four full weeks left. Count actual hours from the billing start date. Several people using one cluster at once do not multiply its running hours; additional clusters or resources do add cost.
 
-- **Initial $200 allocation:** $100 for planned runtime, $50 for other usage and retained resources, and $50 held as a reserve. Review remaining money and hours weekly rather than treating the runtime allowance as permission to spend it all.
-- **Existing payment:** Eid reported $38.40 for GitHub. Track it separately. Confirm whether the $200 is AWS-only or covers all project expenses; if it includes this payment, only $161.60 remains before any AWS charges and the allocation above must be reduced.
-- **Budget notifications:** propose actual-spend alerts at $50, $100 and $150, plus a forecast alert against the agreed AWS budget. Send them to Eid and an agreed backup. Review cumulative project spend even if the project crosses a monthly billing boundary.
+- **Confirmed total project budget:** $200, including GitHub. Proposed allocation of the remaining AWS budget: $85 for planned runtime, $36.60 for other usage and retained resources, and $40 held as a reserve. These allocations total $161.60. Review remaining money and hours weekly rather than treating the runtime allowance as permission to spend it all.
+- **Confirmed payment:** GitHub cost $38.40 and is included in the $200 project budget. This leaves **$161.60 before AWS charges and any further project expenses**. Record GitHub as a separate expense line without adding it to the AWS bill; subtract actual AWS charges from the remaining amount as they appear. Include any future GitHub renewal within the same total budget.
+- **Budget notifications:** propose AWS actual-spend alerts at $50, $100 and $140, plus a forecast alert against the $161.60 remaining AWS allowance. Reduce the allowance if further project expenses occur. Send them to Eid and an agreed backup. Review cumulative project spend even if the project crosses a monthly billing boundary.
 - **Daily check:** the session operator records runtime, retained resources, actual charges and remaining budget in the shared cost tracker. Budget notifications can be delayed and do not stop ordinary AWS spending.
 - **S3 access:** use an S3 gateway endpoint where suitable to avoid sending S3 traffic through NAT. Gateway endpoints have no additional endpoint charge; interface endpoints have different pricing and need a separate cost check.
 
@@ -185,4 +185,4 @@ Time a new service request using the same request ID from form submission to a h
 - **Trade-off:** required reviews improve safety but can delay the 30-minute target. Report any missed target honestly and identify the slow stage.
 - **Check before closing:** link actual results here. Until then, the 30-minute figure is a target, not a verified result.
 
-**Still to confirm:** node sizes and costs against $200, named prod and infrastructure PR reviewers and backups, domain and certificate challenge, alert destinations, and measured deployment timings. Review the four items above with the whole team and link implementation or test tickets where work remains.
+**Still to confirm:** node sizes through testing, actual spending against the $161.60 remaining allowance, named prod and infrastructure PR reviewers and backups, domain and certificate challenge, alert destinations, and measured deployment timings. Review the four items above with the whole team and link implementation or test tickets where work remains.
