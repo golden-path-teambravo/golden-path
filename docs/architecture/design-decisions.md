@@ -95,7 +95,7 @@ Sources: [EKS pricing](https://aws.amazon.com/eks/pricing/), [EC2 pricing](https
 | Person | Weekdays | Saturday | Sunday | Where their availability helps |
 | --- | --- | --- | --- | --- |
 | Eid | After 18:00 | Anytime | Anytime | Evening decisions, reviews and coordination; not the default infrastructure operator |
-| Marwa | 17:00–20:00 | Available; exact times to confirm | Available; exact times to confirm | Weekday setup before the team joins, then joint testing |
+| Marwa | 17:00–20:00 | 10:00–15:00 on 5 December | 10:00–15:00 on 6 December | Weekday setup and this weekend’s daytime foundation work; later weekends to confirm |
 | Imad | 09:00–15:00 and 17:00–21:00 | Anytime | Anytime | Daytime preparation, evening testing and cleanup |
 | Feras | After 17:00 until 02:00 the next day | Anytime | Anytime | Evening testing and cleanup; earlier availability next week is not yet scheduled |
 | Rowaida | From 10:00 | From 12:00 | 19:00–20:00 | Daytime preparation, Saturday testing and the Sunday joint test |
@@ -112,12 +112,23 @@ Sources: [EKS pricing](https://aws.amazon.com/eks/pricing/), [EC2 pricing](https
 | **Maximum if every window is used** | | | | **22.5 hours/week** |
 
 - **Weekday team overlap:** 18:00–20:00. End new tests at 19:30 so Marwa can join cleanup before 20:00.
-- **Saturday overlap:** from 12:00, subject to Marwa confirming her weekend hours.
-- **Sunday overlap:** 19:00–20:00 fits Rowaida's stated window; confirm Marwa's weekend hours. Other available implementers handle setup beforehand and cleanup afterwards.
+- **Saturday overlap:** 12:00–15:00 on 5 December fits everyone’s stated availability. Later weekends remain to be confirmed.
+- **Sunday overlap:** 19:00–20:00 fits Rowaida’s stated window, but Marwa is unavailable then on 6 December. There is no all-team overlap that Sunday. Share daytime preparation notes with Marwa and post evening test results for her afterwards; other available implementers handle setup and cleanup.
 - **Suggested weekday setup pool:** Marwa, Imad, Feras or Rowaida, after confirming they can attend. Choose one operator and one backup for each used session; do not assign them automatically from availability.
 - **Cleanup cover:** select an operator and backup who can stay until the end of that day's window. Sunday cleanup must not depend on Rowaida being available after 20:00.
 - **No automatic deployments:** these are bookable windows, not a configured scheduler. Skip unused windows. Do local work, PR reviews, Terraform validation and Helm rendering without a running cluster where possible.
 - **Readiness and overruns:** provision times are allowances, not measured guarantees. If setup takes longer, shorten testing or record an agreed extension against the 30-hour retest buffer. Do not leave infrastructure running unattended because a test ran late.
+
+### This weekend: 5–6 December 2026
+
+Marwa is available **10:00–15:00 on both days this weekend**. This does not change her availability for later weekends.
+
+| Day | Proposed plan | Attendance and handover |
+| --- | --- | --- |
+| Saturday 5 December | Spin up 11:00–12:00; joint testing 12:00–14:00; cleanup 14:00–15:00 | All five can join testing from 12:00 based on stated availability. Confirm the setup operator and cleanup backup before starting. |
+| Sunday 6 December | Keep setup 18:00–19:00, testing 19:00–20:00 and cleanup 20:00–20:30 | Marwa cannot join this evening session. Use her 10:00–15:00 window for local preparation or reviews and hand over before the evening session; do not start an extra AWS stack by default. |
+
+Saturday’s shorter window reduces this weekend’s planned runtime from 7.5 to **6.5 hours**, about **$3.32 in base costs** at the $0.51/hour allowance, before extras and retained resources. The recurring four-week comparison above remains a planning baseline; track actual sessions separately. No availability window automatically schedules or starts infrastructure.
 
 ### Session checklist and cleanup ownership
 
