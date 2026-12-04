@@ -1,0 +1,9 @@
+# Terraform local files
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+*.tfplan
+
+# Vim temporary files
+*.swp
+*.swo
