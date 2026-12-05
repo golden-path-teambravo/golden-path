@@ -1,0 +1,69 @@
+
+name: Terraform CI
+
+on:
+  pull_request:
+    branches:
+      - main
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - edited
+      - ready_for_review
+
+permissions:
+  contents: read
+
+jobs:
+  pr-title:
+    name: PR Title Check
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Validate PR title
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          pattern='^(feat|fix|docs|chore|refactor|test|ci|build|perf|style|revert)(\([a-zA-Z0-9._/-]+\))?!?: .+'
+          if [[ ! "$PR_TITLE" =~ $pattern ]]; then
+            echo "Invalid PR title."
+            echo "Use a conventional title such as feat: add Terraform backend"
+            exit 1
+          fi
+
+          echo "PR title is valid."
+
+  terraform-checks:
+    name: Terraform Checks
+    runs-on: ubuntu-latest
+
+    env:
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: 1.16.2
+
+      - name: Terraform Format Check
+        run: terraform fmt -check -recursive terraform
+
+      - name: Initialise Bootstrap
+        run: terraform -chdir=terraform/bootstrap init -backend=false -lockfile=readonly
+
+      - name: Validate Bootstrap
+        run: terraform -chdir=terraform/bootstrap validate
+
+      - name: Initialise Platform
+        run: terraform -chdir=terraform/platform init -backend=false -lockfile=readonly
+
+      - name: Validate Platform
+        run: terraform -chdir=terraform/platform validate
