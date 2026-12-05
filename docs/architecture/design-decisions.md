@@ -53,7 +53,7 @@ Our target is for a developer to fill in a GitHub Issue Form and have a healthy 
 
 ## Budget and shared AWS testing timetable
 
-**Planning date: 4 December 2026.** This is a proposed timetable based on the availability shared on 3 December. All times are UK time (GMT during this project). Confirm the rota at stand-up; availability does not assign someone work or guarantee attendance.
+**Planned on 4 December; accepted by the team at stand-up, confirmed by Eid on 5 December 2026.** The timetable uses the availability shared on 3 December and Marwa’s weekend update. All times are UK time (GMT during this project). Everyone accepted the testing windows; name an operator and backup for each session before starting.
 
 ### Cost allowance
 
@@ -76,7 +76,7 @@ Extra costs include NAT data processing, load-balancer traffic, cross-zone/inter
 | Scenario over four weeks | Shared AWS hours | Estimated base cost |
 | --- | ---: | ---: |
 | Leave the platform running continuously | 672 | $342.72 |
-| Use every proposed window below | 90 | $45.90 |
+| Use every agreed window below | 90 | $45.90 |
 | Proposed windows plus 30 hours for overruns/retests | 120 | $61.20 |
 | Initial maximum planned runtime, including all setup and cleanup | 160 | $81.60 |
 
@@ -102,7 +102,7 @@ Sources: [EKS pricing](https://aws.amazon.com/eks/pricing/), [EC2 pricing](https
 
 **Wider availability:** Imad has explicit daytime and evening windows; Feras has the latest stated weekday finish; Rowaida is available from 10:00 on weekdays and from 12:00 on Saturdays. Eid and Marwa have narrower weekday windows. Use this to arrange handovers, not to assume people with wider availability should take more work. Confirm each person's actual weekly capacity at stand-up.
 
-### Proposed weekly testing windows
+### Agreed weekly testing windows
 
 | Day | Spin-up and readiness checks | Joint testing | Cleanup and verification | Total AWS window |
 | --- | --- | --- | --- | ---: |
@@ -123,7 +123,7 @@ Sources: [EKS pricing](https://aws.amazon.com/eks/pricing/), [EC2 pricing](https
 
 Marwa is available **10:00–15:00 on both days this weekend**. This does not change her availability for later weekends.
 
-| Day | Proposed plan | Attendance and handover |
+| Day | Agreed plan | Attendance and handover |
 | --- | --- | --- |
 | Saturday 5 December | Spin up 11:00–12:00; joint testing 12:00–14:00; cleanup 14:00–15:00 | All five can join testing from 12:00 based on stated availability. Confirm the setup operator and cleanup backup before starting. |
 | Sunday 6 December | Keep setup 18:00–19:00, testing 19:00–20:00 and cleanup 20:00–20:30 | Marwa cannot join this evening session. Use her 10:00–15:00 window for local preparation or reviews and hand over before the evening session; do not start an extra AWS stack by default. |
@@ -144,9 +144,10 @@ This timetable does not provision or delete anything. Teardown automation and an
 ## PR review cover
 
 - **Agreed backup reviewer for all areas:** Imad, based on the team’s availability discussion. He provides backup cover for infrastructure, CI/security, self-service, GitOps and production changes.
-- Primary reviewers still need to be agreed. Availability provides cover; reviewers must also understand the change before approving it.
+- **Agreed primary reviewer for all areas:** Eid Abokor (team lead), including infrastructure and production PRs. Reviewers must understand the change before approving it.
+- **Reviewer for Eid’s PRs:** Imad. Nobody approves their own PR; if the author and reviewer both contributed to a change, arrange another independent reviewer.
 - **Reviewer for Imad’s PRs:** Eid Abokor (team lead). Imad cannot approve his own PR. If Eid is also a co-author or unavailable, arrange another independent reviewer with the relevant knowledge before merging.
-- This records the decision only. CODEOWNERS and review-request automation must be updated separately once primary reviewers are agreed.
+- This records the decision only. CODEOWNERS and review-request automation must be updated separately to enforce the agreed review routing.
 
 ## Improvements following the architecture review
 
@@ -164,12 +165,18 @@ These notes clarify the intended design. They do not mean the changes have been 
 
 ### Alerts: show how a notification reaches the team
 
-- **Proposed flow:** Prometheus evaluates alert rules → Alertmanager → the owning squad's agreed channel. Grafana provides dashboards for investigation.
+- **Agreed destination:** Slack. Prometheus evaluates alert rules → Alertmanager → the owning squad’s Slack channel. Grafana provides dashboards for investigation.
 - Add `team` and `service` labels to alerts so Alertmanager can route them to the right destination.
-- Agree a fallback destination for alerts with missing or unknown team labels. Store notification credentials outside Git.
+- During implementation, record the exact Slack channel and configure a fallback route for missing or unknown team labels. Store Slack webhook or app credentials outside Git.
 - **Trade-off:** routing needs maintaining as teams and services change; a dashboard alone does not prove someone receives an alert.
 - **Diagram improvement:** show Alertmanager explicitly between Prometheus and the squad notification channels.
-- **Check before closing:** the whole team agrees the channel and backup contact, and a test alert reaches the expected destination. The destination and test evidence are still to be recorded.
+- **Implementation evidence still needed:** configure Slack routing, send a test alert and recovery notification, and record delivery evidence. Slack is agreed; the exact channel identifier and test evidence belong in the implementation ticket.
+
+### Domain and HTTPS
+
+- **Agreed DNS service:** Amazon Route 53 manages the project’s DNS records and hosted zone.
+- **Agreed certificate tool:** cert-manager automates certificate requests and renewal. Keep Traefik and the existing Let’s Encrypt design for HTTPS.
+- These tool choices are agreed. Record the actual domain/hosted zone and certificate challenge configuration in the implementation ticket; Route 53 is a service, not the domain name itself. Test DNS resolution, certificate issuance and HTTPS before marking implementation complete.
 
 ### Repositories: separate platform, deployment settings and application code
 
@@ -203,4 +210,6 @@ Time a new service request using the same request ID from form submission to a h
 - **Trade-off:** required reviews improve safety but can delay the 30-minute target. Report any missed target honestly and identify the slow stage.
 - **Check before closing:** link actual results here. Until then, the 30-minute figure is a target, not a verified result.
 
-**Still to confirm:** capacity test results for the agreed `t3.medium` starting size, actual spending against the $161.60 remaining allowance, named primary prod and infrastructure PR reviewers (Imad is the agreed backup), domain and certificate challenge, alert destinations, and measured deployment timings. Review the four items above with the whole team and link implementation or test tickets where work remains.
+**Stand-up decisions recorded:** London, regional NAT, separate application repos, `t3.medium` starting workers, Eid as primary reviewer, Imad as backup, Slack alerts, Route 53 DNS, cert-manager and the accepted testing timetable.
+
+**Implementation and evidence still needed:** capacity test results, actual spending, review-routing configuration, the exact domain/hosted zone and certificate challenge, Slack channel configuration and alert delivery, cleanup/rebuild tests and measured deployment timings. Track these in the implementation/test tickets; agreement on the design does not mean these tests have passed.
