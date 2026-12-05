@@ -8,11 +8,6 @@ variable "vpc_cidr" {
   type        = string
 }
 
-variable "tags" {
-  description = "Tags applied to every resource in this module"
-  type        = map(string)
-  default     = {}
-}
 
 variable "azs" {
   description = "Availability zones to spread subnets across"
