@@ -20,8 +20,18 @@ variable "tags" {
 
 # GitHub Actions configuration
 variable "github_repository" {
-  description = "GitHub repository authorised to access AWS"
+  description = "Immutable GitHub OIDC repository identifier in owner@owner_id/repository@repository_id format"
   type        = string
+  nullable    = false
+
+  validation {
+    condition = can(regex(
+      "^[A-Za-z0-9_.-]+@[0-9]+/[A-Za-z0-9_.-]+@[0-9]+$",
+      var.github_repository
+    ))
+
+    error_message = "GitHub repository must use the immutable OIDC format: owner@owner_id/repository@repository_id."
+  }
 }
 
 # Terraform remote state configuration
