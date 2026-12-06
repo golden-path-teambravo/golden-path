@@ -46,6 +46,23 @@ The GitHub repository input must use the immutable OIDC format.
 | foundation_boundary_arn | IAM administration |
 | plan_boundary_arn | IAM administration |
 
+### Using IAM Role ARNs
+
+The CI/CD workflows consume the `terraform_plan_role_arn` and `terraform_apply_role_arn` outputs for AWS authentication through GitHub OIDC.
+
+Once the foundation configuration is deployed and the module outputs are exposed at root level, retrieve the ARNs from the repository root:
+
+```bash
+terraform -chdir=terraform/foundation output -raw terraform_plan_role_arn
+terraform -chdir=terraform/foundation output -raw terraform_apply_role_arn
+```
+
+The CI/CD owner references these ARNs using `role-to-assume` in the GitHub Actions AWS authentication step. The apply job must use the `foundation` environment.
+
+No additional plan or apply IAM roles need to be created by the CI/CD owner.
+
+Required IAM outputs must be confirmed with the self-service owner before closing TEAMBRAVO-20.
+
 ## GitHub Deployment Prerequisites
 
 A repository administrator must:
