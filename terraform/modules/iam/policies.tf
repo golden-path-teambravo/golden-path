@@ -108,6 +108,7 @@ data "aws_iam_policy_document" "terraform_apply_permissions" {
     }
   }
 
+  # Allow passing approved EKS roles
   statement {
     sid     = "PassApprovedRoles"
     effect  = "Allow"
@@ -115,14 +116,30 @@ data "aws_iam_policy_document" "terraform_apply_permissions" {
 
     resources = [
       aws_iam_role.eks_cluster.arn,
-      aws_iam_role.eks_node.arn,
-      aws_iam_role.vpc_cni.arn
+      aws_iam_role.eks_node.arn
     ]
 
     condition {
       test     = "StringEquals"
       variable = "iam:PassedToService"
       values   = ["eks.amazonaws.com"]
+    }
+  }
+
+  # Allow passing the CNI role to EKS Pod Identity
+  statement {
+    sid     = "PassCNIRole"
+    effect  = "Allow"
+    actions = ["iam:PassRole"]
+
+    resources = [
+      aws_iam_role.vpc_cni.arn
+    ]
+
+    condition {
+      test     = "StringEquals"
+      variable = "iam:PassedToService"
+      values   = ["pods.eks.amazonaws.com"]
     }
   }
 

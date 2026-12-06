@@ -117,8 +117,7 @@ data "aws_iam_policy_document" "foundation_boundary" {
 
     resources = [
       aws_iam_role.eks_cluster.arn,
-      aws_iam_role.eks_node.arn,
-      aws_iam_role.vpc_cni.arn
+      aws_iam_role.eks_node.arn
     ]
 
     condition {
@@ -129,20 +128,18 @@ data "aws_iam_policy_document" "foundation_boundary" {
   }
 
   statement {
-    sid     = "CreateEKSServiceLinkedRoles"
+    sid     = "PassCNIRole"
     effect  = "Allow"
-    actions = ["iam:CreateServiceLinkedRole"]
+    actions = ["iam:PassRole"]
 
-    resources = ["*"]
+    resources = [
+      aws_iam_role.vpc_cni.arn
+    ]
 
     condition {
       test     = "StringEquals"
-      variable = "iam:AWSServiceName"
-
-      values = [
-        "eks.amazonaws.com",
-        "eks-nodegroup.amazonaws.com"
-      ]
+      variable = "iam:PassedToService"
+      values   = ["pods.eks.amazonaws.com"]
     }
   }
 
