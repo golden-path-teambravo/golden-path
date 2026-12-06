@@ -1,5 +1,5 @@
 provider "aws" {
-  region              = "eu-north-1"
+  region              = "eu-west-2"
   allowed_account_ids = ["264724983119"]
 
   default_tags {
@@ -16,7 +16,7 @@ data "aws_caller_identity" "current" {}
 
 # Create the shared Terraform state bucket
 resource "aws_s3_bucket" "terraform_state" {
-  bucket = "linkly-tfstate-${data.aws_caller_identity.current.account_id}-eu-north-1"
+  bucket = "linkly-tfstate-${data.aws_caller_identity.current.account_id}-eu-west-2"
 
   force_destroy = false
 
