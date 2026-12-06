@@ -21,8 +21,8 @@ variable "tags" {
   validation {
     condition = alltrue([
       for key in ["team", "service", "environment", "cost-centre"] :
-      contains(keys(var.tags), key)
+      trimspace(lookup(var.tags, key, "")) != ""
     ])
-    error_message = "tags must include team, service, environment and cost-centre."
+    error_message = "tags must include non-empty values team, service, environment and cost-centre."
   }
 }
