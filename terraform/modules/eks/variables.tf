@@ -146,3 +146,24 @@ variable "vpc_cni_role_arn" {
   description = "ARN of the VPC CNI Pod Identity IAM role"
   type        = string
 }
+
+variable "admin_principal_arns" {
+  description = "IAM principal ARNs granted EKS cluster administrator access"
+  type        = set(string)
+  nullable    = false
+
+  validation {
+    condition = length(var.admin_principal_arns) > 0
+
+    error_message = "At least one cluster administrator must be configured."
+  }
+
+  validation {
+    condition = alltrue([
+      for arn in var.admin_principal_arns :
+      can(regex("^arn:aws:iam::[0-9]{12}:(role|user)/.+$", arn))
+    ])
+
+    error_message = "Administrator principals must be valid IAM role or user ARNs."
+  }
+}
