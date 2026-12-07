@@ -77,5 +77,10 @@ resource "aws_eks_node_group" "workers" {
     }
   }
 
+  depends_on = [
+    aws_eks_addon.pod_identity_agent,
+    aws_eks_addon.vpc_cni,
+  ]
+
   tags = var.tags
 }

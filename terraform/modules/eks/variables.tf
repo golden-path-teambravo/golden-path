@@ -141,3 +141,8 @@ variable "disk_size" {
     error_message = "Worker node root volumes must be at least 20 GiB."
   }
 }
+
+variable "vpc_cni_role_arn" {
+  description = "ARN of the VPC CNI Pod Identity IAM role"
+  type        = string
+}
