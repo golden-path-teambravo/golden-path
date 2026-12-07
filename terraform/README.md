@@ -73,9 +73,9 @@ testing and must be removed once testing is complete.
 | Project | Linkly |
 | AWS account ID | 264724983119 |
 | Platform deployment region | eu-west-2 (London) |
-| Existing state bucket region | eu-north-1 (Stockholm) |
+| State bucket region | eu-west-2 (London) |
 | CLI profile | linkly |
-| State bucket | linkly-tfstate-264724983119-eu-north-1 |
+| State bucket | linkly-tfstate-264724983119-eu-west-2 |
 | Bootstrap state key | bootstrap/terraform.tfstate |
 | Platform state key | platform/terraform.tfstate |
 | Encryption | SSE-S3 (AES256) |
@@ -160,22 +160,17 @@ These decisions support the requirements of the Golden Path
 project while minimising unnecessary infrastructure and
 operational overhead.
 
-The agreed platform deployment region is eu-west-2 (London).
-The platform AWS provider uses London. The existing Terraform
-state bucket and both S3 backend blocks remain in eu-north-1
-(Stockholm), where the bucket was originally created.
+The agreed AWS deployment region is eu-west-2 (London).
 
-The backend region locates the state bucket; the provider region
-controls where platform resources are deployed. They do not
-have to match. The bootstrap provider remains in Stockholm to
-manage the existing bucket. Commands that inspect the bucket
-must use `--region eu-north-1` where an explicit region is needed.
+The bootstrap provider, platform provider and both S3 backend
+configurations use eu-west-2.
 
-Do not rename or recreate the bucket just to match London, and
-do not change the backend region without a reviewed state
-migration. Any later bucket move is separate work. Before adding
-platform AWS resources, review a plan for existing resources
-that might be affected by the provider-region change.
+The bootstrap and platform configurations retain separate state
+keys within the same private, encrypted and versioned S3 bucket.
+
+Any future changes to the state bucket or backend configuration
+must follow a reviewed state migration procedure.
+
 
 ## One-time S3 backend bootstrap
 
@@ -201,7 +196,7 @@ aws sts get-caller-identity
 Check whether the intended bucket already exists:
 
 ```powershell
-aws s3api head-bucket --bucket linkly-tfstate-264724983119-eu-north-1
+aws s3api head-bucket --bucket linkly-tfstate-264724983119-eu-west-2
 ```
 
 If the bucket already exists, stop and use the existing
