@@ -160,7 +160,7 @@ These notes clarify the intended design. They do not mean the changes have been 
 - **Why:** the team manages one regional gateway rather than separate zonal gateways, and outgoing access can operate across multiple zones.
 - **Trade-off:** one regional gateway does not mean one flat gateway charge. AWS charges gateway hours for each configured availability zone, plus data processing and other applicable charges. Check the full running cost against $200 before deployment.
 - **Diagram:** keep the London labels and `Regional NAT gateway`. Its zone coverage must match the deployed configuration; automatic expansion can take up to 60 minutes.
-- **Check before closing:** confirm Terraform creates the regional gateway and the correct routes. Align deployment settings and cost estimates with London. The remote-state PR currently uses Stockholm; handle any backend-region change separately, with a reviewed migration if state already exists.
+- **Check before closing:** confirm Terraform creates the regional gateway and the correct routes. Align deployment settings and cost estimates with London. The Terraform remote-state backend is configured for London (eu-west-2). Any future backend-region change requires a reviewed state migration.
 - **References:** [AWS Regional NAT Gateway documentation](https://docs.aws.amazon.com/vpc/latest/userguide/nat-gateways-regional.html) and [AWS VPC pricing](https://aws.amazon.com/vpc/pricing/).
 
 ### Alerts: show how a notification reaches the team
