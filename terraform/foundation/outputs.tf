@@ -1,0 +1,39 @@
+output "eks_cluster_role_arn" {
+  description = "ARN of the EKS cluster role"
+  value       = module.iam.eks_cluster_role_arn
+}
+
+output "eks_node_role_arn" {
+  description = "ARN of the EKS worker node role"
+  value       = module.iam.eks_node_role_arn
+}
+
+output "vpc_cni_role_arn" {
+  description = "ARN of the VPC CNI role"
+  value       = module.iam.vpc_cni_role_arn
+}
+
+output "github_oidc_provider_arn" {
+  description = "ARN of the GitHub OIDC provider"
+  value       = module.iam.github_oidc_provider_arn
+}
+
+output "terraform_plan_role_arn" {
+  description = "ARN used by the CI/CD plan workflow"
+  value       = module.iam.terraform_plan_role_arn
+}
+
+output "terraform_apply_role_arn" {
+  description = "ARN used by the CI/CD apply workflow"
+  value       = module.iam.terraform_apply_role_arn
+}
+
+output "foundation_boundary_arn" {
+  description = "ARN of the foundation permissions boundary"
+  value       = module.iam.foundation_boundary_arn
+}
+
+output "plan_boundary_arn" {
+  description = "ARN of the Terraform plan permissions boundary"
+  value       = module.iam.plan_boundary_arn
+}
