@@ -144,6 +144,24 @@ data "aws_iam_policy_document" "foundation_boundary" {
   }
 
   statement {
+    sid     = "CreateEKSServiceLinkedRoles"
+    effect  = "Allow"
+    actions = ["iam:CreateServiceLinkedRole"]
+
+    resources = ["*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "iam:AWSServiceName"
+
+      values = [
+        "eks.amazonaws.com",
+        "eks-nodegroup.amazonaws.com"
+      ]
+    }
+  }
+
+  statement {
     sid    = "DenyIAMEscalation"
     effect = "Deny"
 
