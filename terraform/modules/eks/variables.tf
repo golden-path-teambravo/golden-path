@@ -69,3 +69,75 @@ variable "tags" {
     error_message = "Environment must be dev, staging, prod or shared."
   }
 }
+
+variable "eks_node_role_arn" {
+  description = "ARN of the EKS worker node IAM role"
+  type        = string
+}
+
+variable "instance_types" {
+  description = "EC2 instance types for the managed node group"
+  type        = list(string)
+}
+
+variable "capacity_type" {
+  description = "EC2 capacity type for the managed node group"
+  type        = string
+
+  validation {
+    condition     = contains(["ON_DEMAND", "SPOT"], var.capacity_type)
+    error_message = "Capacity type must be ON_DEMAND or SPOT."
+  }
+}
+
+variable "desired_size" {
+  description = "Desired number of worker nodes"
+  type        = number
+
+  validation {
+    condition = (
+      var.desired_size == floor(var.desired_size) &&
+      var.desired_size >= 0
+    )
+
+    error_message = "Desired size must be a non-negative whole number."
+  }
+}
+
+variable "min_size" {
+  description = "Minimum number of worker nodes"
+  type        = number
+
+  validation {
+    condition = (
+      var.desired_size == floor(var.desired_size) &&
+      var.min_size >= 0
+    )
+
+    error_message = "Minimum size must be a non-negative whole number."
+  }
+}
+
+variable "max_size" {
+  description = "Maximum number of worker nodes"
+  type        = number
+
+  validation {
+    condition = (
+      var.max_size == floor(var.max_size) &&
+      var.max_size >= 1
+    )
+
+    error_message = "Maximum size must be a positive whole number."
+  }
+}
+
+variable "disk_size" {
+  description = "Root EBS volume size in GiB for each worker node"
+  type        = number
+
+  validation {
+    condition     = var.disk_size >= 20
+    error_message = "Worker node root volumes must be at least 20 GiB."
+  }
+}
