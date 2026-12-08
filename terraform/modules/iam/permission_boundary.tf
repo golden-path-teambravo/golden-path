@@ -78,6 +78,33 @@ data "aws_iam_policy_document" "foundation_boundary" {
     }
   }
 
+
+  # Restrict EKS worker launch template management permissions
+  statement {
+    sid    = "ManageLaunchTemplates"
+    effect = "Allow"
+
+    actions = [
+      "ec2:CreateLaunchTemplate",
+      "ec2:DeleteLaunchTemplate",
+      "ec2:CreateLaunchTemplateVersion",
+      "ec2:DeleteLaunchTemplateVersions",
+      "ec2:ModifyLaunchTemplate"
+    ]
+
+    resources = [
+      "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:launch-template/*"
+    ]
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestedRegion"
+      values   = [var.aws_region]
+    }
+  }
+
+
+
   statement {
     sid    = "ManageEKS"
     effect = "Allow"
