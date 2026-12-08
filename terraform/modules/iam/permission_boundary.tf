@@ -97,6 +97,11 @@ data "aws_iam_policy_document" "foundation_boundary" {
       "eks:CreatePodIdentityAssociation",
       "eks:UpdatePodIdentityAssociation",
       "eks:DeletePodIdentityAssociation",
+      "eks:CreateAccessEntry",
+      "eks:UpdateAccessEntry",
+      "eks:DeleteAccessEntry",
+      "eks:AssociateAccessPolicy",
+      "eks:DisassociateAccessPolicy",
       "eks:TagResource",
       "eks:UntagResource"
     ]

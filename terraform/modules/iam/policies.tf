@@ -95,6 +95,11 @@ data "aws_iam_policy_document" "terraform_apply_permissions" {
       "eks:CreatePodIdentityAssociation",
       "eks:UpdatePodIdentityAssociation",
       "eks:DeletePodIdentityAssociation",
+      "eks:CreateAccessEntry",
+      "eks:UpdateAccessEntry",
+      "eks:DeleteAccessEntry",
+      "eks:AssociateAccessPolicy",
+      "eks:DisassociateAccessPolicy",
       "eks:TagResource",
       "eks:UntagResource"
     ]
