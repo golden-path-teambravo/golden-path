@@ -8,16 +8,21 @@ AWS_REGION="eu-west-2"
 STATE_BUCKET="linkly-tfstate-264724983119-eu-west-2"
 PLATFORM_KEY="platform/terraform.tfstate"
 FOUNDATION_KEY="foundation/terraform.tfstate"
-CLUSTER_NAME="${1:-}"
+CLUSTER_NAME=""
+DELETE_STORAGE=false
+if [ "${1:-}" = --delete-storage ]; then
+    DELETE_STORAGE=true
+    shift
+fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLATFORM_DIR="$SCRIPT_DIR/../terraform/platform"
 export AWS_PROFILE AWS_REGION AWS_DEFAULT_REGION="$AWS_REGION" AWS_PAGER=""
 
 fail() { echo "ERROR: $*" >&2; exit 1; }
-for tool in aws terraform kubectl jq; do
+for tool in aws terraform jq; do
     command -v "$tool" >/dev/null 2>&1 || fail "$tool is not installed."
 done
-[ "$#" -eq 1 ] && [ -n "$CLUSTER_NAME" ] || fail "Usage: $0 <eks-cluster-name>"
+[ "$#" -eq 0 ] || fail "Usage: $0 [--delete-storage]"
 [ -d "$PLATFORM_DIR" ] || fail "Platform directory not found."
 
 # Reject Terraform overrides which could change the backend, workspace or plan.
@@ -50,28 +55,49 @@ jq -e --arg bucket "$STATE_BUCKET" --arg key "$PLATFORM_KEY" --arg region "$AWS_
 ' "$TF_DATA_DIR/terraform.tfstate" >/dev/null || fail "Unexpected platform backend or missing S3 locking."
 [ "$(terraform workspace show)" = default ] || fail "Unexpected workspace."
 
-# Require both state objects and record the foundation object's fingerprint.
+# Preserve foundation state even if it has not been deployed yet.
 state_head() {
     aws s3api head-object --bucket "$STATE_BUCKET" --key "$1" \
         --expected-bucket-owner "$EXPECTED_ACCOUNT" --region "$AWS_REGION" \
         --query '{ETag:ETag,VersionId:VersionId,LastModified:LastModified}' --output json
 }
+foundation_fingerprint() {
+    local objects present
+    objects=$(aws s3api list-objects-v2 --bucket "$STATE_BUCKET" --prefix "$FOUNDATION_KEY" \
+        --expected-bucket-owner "$EXPECTED_ACCOUNT" --region "$AWS_REGION" --output json) || return 1
+    present=$(jq -er --arg key "$FOUNDATION_KEY" '[(.Contents // [])[] | select(.Key == $key)] | length' <<< "$objects") || return 1
+    if [ "$present" -eq 0 ]; then
+        echo absent
+    else
+        state_head "$FOUNDATION_KEY"
+    fi
+}
 state_head "$PLATFORM_KEY" >/dev/null
-FOUNDATION_BEFORE=$(state_head "$FOUNDATION_KEY")
+FOUNDATION_BEFORE=$(foundation_fingerprint)
 
-# Only operate on the EKS cluster recorded in platform state.
-CLUSTER_ARN="arn:aws:eks:${AWS_REGION}:${EXPECTED_ACCOUNT}:cluster/${CLUSTER_NAME}"
-terraform show -json | jq -e --arg arn "$CLUSTER_ARN" '
-    [.values.root_module | recurse(.child_modules[]?) | .resources[]?
-    | select(.type == "aws_eks_cluster") | .values.arn] == [$arn]
-' >/dev/null || fail "Expected EKS cluster not found in platform state."
-LIVE_ARN=$(aws eks describe-cluster --name "$CLUSTER_NAME" --query cluster.arn --output text)
-[ "$LIVE_ARN" = "$CLUSTER_ARN" ] || fail "Unexpected live cluster."
-VPC_ID=$(aws eks describe-cluster --name "$CLUSTER_NAME" --query cluster.resourcesVpcConfig.vpcId --output text)
-terraform show -json | jq -e --arg vpc "$VPC_ID" '
-    [.values.root_module | recurse(.child_modules[]?) | .resources[]?
-    | select(.type == "aws_vpc") | .values.id] | index($vpc) != null
-' >/dev/null || fail "Cluster VPC is not in platform state."
+# Read state successfully before deciding whether Kubernetes is required.
+STATE_FILE="$TEMP_DIR/platform-state.json"
+terraform state pull > "$STATE_FILE"
+jq -e '.version == 4 and (.resources | type == "array") and (.lineage | type == "string")' "$STATE_FILE" >/dev/null || fail "Invalid or missing platform state."
+# Reject ambiguous replacement instances instead of skipping cleanup.
+jq -e '[.resources[] | select(.mode == "managed" and .type == "aws_eks_cluster") | .instances[] | select(.deposed != null)] | length == 0' "$STATE_FILE" >/dev/null || fail "Deposed EKS cluster in state; investigate first."
+CLUSTERS=$(jq -c '[.resources[] | select(.mode == "managed" and .type == "aws_eks_cluster") | .instances[].attributes]' "$STATE_FILE")
+CLUSTER_COUNT=$(jq length <<< "$CLUSTERS")
+VPCS=$(jq -c '[.resources[] | select(.mode == "managed" and .type == "aws_vpc") | .instances[].attributes.id]' "$STATE_FILE")
+case "$CLUSTER_COUNT" in
+    0) echo "No EKS cluster in platform state. Skipping Kubernetes cleanup." ;;
+    1)
+        command -v kubectl >/dev/null 2>&1 || fail "kubectl is required for EKS cleanup."
+        CLUSTER_NAME=$(jq -er '.[0].name | strings | select(length > 0)' <<< "$CLUSTERS")
+        CLUSTER_ARN="arn:aws:eks:${AWS_REGION}:${EXPECTED_ACCOUNT}:cluster/${CLUSTER_NAME}"
+        [ "$(jq -r '.[0].arn' <<< "$CLUSTERS")" = "$CLUSTER_ARN" ] || fail "Unexpected cluster ARN in state."
+        LIVE_ARN=$(aws eks describe-cluster --name "$CLUSTER_NAME" --query cluster.arn --output text)
+        [ "$LIVE_ARN" = "$CLUSTER_ARN" ] || fail "Unexpected live cluster."
+        VPC_ID=$(aws eks describe-cluster --name "$CLUSTER_NAME" --query cluster.resourcesVpcConfig.vpcId --output text)
+        jq -e --arg vpc "$VPC_ID" 'index($vpc) != null' <<< "$VPCS" >/dev/null || fail "Cluster VPC is not in platform state."
+        ;;
+    *) fail "Multiple EKS clusters in platform state; investigate first." ;;
+esac
 
 # Fail closed if the plan includes IAM or any state bucket deletion.
 check_plan() {
@@ -88,61 +114,154 @@ make_plan() {
     check_plan
 }
 
-# Inspect storage and the proposed destruction before deleting Kubernetes objects.
-aws eks update-kubeconfig --name "$CLUSTER_NAME" --region "$AWS_REGION" --kubeconfig "$KUBECONFIG"
-kubectl get nodes
-kubectl get ingress,services --all-namespaces
-kubectl get pvc --all-namespaces
-kubectl get pv
-check_storage() {
-    local pv_count pvc_count
-    pv_count=$(kubectl get pv -o json | jq '.items | length')
-    pvc_count=$(kubectl get pvc --all-namespaces -o json | jq '.items | length')
-    [ "$pv_count" -eq 0 ] && [ "$pvc_count" -eq 0 ] || fail "Persistent storage exists. Agree on backups and retention before teardown."
+# Storage cleanup is opt-in and only supports bound EBS CSI volumes with Delete policy.
+inspect_storage() {
+    kubectl get pv -o json > "$TEMP_DIR/pvs.json"
+    kubectl get pvc --all-namespaces -o json > "$TEMP_DIR/pvcs.json"
+    jq -e '.items | type == "array"' "$TEMP_DIR/pvs.json" >/dev/null
+    jq -e '.items | type == "array"' "$TEMP_DIR/pvcs.json" >/dev/null
 }
-check_storage
+check_storage_empty() {
+    inspect_storage
+
+    if ! jq -e '.items | length == 0' "$TEMP_DIR/pvs.json" >/dev/null ||
+       ! jq -e '.items | length == 0' "$TEMP_DIR/pvcs.json" >/dev/null; then
+        fail "Persistent storage remains; investigate before destroying EKS."
+    fi
+}
+prepare_storage() {
+    inspect_storage
+    STORAGE_COUNT=$(jq '.items | length' "$TEMP_DIR/pvs.json")
+    PVC_COUNT=$(jq '.items | length' "$TEMP_DIR/pvcs.json")
+    if [ "$STORAGE_COUNT" -eq 0 ] && [ "$PVC_COUNT" -eq 0 ]; then
+        return
+    fi
+    kubectl get pv
+    kubectl get pvc --all-namespaces
+    [ "$DELETE_STORAGE" = true ] || fail "Storage exists. Agree on backups and rerun with --delete-storage."
+    # Require an exact one-to-one binding and refuse Retain, unbound or unsupported storage.
+    jq -e --slurpfile claims "$TEMP_DIR/pvcs.json" '
+        .items as $pvs | $claims[0].items as $cs |
+        ($pvs | length) == ($cs | length) and
+        all($pvs[]; . as $pv |
+            .status.phase == "Bound" and .metadata.deletionTimestamp == null and
+            .spec.persistentVolumeReclaimPolicy == "Delete" and
+            .spec.csi.driver == "ebs.csi.aws.com" and
+            (.spec.csi.volumeHandle | test("^vol-[0-9a-f]+$")) and
+            ([ $cs[] | select(.status.phase == "Bound" and .metadata.deletionTimestamp == null and
+                .spec.volumeName == $pv.metadata.name and
+                .metadata.uid == $pv.spec.claimRef.uid and
+                .metadata.namespace == $pv.spec.claimRef.namespace and
+                .metadata.name == $pv.spec.claimRef.name) ] | length == 1)) and
+        ([$pvs[].spec.csi.volumeHandle] | length == (unique | length))
+    ' "$TEMP_DIR/pvs.json" >/dev/null || fail "Storage requires manual review: only bound EBS CSI volumes with Delete policy are supported."
+    # Workload owners must stop consumers and reconciliation, while keeping CSI running.
+    kubectl get pods --all-namespaces -o json > "$TEMP_DIR/pods.json"
+    jq -e --slurpfile claims "$TEMP_DIR/pvcs.json" '
+        .items | type == "array" and
+        all(.[]; . as $pod | all(.spec.volumes[]?; . as $vol |
+            if .persistentVolumeClaim then
+                all($claims[0].items[]; .metadata.namespace != $pod.metadata.namespace or .metadata.name != $vol.persistentVolumeClaim.claimName)
+            else true end))
+    ' "$TEMP_DIR/pods.json" >/dev/null || fail "Pods still reference PVCs. Stop their workloads and reconciliation, keeping CSI running."
+    jq -r '.items[] | [.metadata.namespace,.metadata.name] | @tsv' "$TEMP_DIR/pvcs.json" > "$TEMP_DIR/claims.tsv"
+    jq -r '.items[].spec.csi.volumeHandle' "$TEMP_DIR/pvs.json" > "$TEMP_DIR/volumes.txt"
+    echo "EBS volumes approved for cleanup must be reviewed:"
+    cat "$TEMP_DIR/volumes.txt"
+}
+cleanup_storage() {
+    # Recheck the same storage identities after approval before deleting claims.
+    cp "$TEMP_DIR/claims.tsv" "$TEMP_DIR/approved-claims.tsv"
+    cp "$TEMP_DIR/volumes.txt" "$TEMP_DIR/approved-volumes.txt"
+    jq -S '[.items[] | {uid:.metadata.uid,spec:.spec}] | sort_by(.uid)' "$TEMP_DIR/pvs.json" > "$TEMP_DIR/approved-pvs.json"
+    jq -S '[.items[] | {uid:.metadata.uid,spec:.spec}] | sort_by(.uid)' "$TEMP_DIR/pvcs.json" > "$TEMP_DIR/approved-pvcs.json"
+    prepare_storage
+    jq -S '[.items[] | {uid:.metadata.uid,spec:.spec}] | sort_by(.uid)' "$TEMP_DIR/pvs.json" > "$TEMP_DIR/current-pvs.json"
+    jq -S '[.items[] | {uid:.metadata.uid,spec:.spec}] | sort_by(.uid)' "$TEMP_DIR/pvcs.json" > "$TEMP_DIR/current-pvcs.json"
+    if ! cmp -s "$TEMP_DIR/approved-pvs.json" "$TEMP_DIR/current-pvs.json" ||
+       ! cmp -s "$TEMP_DIR/approved-pvcs.json" "$TEMP_DIR/current-pvcs.json"; then
+        fail "Storage changed after approval. Rerun teardown."
+    fi
+    while IFS=$'\t' read -r namespace claim; do
+        kubectl delete pvc "$claim" --namespace "$namespace" --wait=true --timeout=10m
+    done < "$TEMP_DIR/approved-claims.tsv"
+    # Wait for the CSI controller to remove PVs and the corresponding AWS volumes.
+    local attempt remaining volume count
+    for attempt in $(seq 1 60); do
+        echo "Checking storage cleanup (attempt $attempt/60)..."
+        inspect_storage
+        remaining=0
+        while IFS= read -r volume; do
+            count=$(aws ec2 describe-volumes --filters "Name=volume-id,Values=$volume" --output json | jq -er '.Volumes | length')
+            remaining=$((remaining + count))
+        done < "$TEMP_DIR/approved-volumes.txt"
+        if [ "$remaining" -eq 0 ] && [ "$(jq '.items | length' "$TEMP_DIR/pvs.json")" -eq 0 ] && [ "$(jq '.items | length' "$TEMP_DIR/pvcs.json")" -eq 0 ]; then
+            echo "PVCs, PVs and recorded EBS volumes removed."
+            return
+        fi
+        sleep 10
+    done
+    fail "Storage cleanup timed out; investigate remaining volumes before destroying EKS."
+}
+
+# Inspect the cluster and proposed destroy plan before any destructive action.
+if [ "$CLUSTER_COUNT" -eq 1 ]; then
+    aws eks update-kubeconfig --name "$CLUSTER_NAME" --region "$AWS_REGION" --kubeconfig "$KUBECONFIG"
+    kubectl get nodes
+    kubectl get ingress,services --all-namespaces
+    prepare_storage
+fi
 make_plan
 printf '\nIdentity: %s\nAccount: %s\nRegion: %s\nCluster: %s\nPlatform state: %s\nRetained IAM state: %s\n' \
-    "$CALLER" "$ACCOUNT" "$AWS_REGION" "$CLUSTER_NAME" "$PLATFORM_KEY" "$FOUNDATION_KEY"
-echo "WARNING: Kubernetes ingress and LoadBalancer services will be deleted."
+    "$CALLER" "$ACCOUNT" "$AWS_REGION" "${CLUSTER_NAME:-none}" "$PLATFORM_KEY" "$FOUNDATION_KEY"
 echo "Confirm the team has approved teardown, paused deployment/reconciliation and reviewed application data."
-read -r -p "Type DESTROY-LINKLY to continue: " CONFIRMATION
-[ "$CONFIRMATION" = DESTROY-LINKLY ] || { echo "Teardown cancelled."; exit 0; }
-
-# Keep controllers running until their AWS load balancers have been removed.
-kubectl delete ingress --all --all-namespaces --wait=true --timeout=10m
-LOAD_BALANCERS=$(kubectl get services --all-namespaces -o json | jq -r '
-    .items[] | select(.spec.type == "LoadBalancer") | [.metadata.namespace, .metadata.name] | @tsv
-')
-while IFS=$'\t' read -r NAMESPACE SERVICE; do
-    if [ -n "$SERVICE" ]; then
-        kubectl delete service "$SERVICE" --namespace "$NAMESPACE" --wait=true --timeout=10m
+if [ "$CLUSTER_COUNT" -eq 1 ]; then
+    echo "WARNING: Kubernetes ingress and LoadBalancer services will be deleted."
+    read -r -p "Type DESTROY-LINKLY to continue: " CONFIRMATION
+    [ "$CONFIRMATION" = DESTROY-LINKLY ] || { echo "Teardown cancelled."; exit 0; }
+    if [ "$STORAGE_COUNT" -gt 0 ]; then
+        read -r -p "Type DELETE-STORAGE to permanently delete the listed PVCs and EBS data: " APPROVAL
+        [ "$APPROVAL" = DELETE-STORAGE ] || { echo "Teardown cancelled."; exit 0; }
+        cleanup_storage
     fi
-done <<< "$LOAD_BALANCERS"
-
-# Do not destroy EKS while load balancers remain in its VPC.
-REMAINING_LBS=$(aws elbv2 describe-load-balancers --query "LoadBalancers[?VpcId=='$VPC_ID'].LoadBalancerArn" --output json)
-REMAINING_CLASSIC_LBS=$(aws elb describe-load-balancers --query "LoadBalancerDescriptions[?VPCId=='$VPC_ID'].LoadBalancerName" --output json)
-if [ "$(jq length <<< "$REMAINING_LBS")" -ne 0 ] || [ "$(jq length <<< "$REMAINING_CLASSIC_LBS")" -ne 0 ]; then
-    printf '%s\n%s\n' "$REMAINING_LBS" "$REMAINING_CLASSIC_LBS"
-    fail "Load balancers remain. Check ownership and wait for controller cleanup."
+    check_storage_empty
+    # Keep controllers running until their AWS resources have been removed.
+    kubectl delete ingress --all --all-namespaces --wait=true --timeout=10m
+    LOAD_BALANCERS=$(kubectl get services --all-namespaces -o json | jq -r '
+        .items[] | select(.spec.type == "LoadBalancer") | [.metadata.namespace, .metadata.name] | @tsv
+    ')
+    while IFS=$'\t' read -r NAMESPACE SERVICE; do
+        if [ -n "$SERVICE" ]; then
+            kubectl delete service "$SERVICE" --namespace "$NAMESPACE" --wait=true --timeout=10m
+        fi
+    done <<< "$LOAD_BALANCERS"
+    check_storage_empty
+    # Generate a fresh plan after Kubernetes cleanup.
+    make_plan
 fi
-check_storage
-
-# Generate a fresh plan after Kubernetes cleanup and review it again.
-make_plan
-[ "$(state_head "$FOUNDATION_KEY")" = "$FOUNDATION_BEFORE" ] || fail "Foundation state changed during teardown preparation."
+# Check for load balancers in every state-managed VPC, including VPC-only deployments.
+while IFS= read -r VPC_ID; do
+    [ -n "$VPC_ID" ] || continue
+    [[ "$VPC_ID" =~ ^vpc-[0-9a-f]+$ ]] || fail "Invalid VPC ID in state."
+    REMAINING_LBS=$(aws elbv2 describe-load-balancers --query "LoadBalancers[?VpcId=='$VPC_ID'].LoadBalancerArn" --output json)
+    REMAINING_CLASSIC_LBS=$(aws elb describe-load-balancers --query "LoadBalancerDescriptions[?VPCId=='$VPC_ID'].LoadBalancerName" --output json)
+    if [ "$(jq length <<< "$REMAINING_LBS")" -ne 0 ] || [ "$(jq length <<< "$REMAINING_CLASSIC_LBS")" -ne 0 ]; then
+        printf '%s\n%s\n' "$REMAINING_LBS" "$REMAINING_CLASSIC_LBS"
+        fail "Load balancers remain. Check ownership and wait for controller cleanup."
+    fi
+done <<< "$(jq -r '.[]' <<< "$VPCS")"
+[ "$(foundation_fingerprint)" = "$FOUNDATION_BEFORE" ] || fail "Foundation state changed during teardown preparation."
 read -r -p "Type CONFIRM-DESTROY to apply the reviewed plan: " APPROVAL
 if [ "$APPROVAL" != CONFIRM-DESTROY ]; then
-    echo "Terraform destruction cancelled. Kubernetes cleanup has already occurred."
+    echo "Terraform destruction cancelled. Any completed Kubernetes cleanup is not reversed."
     exit 0
 fi
-[ "$(state_head "$FOUNDATION_KEY")" = "$FOUNDATION_BEFORE" ] || fail "Foundation state changed before apply."
+[ "$(foundation_fingerprint)" = "$FOUNDATION_BEFORE" ] || fail "Foundation state changed before apply."
 terraform apply -input=false -lock-timeout=5m "$PLAN_FILE"
 
 # Verify both state objects remain and IAM state has not changed.
 aws s3api head-bucket --bucket "$STATE_BUCKET" --expected-bucket-owner "$EXPECTED_ACCOUNT" --region "$AWS_REGION"
 state_head "$PLATFORM_KEY" >/dev/null
-[ "$(state_head "$FOUNDATION_KEY")" = "$FOUNDATION_BEFORE" ] || fail "Foundation state fingerprint changed. Investigate before redeploying."
+[ "$(foundation_fingerprint)" = "$FOUNDATION_BEFORE" ] || fail "Foundation state fingerprint changed. Investigate before redeploying."
 echo "Platform teardown complete. State bucket and foundation state verified."
 echo "Run scripts/check-resources.sh to review remaining infrastructure and IAM."
