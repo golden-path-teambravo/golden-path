@@ -121,6 +121,29 @@ data "aws_iam_policy_document" "foundation_boundary" {
     }
   }
 
+  # Restrict instance launches to account launch templates
+  statement {
+    sid     = "RunWorkerInstances"
+    effect  = "Allow"
+    actions = ["ec2:RunInstances"]
+
+    resources = ["*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestedRegion"
+      values   = [var.aws_region]
+    }
+
+    condition {
+      test     = "ArnLike"
+      variable = "ec2:LaunchTemplate"
+      values = [
+        "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:launch-template/*"
+      ]
+    }
+  }
+
   # Restrict Auto Scaling group tagging permissions
   statement {
     sid    = "ManageAutoScalingTags"
