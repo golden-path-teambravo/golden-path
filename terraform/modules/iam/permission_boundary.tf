@@ -219,6 +219,7 @@ data "aws_iam_policy_document" "foundation_boundary" {
     }
   }
 
+  # Restrict CNI role passing to EKS and Pod Identity
   statement {
     sid     = "PassCNIRole"
     effect  = "Allow"
@@ -231,7 +232,10 @@ data "aws_iam_policy_document" "foundation_boundary" {
     condition {
       test     = "StringEquals"
       variable = "iam:PassedToService"
-      values   = ["pods.eks.amazonaws.com"]
+      values = [
+        "eks.amazonaws.com",
+        "pods.eks.amazonaws.com"
+      ]
     }
   }
 

@@ -217,7 +217,7 @@ data "aws_iam_policy_document" "terraform_apply_permissions" {
     }
   }
 
-  # Allow passing the CNI role to EKS Pod Identity
+  # Allow passing the CNI role to EKS and Pod Identity
   statement {
     sid     = "PassCNIRole"
     effect  = "Allow"
@@ -230,7 +230,10 @@ data "aws_iam_policy_document" "terraform_apply_permissions" {
     condition {
       test     = "StringEquals"
       variable = "iam:PassedToService"
-      values   = ["pods.eks.amazonaws.com"]
+      values = [
+        "eks.amazonaws.com",
+        "pods.eks.amazonaws.com"
+      ]
     }
   }
 
