@@ -22,6 +22,25 @@ data "aws_iam_policy_document" "terraform_plan_permissions" {
 
     resources = ["*"]
   }
+
+  # Allow Terraform to read Auto Scaling groups and tags
+  statement {
+    sid    = "ReadAutoScaling"
+    effect = "Allow"
+
+    actions = [
+      "autoscaling:DescribeAutoScalingGroups",
+      "autoscaling:DescribeTags"
+    ]
+
+    resources = ["*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestedRegion"
+      values   = [var.aws_region]
+    }
+  }
 }
 
 resource "aws_iam_role_policy" "terraform_plan" {
@@ -100,6 +119,26 @@ data "aws_iam_policy_document" "terraform_apply_permissions" {
     }
   }
 
+  # Allow Terraform to manage EKS Auto Scaling group tags
+  statement {
+    sid    = "ManageAutoScalingTags"
+    effect = "Allow"
+
+    actions = [
+      "autoscaling:CreateOrUpdateTags",
+      "autoscaling:DeleteTags"
+    ]
+
+    resources = [
+      "arn:aws:autoscaling:${var.aws_region}:${data.aws_caller_identity.current.account_id}:autoScalingGroup:*:autoScalingGroupName/eks-*"
+    ]
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestedRegion"
+      values   = [var.aws_region]
+    }
+  }
 
   statement {
     sid    = "ManageEKS"

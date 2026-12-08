@@ -22,6 +22,25 @@ data "aws_iam_policy_document" "plan_boundary" {
 
     resources = ["*"]
   }
+
+  # Restrict Auto Scaling read permissions
+  statement {
+    sid    = "ReadAutoScaling"
+    effect = "Allow"
+
+    actions = [
+      "autoscaling:DescribeAutoScalingGroups",
+      "autoscaling:DescribeTags"
+    ]
+
+    resources = ["*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestedRegion"
+      values   = [var.aws_region]
+    }
+  }
 }
 
 resource "aws_iam_policy" "plan_boundary" {
@@ -78,7 +97,6 @@ data "aws_iam_policy_document" "foundation_boundary" {
     }
   }
 
-
   # Restrict EKS worker launch template management permissions
   statement {
     sid    = "ManageLaunchTemplates"
@@ -103,7 +121,26 @@ data "aws_iam_policy_document" "foundation_boundary" {
     }
   }
 
+  # Restrict Auto Scaling group tagging permissions
+  statement {
+    sid    = "ManageAutoScalingTags"
+    effect = "Allow"
 
+    actions = [
+      "autoscaling:CreateOrUpdateTags",
+      "autoscaling:DeleteTags"
+    ]
+
+    resources = [
+      "arn:aws:autoscaling:${var.aws_region}:${data.aws_caller_identity.current.account_id}:autoScalingGroup:*:autoScalingGroupName/eks-*"
+    ]
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestedRegion"
+      values   = [var.aws_region]
+    }
+  }
 
   statement {
     sid    = "ManageEKS"
