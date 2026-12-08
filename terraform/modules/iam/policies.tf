@@ -212,20 +212,26 @@ data "aws_iam_policy_document" "terraform_apply_permissions" {
     }
   }
 
-  # Allow EKS to create its required service-linked roles
+  # Allow creation of required platform service-linked roles
   statement {
-    sid     = "CreateEKSServiceLinkedRoles"
+    sid     = "CreatePlatformServiceLinkedRoles"
     effect  = "Allow"
     actions = ["iam:CreateServiceLinkedRole"]
 
-    resources = ["*"]
+    resources = [
+      "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/aws-service-role/eks.amazonaws.com/*",
+      "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/aws-service-role/eks-nodegroup.amazonaws.com/*",
+      "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/aws-service-role/ec2-nat-gateway.amazonaws.com/*"
+    ]
 
     condition {
       test     = "StringEquals"
       variable = "iam:AWSServiceName"
+
       values = [
         "eks.amazonaws.com",
-        "eks-nodegroup.amazonaws.com"
+        "eks-nodegroup.amazonaws.com",
+        "ec2-nat-gateway.amazonaws.com"
       ]
     }
   }
