@@ -84,3 +84,15 @@ resource "aws_eks_node_group" "workers" {
 
   tags = var.tags
 }
+
+resource "aws_autoscaling_group_tag" "workers" {
+  for_each = var.tags
+
+  autoscaling_group_name = aws_eks_node_group.workers.resources[0].autoscaling_groups[0].name
+
+  tag {
+    key                 = each.key
+    value               = each.value
+    propagate_at_launch = false
+  }
+}
