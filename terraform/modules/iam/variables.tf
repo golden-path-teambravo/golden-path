@@ -17,3 +17,35 @@ variable "tags" {
     error_message = "Tags must contain non-empty team, service, environment and cost-centre values."
   }
 }
+
+# GitHub Actions configuration
+variable "github_repository" {
+  description = "Immutable GitHub OIDC repository identifier in owner@owner_id/repository@repository_id format"
+  type        = string
+  nullable    = false
+
+  validation {
+    condition = can(regex(
+      "^[A-Za-z0-9_.-]+@[0-9]+/[A-Za-z0-9_.-]+@[0-9]+$",
+      var.github_repository
+    ))
+
+    error_message = "GitHub repository must use the immutable OIDC format: owner@owner_id/repository@repository_id."
+  }
+}
+
+# Terraform remote state configuration
+variable "state_bucket_name" {
+  description = "S3 bucket storing Terraform remote state"
+  type        = string
+}
+
+variable "platform_state_key" {
+  description = "S3 object key for platform Terraform state"
+  type        = string
+}
+
+variable "aws_region" {
+  description = "Approved AWS deployment region"
+  type        = string
+}
