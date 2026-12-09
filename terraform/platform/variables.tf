@@ -38,10 +38,15 @@ variable "public_access_cidrs" {
   description = "CIDR blocks permitted to access the public EKS API endpoint"
   type        = list(string)
   nullable    = false
+  default     = ["0.0.0.0/0"]
 }
 
 variable "admin_principal_arns" {
   description = "IAM principals granted EKS cluster administrator access"
   type        = set(string)
   nullable    = false
+
+  default = [
+    "arn:aws:iam::264724983119:role/managed/AccountFullAccessRole"
+  ]
 }
