@@ -243,25 +243,45 @@ fi
 while IFS= read -r VPC_ID; do
     [ -n "$VPC_ID" ] || continue
     [[ "$VPC_ID" =~ ^vpc-[0-9a-f]+$ ]] || fail "Invalid VPC ID in state."
-    REMAINING_LBS=$(aws elbv2 describe-load-balancers --query "LoadBalancers[?VpcId=='$VPC_ID'].LoadBalancerArn" --output json)
-    REMAINING_CLASSIC_LBS=$(aws elb describe-load-balancers --query "LoadBalancerDescriptions[?VPCId=='$VPC_ID'].LoadBalancerName" --output json)
-    if [ "$(jq length <<< "$REMAINING_LBS")" -ne 0 ] || [ "$(jq length <<< "$REMAINING_CLASSIC_LBS")" -ne 0 ]; then
-        printf '%s\n%s\n' "$REMAINING_LBS" "$REMAINING_CLASSIC_LBS"
-        fail "Load balancers remain. Check ownership and wait for controller cleanup."
-    fi
+
+    for attempt in $(seq 1 60); do
+        echo "Checking load balancers in $VPC_ID (attempt $attempt/60)..."
+
+        REMAINING_LBS=$(aws elbv2 describe-load-balancers --query "LoadBalancers[?VpcId=='$VPC_ID'].LoadBalancerArn" --output json)
+        REMAINING_CLASSIC_LBS=$(aws elb describe-load-balancers --query "LoadBalancerDescriptions[?VPCId=='$VPC_ID'].LoadBalancerName" --output json)
+
+        LB_COUNT=$(jq -er 'if type == "array" then length else error("Invalid response") end' <<< "$REMAINING_LBS")
+        CLASSIC_LB_COUNT=$(jq -er 'if type == "array" then length else error("Invalid response") end' <<< "$REMAINING_CLASSIC_LBS")
+
+        if [ "$LB_COUNT" -eq 0 ] && [ "$CLASSIC_LB_COUNT" -eq 0 ]; then
+            echo "No load balancers remain in $VPC_ID."
+            break
+        fi
+
+        if [ "$attempt" -eq 60 ]; then
+            printf '%s\n%s\n' "$REMAINING_LBS" "$REMAINING_CLASSIC_LBS"
+            fail "Load balancer cleanup timed out. Check ownership and controller cleanup."
+        fi
+
+        sleep 10
+    done
 done <<< "$(jq -r '.[]' <<< "$VPCS")"
 [ "$(foundation_fingerprint)" = "$FOUNDATION_BEFORE" ] || fail "Foundation state changed during teardown preparation."
+
 read -r -p "Type CONFIRM-DESTROY to apply the reviewed plan: " APPROVAL
 if [ "$APPROVAL" != CONFIRM-DESTROY ]; then
     echo "Terraform destruction cancelled. Any completed Kubernetes cleanup is not reversed."
     exit 0
 fi
+
 [ "$(foundation_fingerprint)" = "$FOUNDATION_BEFORE" ] || fail "Foundation state changed before apply."
+
 terraform apply -input=false -lock-timeout=5m "$PLAN_FILE"
 
-# Verify both state objects remain and IAM state has not changed.
+# Verify the backend is preserved and foundation state remains unchanged.
 aws s3api head-bucket --bucket "$STATE_BUCKET" --expected-bucket-owner "$EXPECTED_ACCOUNT" --region "$AWS_REGION"
 state_head "$PLATFORM_KEY" >/dev/null
 [ "$(foundation_fingerprint)" = "$FOUNDATION_BEFORE" ] || fail "Foundation state fingerprint changed. Investigate before redeploying."
-echo "Platform teardown complete. State bucket and foundation state verified."
+
+echo "Platform teardown complete. State bucket preserved and foundation state unchanged."
 echo "Run scripts/check-resources.sh to review remaining infrastructure and IAM."
