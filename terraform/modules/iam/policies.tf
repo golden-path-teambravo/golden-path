@@ -1,0 +1,269 @@
+# Terraform plan permissions
+data "aws_iam_policy_document" "terraform_plan_permissions" {
+  source_policy_documents = [
+    data.aws_iam_policy_document.state_access.json
+  ]
+
+  statement {
+    sid    = "ReadInfrastructure"
+    effect = "Allow"
+
+    actions = [
+      "ec2:Describe*",
+      "eks:Describe*",
+      "eks:List*",
+      "iam:GetRole",
+      "iam:ListAttachedRolePolicies",
+      "iam:ListRolePolicies",
+      "iam:GetPolicy",
+      "iam:GetPolicyVersion",
+      "iam:GetRolePolicy"
+    ]
+
+    resources = ["*"]
+  }
+
+  # Allow Terraform to read Auto Scaling groups and tags
+  statement {
+    sid    = "ReadAutoScaling"
+    effect = "Allow"
+
+    actions = [
+      "autoscaling:DescribeAutoScalingGroups",
+      "autoscaling:DescribeTags"
+    ]
+
+    resources = ["*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestedRegion"
+      values   = [var.aws_region]
+    }
+  }
+}
+
+resource "aws_iam_role_policy" "terraform_plan" {
+  name   = "${var.project_name}-terraform-plan-policy"
+  role   = aws_iam_role.terraform_plan.name
+  policy = data.aws_iam_policy_document.terraform_plan_permissions.json
+}
+
+# Terraform apply permissions
+data "aws_iam_policy_document" "terraform_apply_permissions" {
+  source_policy_documents = [
+    data.aws_iam_policy_document.terraform_plan_permissions.json,
+    data.aws_iam_policy_document.state_write.json
+  ]
+
+  statement {
+    sid    = "ManageNetworking"
+    effect = "Allow"
+
+    actions = [
+      "ec2:CreateVpc",
+      "ec2:DeleteVpc",
+      "ec2:ModifyVpcAttribute",
+      "ec2:CreateSubnet",
+      "ec2:DeleteSubnet",
+      "ec2:ModifySubnetAttribute",
+      "ec2:CreateInternetGateway",
+      "ec2:DeleteInternetGateway",
+      "ec2:AttachInternetGateway",
+      "ec2:DetachInternetGateway",
+      "ec2:CreateNatGateway",
+      "ec2:DeleteNatGateway",
+      "ec2:AllocateAddress",
+      "ec2:ReleaseAddress",
+      "ec2:CreateRouteTable",
+      "ec2:DeleteRouteTable",
+      "ec2:AssociateRouteTable",
+      "ec2:DisassociateRouteTable",
+      "ec2:CreateRoute",
+      "ec2:DeleteRoute",
+      "ec2:ReplaceRoute",
+      "ec2:CreateTags",
+      "ec2:DeleteTags"
+    ]
+
+    resources = ["*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestedRegion"
+      values   = [var.aws_region]
+    }
+  }
+
+  # Allow Terraform to manage EKS worker launch templates
+  statement {
+    sid    = "ManageLaunchTemplates"
+    effect = "Allow"
+
+    actions = [
+      "ec2:CreateLaunchTemplate",
+      "ec2:DeleteLaunchTemplate",
+      "ec2:CreateLaunchTemplateVersion",
+      "ec2:DeleteLaunchTemplateVersions",
+      "ec2:ModifyLaunchTemplate"
+    ]
+
+    resources = [
+      "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:launch-template/*"
+    ]
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestedRegion"
+      values   = [var.aws_region]
+    }
+  }
+
+  # Allow instance launches using approved account launch templates
+  statement {
+    sid     = "RunWorkerInstances"
+    effect  = "Allow"
+    actions = ["ec2:RunInstances"]
+
+    resources = ["*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestedRegion"
+      values   = [var.aws_region]
+    }
+
+    condition {
+      test     = "ArnLike"
+      variable = "ec2:LaunchTemplate"
+      values = [
+        "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:launch-template/*"
+      ]
+    }
+  }
+  # Allow Terraform to manage EKS Auto Scaling group tags
+  statement {
+    sid    = "ManageAutoScalingTags"
+    effect = "Allow"
+
+    actions = [
+      "autoscaling:CreateOrUpdateTags",
+      "autoscaling:DeleteTags"
+    ]
+
+    resources = [
+      "arn:aws:autoscaling:${var.aws_region}:${data.aws_caller_identity.current.account_id}:autoScalingGroup:*:autoScalingGroupName/eks-*"
+    ]
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestedRegion"
+      values   = [var.aws_region]
+    }
+  }
+
+  statement {
+    sid    = "ManageEKS"
+    effect = "Allow"
+
+    actions = [
+      "eks:CreateCluster",
+      "eks:DeleteCluster",
+      "eks:UpdateClusterConfig",
+      "eks:UpdateClusterVersion",
+      "eks:CreateNodegroup",
+      "eks:DeleteNodegroup",
+      "eks:UpdateNodegroupConfig",
+      "eks:UpdateNodegroupVersion",
+      "eks:CreateAddon",
+      "eks:UpdateAddon",
+      "eks:DeleteAddon",
+      "eks:CreatePodIdentityAssociation",
+      "eks:UpdatePodIdentityAssociation",
+      "eks:DeletePodIdentityAssociation",
+      "eks:CreateAccessEntry",
+      "eks:UpdateAccessEntry",
+      "eks:DeleteAccessEntry",
+      "eks:AssociateAccessPolicy",
+      "eks:DisassociateAccessPolicy",
+      "eks:TagResource",
+      "eks:UntagResource"
+    ]
+
+    resources = ["*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestedRegion"
+      values   = [var.aws_region]
+    }
+  }
+
+  # Allow passing approved EKS roles
+  statement {
+    sid     = "PassApprovedRoles"
+    effect  = "Allow"
+    actions = ["iam:PassRole"]
+
+    resources = [
+      aws_iam_role.eks_cluster.arn,
+      aws_iam_role.eks_node.arn
+    ]
+
+    condition {
+      test     = "StringEquals"
+      variable = "iam:PassedToService"
+      values   = ["eks.amazonaws.com"]
+    }
+  }
+
+  # Allow passing the CNI role to EKS and Pod Identity
+  statement {
+    sid     = "PassCNIRole"
+    effect  = "Allow"
+    actions = ["iam:PassRole"]
+
+    resources = [
+      aws_iam_role.vpc_cni.arn
+    ]
+
+    condition {
+      test     = "StringEquals"
+      variable = "iam:PassedToService"
+      values = [
+        "eks.amazonaws.com",
+        "pods.eks.amazonaws.com"
+      ]
+    }
+  }
+
+  # Allow creation of required platform service-linked roles
+  statement {
+    sid     = "CreatePlatformServiceLinkedRoles"
+    effect  = "Allow"
+    actions = ["iam:CreateServiceLinkedRole"]
+
+    resources = [
+      "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/aws-service-role/eks.amazonaws.com/*",
+      "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/aws-service-role/eks-nodegroup.amazonaws.com/*",
+      "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/aws-service-role/ec2-nat-gateway.amazonaws.com/*"
+    ]
+
+    condition {
+      test     = "StringEquals"
+      variable = "iam:AWSServiceName"
+
+      values = [
+        "eks.amazonaws.com",
+        "eks-nodegroup.amazonaws.com",
+        "ec2-nat-gateway.amazonaws.com"
+      ]
+    }
+  }
+}
+
+resource "aws_iam_role_policy" "terraform_apply" {
+  name   = "${var.project_name}-terraform-apply-policy"
+  role   = aws_iam_role.terraform_apply.name
+  policy = data.aws_iam_policy_document.terraform_apply_permissions.json
+}
