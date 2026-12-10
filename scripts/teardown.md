@@ -2,199 +2,121 @@
 
 ## Overview
 
-The teardown process removes unused Linkly platform infrastructure between working sessions to reduce AWS costs while preserving the resources required for redeployment.
-
-It supports both complete platform deployments and partial deployments where only networking infrastructure exists.
-
-## Scripts
+Remove unused Linkly platform infrastructure between sessions to reduce AWS costs. Routine teardown preserves the IAM foundation and S3 backend so the platform can be recreated from Terraform.
 
 | Script | Purpose |
 |---|---|
-| `scripts/teardown.sh` | Safely destroys platform infrastructure and cleans up Kubernetes-created resources. |
-| `scripts/check-resources.sh` | Performs a read-only inventory of remaining AWS resources. |
+| `scripts/teardown.sh` | Cleans up Kubernetes-created resources and destroys the approved Terraform platform. |
+| `scripts/check-resources.sh` | Read-only inventory of AWS resources and expected IAM resources. |
 
-## Infrastructure Lifecycle
+Deployment order: **Bootstrap → IAM foundation → Platform → Workloads**. Teardown removes the platform in reverse dependency order, including Kubernetes cleanup before EKS and networking. IAM removal is a separate, explicitly approved operation; routine teardown never deletes IAM or bootstrap.
 
-```text
-Bootstrap → Foundation → Platform → Workloads → Teardown
-```
-
-Teardown targets only the platform infrastructure. The bootstrap and IAM foundation configurations are retained.
-
-| Destroyed | Retained |
-|---|---|
-| VPC and networking resources | S3 state bucket |
-| Regional NAT gateway | Terraform state files |
-| EKS cluster and worker nodes | IAM roles and policies |
-| Kubernetes ingress and load balancers | Permissions boundaries |
-| Approved persistent storage | GitHub OIDC provider |
-
-See the [Terraform documentation](../terraform/README.md) for infrastructure architecture and dependencies.
-
-## Prerequisites
-
-The operator requires:
-
-- AWS CLI v2
-- Terraform using the repository's approved version
-- Bash and jq
-- kubectl when EKS is deployed
-- Authorised AWS and Kubernetes access
-
-Before teardown:
-
-- Use the latest approved configuration from `main`.
-- Obtain team approval and notify active users.
-- Pause deployment pipelines and workload reconciliation.
-- Back up any application data that must be retained.
-- Keep load balancer and EBS CSI controllers running until cleanup completes.
-- Ensure the required platform Terraform variables are available.
-
-## AWS Configuration
+## AWS configuration
 
 | Setting | Value |
 |---|---|
-| AWS account | `264724983119` |
+| Account | `264724983119` |
 | Region | `eu-west-2` |
-| AWS profile | `linkly` |
+| Profile | `linkly` |
 | State bucket | `linkly-tfstate-264724983119-eu-west-2` |
-| Platform state | `platform/terraform.tfstate` |
+| Bootstrap state | `bootstrap/terraform.tfstate` |
 | Foundation state | `foundation/terraform.tfstate` |
+| Platform state | `platform/terraform.tfstate` |
 
-Run all commands from the repository root.
+See the [Terraform README](../terraform/README.md) for backend configuration, state locking, IAM and deployment instructions.
+
+## Prerequisites
+
+- Use the approved configuration from `main` and repository-pinned Terraform and provider versions.
+- Install Bash, AWS CLI v2, Terraform, jq and kubectl (only needed when EKS exists).
+- Use authorised temporary AWS credentials and, for EKS, Kubernetes access permitting the required cleanup.
+- Obtain team approval, stop concurrent Terraform operations and pause deployment pipelines and workload reconciliation. Keep storage and load balancer controllers running until cleanup completes.
+- Back up required application data and make the same required platform input variables available as during deployment. Never commit credentials, sensitive variables or state.
+
+## Run teardown
+
+From the repository root:
 
 ```bash
 export AWS_PROFILE=linkly
-chmod +x scripts/teardown.sh scripts/check-resources.sh
-```
-
-## Running the Teardown
-
-### 1. Check Existing Resources
-
-Authenticate with AWS and review the running infrastructure:
-
-```bash
 aws login --profile linkly
 ./scripts/check-resources.sh
 ```
 
-### 2. Choose the Teardown Mode
+Review the inventory before proceeding. The teardown script also authenticates and verifies the target account.
 
-**Standard teardown:**
+### Standard teardown
 
 ```bash
 ./scripts/teardown.sh
 ```
 
-The script automatically detects the EKS cluster from Terraform state.
+| Deployment | Behaviour |
+|---|---|
+| Bootstrap or IAM only, no platform state | No destruction attempted; review inventory for unmanaged resources or unexpected missing state. |
+| VPC/NAT without EKS | Skip Kubernetes and proceed to the platform destroy plan and load balancer checks. |
+| EKS without persistent storage | Clean up Kubernetes resources before Terraform destruction. |
+| EKS with persistent storage | Stop unless storage cleanup is explicitly requested and supported. |
 
-If no cluster exists, Kubernetes cleanup is skipped and the script proceeds to the Terraform destroy plan. This allows VPC and NAT gateway resources to be removed independently of EKS.
-
-**Teardown with persistent storage:**
+### Approved persistent storage deletion
 
 ```bash
 ./scripts/teardown.sh --delete-storage
 ```
 
-Use this option when the team has approved permanent deletion of application data, including storage used by Prometheus and Alertmanager.
+Use only after the team approves permanent deletion of application data, including monitoring data. Stop workloads using PVCs before execution. Automatic cleanup supports bound EBS CSI volumes with a `Delete` reclaim policy. Retained, unsupported, unbound or actively used storage requires manual review. Do not bypass storage checks or force-remove finalizers.
 
-Workloads using persistent storage must be stopped before running the script.
+### Confirmation and cleanup
 
-Automatic storage cleanup supports bound EBS CSI volumes with a `Delete` reclaim policy. Retained, unsupported or actively used volumes require manual review.
+1. Review the initial Terraform plan. When EKS exists, enter `DESTROY-LINKLY` to approve Kubernetes cleanup.
+2. If storage exists and `--delete-storage` was supplied, review the listed PVCs and EBS volumes, then enter `DELETE-STORAGE`. The script verifies storage has not changed, deletes approved PVCs and waits for their PVs and recorded EBS volumes to disappear.
+3. Ingress and LoadBalancer services are removed, and a fresh destroy plan is generated when EKS cleanup has occurred. The script checks both AWS load balancer types in each state-managed VPC every 10 seconds, for up to 60 attempts per VPC. It stops if cleanup does not complete.
+4. Review the final destroy plan and enter `CONFIRM-DESTROY` to apply it. For VPC-only deployments this is the only destruction prompt. The saved plan executes without another Terraform confirmation.
 
-### 3. Approve Kubernetes Cleanup
+Cancelling the final plan does not reverse earlier Kubernetes cleanup. If a check fails, investigate before retrying; do not blindly delete remaining resources.
 
-When EKS exists, review the initial destroy plan and type:
-
-```text
-DESTROY-LINKLY
-```
-
-The script removes Kubernetes ingress and LoadBalancer services.
-
-If persistent storage deletion has been requested, an additional confirmation is required:
-
-```text
-DELETE-STORAGE
-```
-
-The script deletes the approved persistent volume claims and verifies that the corresponding persistent volumes and EBS volumes have been removed.
-
-### 4. Approve Terraform Destruction
-
-Review the final Terraform destroy plan and type:
-
-```text
-CONFIRM-DESTROY
-```
-
-Terraform destroys the platform infrastructure while protecting the S3 backend and IAM foundation.
-
-For VPC-only deployments, this is the only destruction confirmation required.
-
-Cancelling at this stage does not restore Kubernetes resources or data already removed during cleanup.
-
-### 5. Verify Remaining Resources
+## Verify remaining resources and costs
 
 ```bash
 ./scripts/check-resources.sh
 ```
 
-Review the inventory to confirm that unwanted platform resources have been removed and that the IAM foundation and Terraform state remain intact.
+The inventory checks the protected S3 bucket, current state objects, expected IAM resources and regional infrastructure. It distinguishes IAM resources recorded in Terraform state from expected absence, unexpected missing resources, unmanaged resources and API errors. An absent resource is not proof it was never deployed. Unexpected resources or failed checks return a non-zero exit status.
 
-Investigate unexpected resources before deleting anything manually.
+A successful inventory does not prove zero remaining costs. Review the output and confirm ownership of resources in the shared AWS account before any manual cleanup. Check AWS Cost Explorer separately, allowing for billing data delays.
 
-## Safety Controls
+| Deliberately retained or potentially remaining | Cost |
+|---|---|
+| IAM roles, policies, boundaries and GitHub OIDC | No direct IAM charge |
+| S3 state, versions and requests | Storage and request charges |
+| Retained EBS volumes and snapshots | Storage charges |
+| ECR images and CloudWatch logs | Storage and applicable service charges |
 
-The teardown script includes:
+Investigate any remaining unwanted EKS clusters, EC2 instances, NAT gateways, load balancers, public IPs, volumes or VPC endpoints. Resources outside platform state are not automatically deleted by Terraform.
 
-- AWS account and region verification.
-- Terraform backend, state and workspace verification.
-- Automatic EKS cluster detection.
-- Explicit confirmation before destructive operations.
-- Persistent storage approval and deletion verification.
-- Checks for remaining AWS load balancers.
-- Destroy plan checks protecting IAM and the state bucket.
-- Foundation state verification before and after teardown.
-- Immediate termination when critical checks fail.
+## Safety and redeployment
 
-The script uses temporary AWS credentials and does not store permanent access keys.
+The teardown script validates the AWS account, initialized backend, workspace, state and cluster identity; isolates its temporary files; checks the saved destroy plan for protected IAM and state bucket changes; and verifies that foundation state remains unchanged and the platform state and bucket still exist after apply. These checks do not replace team coordination or AWS access controls.
 
-## Recreating the Platform
+To recreate the platform, reuse the existing bootstrap and IAM foundation, initialise and plan `terraform/platform` with the approved inputs, then deploy through the approved workflow. Restore workloads and required data. If IAM was separately removed, redeploy foundation first using the approved administrator procedure.
 
-The bootstrap and IAM foundation do not need to be redeployed after routine teardown.
+IAM destruction is intentionally not part of this script. Any separately approved IAM removal must verify that dependent workloads, platform resources and automation no longer need the roles. Never delete the active S3 backend.
+
+## Validation and acceptance
+
+Before merging changes, run:
 
 ```bash
-aws login --profile linkly
-terraform -chdir=terraform/platform init
-terraform -chdir=terraform/platform validate
-terraform -chdir=terraform/platform plan
+bash -n scripts/teardown.sh
+bash -n scripts/check-resources.sh
+shellcheck scripts/teardown.sh scripts/check-resources.sh
+git diff --check
 ```
 
-Review the plan and deploy through the approved GitHub Actions workflow.
-
-Restore the required Kubernetes workloads, monitoring services and application data before resuming normal operations.
-
-## Remaining AWS Costs
-
-Teardown reduces infrastructure costs but does not guarantee zero AWS charges.
-
-| Retained resource | Potential cost |
-|---|---|
-| S3 Terraform state and historical versions | Storage and requests |
-| IAM roles, policies and OIDC | No direct charge |
-| Retained EBS volumes and snapshots | Storage |
-| ECR images | Storage |
-| CloudWatch logs | Storage and ingestion |
-
-Use `check-resources.sh` and AWS Cost Explorer to investigate remaining resources and actual charges.
-
-The resource inventory is not a complete billing report.
+Use mocked AWS, Terraform and kubectl commands to test critical safety paths without touching infrastructure. Record results in PR #8. After deployment, obtain approval for a live teardown, verify remaining resources and billing, recreate the stack from Terraform and record evidence on TEAMBRAVO-23. Static checks alone do not satisfy the live acceptance criteria.
 
 ## References
 
-- [AWS EKS Cluster Deletion](https://docs.aws.amazon.com/eks/latest/userguide/delete-cluster.html)
-- [Terraform Destroy](https://developer.hashicorp.com/terraform/cli/commands/destroy)
-- [Kubernetes Persistent Volumes](https://kubernetes.io/docs/concepts/storage/persistent-volumes/)
-- [AWS Cost Explorer](https://aws.amazon.com/aws-cost-management/aws-cost-explorer/)
+- [Amazon EKS cluster deletion](https://docs.aws.amazon.com/eks/latest/userguide/delete-cluster.html)
+- [Terraform apply and saved plans](https://developer.hashicorp.com/terraform/cli/commands/apply)
+- [Kubernetes persistent volumes](https://kubernetes.io/docs/concepts/storage/persistent-volumes/)
