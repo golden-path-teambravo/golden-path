@@ -14,7 +14,8 @@ data "aws_iam_policy_document" "state_access" {
 
       values = [
         var.platform_state_key,
-        "${var.platform_state_key}.tflock"
+        "${var.platform_state_key}.tflock",
+        var.foundation_state_key
       ]
     }
   }
@@ -26,6 +27,16 @@ data "aws_iam_policy_document" "state_access" {
 
     resources = [
       "arn:aws:s3:::${var.state_bucket_name}/${var.platform_state_key}"
+    ]
+  }
+
+  statement {
+    sid     = "ReadFoundationState"
+    effect  = "Allow"
+    actions = ["s3:GetObject"]
+
+    resources = [
+      "arn:aws:s3:::${var.state_bucket_name}/${var.foundation_state_key}"
     ]
   }
 
