@@ -35,10 +35,21 @@ variable "disk_size" {
 }
 
 variable "public_access_cidrs" {
-  description = "CIDR blocks permitted to access the public EKS API endpoint"
+  description = "Approved public IPv4 CIDRs permitted to access the EKS API endpoint"
   type        = list(string)
   nullable    = false
-  default     = ["0.0.0.0/0"]
+
+  validation {
+    condition = (
+      length(var.public_access_cidrs) > 0 &&
+      alltrue([
+        for cidr in var.public_access_cidrs :
+        try(can(cidrnetmask(cidr)) && endswith(cidr, "/32"), false)
+      ])
+    )
+
+    error_message = "Provide at least one valid IPv4 /32 CIDR."
+  }
 }
 
 variable "admin_principal_arns" {
