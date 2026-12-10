@@ -1,0 +1,59 @@
+# Argo CD Helm values for the Linkly platform (TEAMBRAVO-41).
+# Chart: argo-cd 10.20.6 (Argo CD v3.6.4) from https://argoproj.github.io/argo-helm
+# Installed by scripts/bootstrap-argocd.sh. The configs below already match
+# the chart defaults; they are pinned so a chart upgrade cannot quietly
+# change them. dex and notifications are real changes from the defaults.
+
+configs:
+  cm:
+    # The local admin account is the only login, reached via port-forward.
+    admin.enabled: true
+    # No browser terminal into pods.
+    exec.enabled: false
+    # No anonymous access.
+    users.anonymous.enabled: false
+
+  rbac:
+    # Users with no explicit role get no access.
+    policy.default: ""
+
+  ssh:
+    # Argo CD only connects to GitHub. These are GitHub's published host
+    # keys (https://api.github.com/meta), so host verification stays on
+    # and no other Git host is trusted.
+    knownHosts: |
+      github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
+      github.com ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=
+      github.com ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCj7ndNxQowgcQnjshcLrqPEiiphnt+VTTvDP6mHBL9j1aNUkY4Ue1gvwnGLVlOhGeYrnZaMgRK6+PKCUXaDbC7qtbW8gIkhL7aGCsOr/C56SJMy/BCZfxd1nWzAOxSDPgVsmerOBYfNqltV9/hWCqBywINIR+5dIg6JTJ72pcEpEjcYgXkE2YEFXV1JHnsKgbLWNlhScqb2UmyRkQyytRLtL+38TGxkxCflmO+5Z8CSSNY7GidjMIZ7Q4zMjA2n1nGrlTDkzwDCsw+wqFPGQA179cnfGWOWRVruj16z6XyvxvjJwbz0wQZ75XK5tKSb7FNyeIEs4TT4jk+S4dhPeAUC5y+bDYirYgM4GC7uEnztnZyaVWQ7B381AK4Qdrwt51ZqExKbQpTUNn+EjqoTwvqNj4kqx5QUCI0ThS/YkOxJCXmPUWZbhjpCg56i+2aB6CmK2JGhn57K5mj0MNdBXA4/WnwH6XoPWJzK5Nyu2zB3nAZp+S5hpQs+p1vN1/wsjk=
+
+# Single sign-on is not used; the admin login is enough for the simulation.
+dex:
+  enabled: false
+
+# No Slack or email alerts are needed for this ticket.
+notifications:
+  enabled: false
+
+# Small requests sized for 3 x t3.medium nodes and a handful of apps
+# (250m CPU and 640Mi in total). Memory limits stop one component
+# starving the node; CPU is left unlimited so syncs are not throttled.
+controller:
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { memory: 512Mi }
+repoServer:
+  resources:
+    requests: { cpu: 50m, memory: 128Mi }
+    limits: { memory: 512Mi }
+server:
+  resources:
+    requests: { cpu: 50m, memory: 128Mi }
+    limits: { memory: 256Mi }
+applicationSet:
+  resources:
+    requests: { cpu: 25m, memory: 64Mi }
+    limits: { memory: 128Mi }
+redis:
+  resources:
+    requests: { cpu: 25m, memory: 64Mi }
+    limits: { memory: 128Mi }
