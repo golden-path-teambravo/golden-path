@@ -18,9 +18,9 @@ module "eks" {
   private_subnet_ids  = module.vpc.private_subnet_ids
   public_access_cidrs = var.public_access_cidrs
 
-  eks_cluster_role_arn = data.aws_iam_role.eks_cluster.arn
-  eks_node_role_arn    = data.aws_iam_role.eks_node.arn
-  vpc_cni_role_arn     = data.aws_iam_role.vpc_cni.arn
+  eks_cluster_role_arn = data.terraform_remote_state.foundation.outputs.eks_cluster_role_arn
+  eks_node_role_arn    = data.terraform_remote_state.foundation.outputs.eks_node_role_arn
+  vpc_cni_role_arn     = data.terraform_remote_state.foundation.outputs.vpc_cni_role_arn
 
   admin_principal_arns = var.admin_principal_arns
 

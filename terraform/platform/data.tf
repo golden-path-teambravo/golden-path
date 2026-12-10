@@ -1,11 +1,11 @@
-data "aws_iam_role" "eks_cluster" {
-  name = "${local.project_name}-eks-cluster-role"
-}
+data "terraform_remote_state" "foundation" {
+  backend = "s3"
 
-data "aws_iam_role" "eks_node" {
-  name = "${local.project_name}-eks-node-role"
-}
-
-data "aws_iam_role" "vpc_cni" {
-  name = "${local.project_name}-vpc-cni-role"
+  config = {
+    bucket              = "linkly-tfstate-264724983119-eu-west-2"
+    key                 = "foundation/terraform.tfstate"
+    region              = "eu-west-2"
+    encrypt             = true
+    allowed_account_ids = ["264724983119"]
+  }
 }
