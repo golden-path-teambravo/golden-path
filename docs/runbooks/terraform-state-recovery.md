@@ -1,0 +1,566 @@
+# Terraform state recovery
+
+How to recover a previous version of a Terraform state file from the versioned S3 backend, and how the procedure is tested on a disposable state (TEAMBRAVO-50).
+
+Live recovery affects shared infrastructure. Follow [Recovering live state](#recovering-live-state) only with team approval.
+
+## Objectives and acceptance criteria
+
+The test practises restoring a previous S3 version of a **disposable** state key. Live bootstrap, foundation (IAM) and platform state stay untouched.
+
+The ticket is done when:
+
+- The test state is recovered and its contents are verified.
+- All test artefacts are removed.
+- The recovery steps are documented. No state is committed.
+
+The test needs the London backend and coordination with TEAMBRAVO-23 (foundation teardown) before any write to the bucket.
+
+## Backend
+
+| Setting | Value |
+|---|---|
+| Account / region | `264724983119` / `eu-west-2` |
+| Bucket | `linkly-tfstate-264724983119-eu-west-2` |
+| Live state keys | `bootstrap/terraform.tfstate`, `foundation/terraform.tfstate`, `platform/terraform.tfstate` |
+| Locking | Native S3 lockfile, `<key>.tflock` |
+| Versioning | Enabled. MFA Delete is not configured. |
+| Encryption / public access | SSE-S3 (AES256) / all four blocks on |
+| Lifecycle rules | None, so previous versions are kept indefinitely |
+| Object Lock / bucket policy | None |
+
+Two things follow from this:
+
+- **Any version can be restored**, because nothing expires old versions.
+- **Versioning is not a complete backup.** Anyone with `s3:DeleteObjectVersion` in the account can permanently delete versions. There is no Object Lock or MFA Delete to prevent it.
+
+## How recovery works
+
+A restore **copies** a known-good version back on top of the key with `copy-object`. S3 stores the copy as a new current version and keeps every older version, including the bad one, for investigation. Recovery never deletes versions.
+
+- **Corrupted state:** the newest version is unreadable or wrong. Restore the last good version.
+- **Lost state:** the object was deleted, so a delete marker is now the newest version and Terraform sees an empty state. Restore the last good version.
+
+## Recovering live state
+
+**Before you start:**
+
+1. Stop all pipelines and local Terraform runs for the affected root. Tell the team in the team thread and agree who is operating.
+2. Read [Safety precautions](#safety-precautions-and-rollback).
+3. Run every command from Git Bash with the `linkly` profile.
+
+**Steps:**
+
+1. Set the variables and check the account:
+
+   ```bash
+   export AWS_PROFILE=linkly AWS_REGION=eu-west-2 AWS_PAGER=""
+   ACCOUNT=264724983119
+   BUCKET=linkly-tfstate-264724983119-eu-west-2
+   KEY=platform/terraform.tfstate   # the affected state
+   S3=(--bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT")
+   aws sts get-caller-identity --query Account --output text   # must print 264724983119
+   ```
+
+2. Confirm nobody holds the lock. The command must fail with `(404)`. Any other error means you can't tell, so stop.
+
+   ```bash
+   aws s3api head-object "${S3[@]}" --key "$KEY.tflock"
+   ```
+
+3. List the key's history, newest first:
+
+   ```bash
+   aws s3api list-object-versions "${S3[@]}" --prefix "$KEY" --output table --query \
+     "[(Versions||\`[]\`)[?Key=='$KEY'].[LastModified,VersionId,Size,IsLatest], (DeleteMarkers||\`[]\`)[?Key=='$KEY'].[LastModified,VersionId,'DELETE-MARKER',IsLatest]][]"
+   ```
+
+4. Record the current version ID, for rollback. Then download the candidate version into a private local folder and check it:
+
+   ```bash
+   GOOD=<version id to restore>
+   CURRENT=<current version id or delete marker id>
+   umask 077; SAFE="$(mktemp -d)"
+   aws s3api get-object "${S3[@]}" --key "$KEY" --version-id "$GOOD" "$SAFE/candidate.tfstate" >/dev/null
+   python -I -c 'import json,sys;d=json.load(open(sys.argv[1]));print("serial",d["serial"],"lineage",d["lineage"],"resources",len(d["resources"]))' "$SAFE/candidate.tfstate"
+   sha256sum "$SAFE/candidate.tfstate"
+   ```
+
+   The lineage must match the root's lineage. Live state can contain secrets: never print it, share it or commit it.
+
+5. Restore by copying the good version back. The key and version ID must be URL-encoded in `--copy-source`.
+
+   ```bash
+   enc() { python -I -c 'import sys,urllib.parse as u;print(u.quote(sys.argv[1],safe=sys.argv[2]))' "$1" "$2"; }
+   aws s3api copy-object "${S3[@]}" --key "$KEY" \
+     --copy-source "$BUCKET/$(enc "$KEY" /)?versionId=$(enc "$GOOD" '')" \
+     --expected-source-bucket-owner "$ACCOUNT" --server-side-encryption AES256 \
+     --query VersionId --output text
+   ```
+
+6. Verify the restore:
+   - The new current object's SHA-256 matches `candidate.tfstate`.
+   - `terraform state list` shows the expected resources.
+   - `terraform plan` (never `apply`) shows no unexpected changes. Review every change it does show with the team before any apply.
+
+7. Delete the local copies (`rm -rf "$SAFE"`), post the outcome, then resume pipelines.
+
+## Practice test on a disposable state
+
+The test runs the procedure above end to end on a throwaway key. It uses [`tb50.sh`](#appendix-test-script), kept in this runbook so nothing permanent is added to the repository.
+
+### Test key
+
+Each run uses a unique key that cannot collide with live state:
+
+```text
+recovery-test/teambravo-50/<UTC timestamp>-<6 hex characters>/terraform.tfstate
+```
+
+The script checks the key against that exact pattern and against the three live keys before any AWS call that uses it.
+
+### Prerequisites
+
+- **Terraform 1.16.2**, the repository pin, installed separately. See [Terraform 1.16.2 verification](#terraform-1162-verification).
+- **AWS CLI v2, Python 3 and Git Bash**, signed in with `aws login --profile linkly`.
+- **No credentials in environment variables.** The script refuses to run if `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` or `AWS_SESSION_TOKEN` is set.
+- **A local evidence folder outside every Git repository**, passed as `WORK`. Nothing in it is deleted automatically.
+- **TEAMBRAVO-23 coordinated and the test window posted in the team thread.** No Terraform applies or teardowns may run during the window.
+
+### Disposable configuration
+
+`create` writes this to `$WORK/root/main.tf`. It uses Terraform's built-in `terraform_data` resource, so it creates no AWS resources and downloads no provider.
+
+```hcl
+terraform {
+  required_version = "= 1.16.2"
+  backend "s3" {
+    bucket              = "linkly-tfstate-264724983119-eu-west-2"
+    region              = "eu-west-2"
+    profile             = "linkly"
+    encrypt             = true
+    use_lockfile        = true
+    allowed_account_ids = ["264724983119"]
+    # key is passed at init and must be under recovery-test/teambravo-50/
+  }
+}
+
+variable "marker" {
+  type = string
+}
+
+resource "terraform_data" "recovery_test" {
+  input = var.marker
+}
+```
+
+### Running the test
+
+Run each phase separately and review its output before the next:
+
+```bash
+export TF_BIN="$HOME/tools/terraform-1.16.2/terraform.exe"   # path to Terraform 1.16.2
+WORK="<evidence folder>/run-$(date -u +%Y%m%dT%H%M%SZ)"; export WORK
+bash tb50.sh preflight        # read-only checks
+bash tb50.sh create           # writes v1, v2, v3 of the test state
+bash tb50.sh corrupt          # corrupt, then restore v3 and verify
+bash tb50.sh lose             # delete (marker only), then restore v3 and verify
+bash tb50.sh cleanup-list     # read-only: lists what cleanup would delete
+#   review $WORK/delete-list.tsv before continuing
+bash tb50.sh cleanup-delete   # permanently deletes the listed test versions only
+```
+
+| Phase | What it does | Writes to S3 |
+|---|---|---|
+| `preflight` | Checks the account, bucket owner, region, versioning and the Terraform version. Records live state metadata (HEAD only). | No |
+| `create` | Records a live-state baseline and checks the run prefix is empty. Applies the configuration with markers `v1`, `v2` and `v3`. Saves each version's ID, SHA-256, serial and lineage. | Test key |
+| `corrupt` | Uploads a truncated copy of v3, so `terraform plan` must fail. Restores v3 with `copy-object`, then verifies. | Test key |
+| `lose` | Deletes the object without a version ID, which only adds a delete marker. `state list` must be empty and `plan -detailed-exitcode` must return 2. Restores v3, then verifies. | Test key |
+| `cleanup-list` | Lists every version and delete marker of exactly the test state and its lockfile. Stops if the run prefix holds anything else. Saves the list's SHA-256. | No |
+| `cleanup-delete` | Re-checks each listed key and version ID, then deletes them one at a time. Confirms the run prefix is empty. | Test key and lockfile (permanent) |
+| `rebaseline` | Records a new live-state baseline, only after a change has been investigated | No |
+
+### Verification
+
+After each restore, the script aborts unless all of these hold:
+
+- The SHA-256 of the current object equals the SHA-256 of v3.
+- The serial and lineage equal v3's, and the stored marker is `v3`.
+- `terraform state list` returns exactly `terraform_data.recovery_test`.
+- `terraform plan -detailed-exitcode` returns `0` (no changes).
+
+Corruption must make `plan` fail. Loss must make it propose recreating the resource (exit `2`), and that plan is never applied.
+
+### Cleanup
+
+Only `cleanup-delete` deletes anything, and it deletes only:
+
+- versions and delete markers whose key is **exactly** the run's `terraform.tfstate` or `terraform.tfstate.tflock`;
+- entries listed by `cleanup-list` and reviewed by the operator. It stops if the list file changed after review.
+
+Each version ID is checked to exist exactly once before it is deleted. Afterwards the run prefix must be empty, and live state metadata must equal the baseline. Keep the `WORK` folder until the evidence has been recorded on the ticket, then delete it.
+
+## Safety precautions and rollback
+
+- **Never write, restore or delete live state during the test.** The script reads live state with HEAD requests only, never downloading contents. It stops if live metadata changes, or if any check cannot tell a missing object (404) from an access problem (403).
+- **Every write checks first that the test lock is absent.**
+- **Credentials come only from the `linkly` profile.** Logs hold only the script's own messages, version IDs, hashes and AWS error codes. Terraform output stays in `WORK`.
+- **Never commit state, plans, version lists or the `WORK` folder.**
+- **Never delete versions to recover.** Always copy the good version forward.
+- **Rollback of a restore:** copy the version recorded as `CURRENT` back the same way as in step 5. If `CURRENT` was a delete marker, roll back with `aws s3api delete-object "${S3[@]}" --key "$KEY"`, which adds a new delete marker.
+- **If a test phase fails:** stop. The evidence stays in `WORK`. Check `evidence.log`, then either re-run the phase or go straight to `cleanup-list` and `cleanup-delete`. If live metadata changed, find out who changed it before running `rebaseline`.
+
+## Terraform 1.16.2 verification
+
+Install the pinned version in its own folder without changing `PATH` or replacing other Terraform installs. Check both the signature and the checksum:
+
+```bash
+V=1.16.2; OS=windows_amd64   # or linux_amd64, darwin_arm64, darwin_amd64
+B="https://releases.hashicorp.com/terraform/$V"
+curl -fsSL --proto '=https' --remote-name-all \
+  "$B/terraform_${V}_${OS}.zip" "$B/terraform_${V}_SHA256SUMS" "$B/terraform_${V}_SHA256SUMS.sig"
+GNUPGHOME="$(mktemp -d)"; export GNUPGHOME   # throwaway keyring
+curl -fsSL --proto '=https' https://www.hashicorp.com/.well-known/pgp-key.txt | gpg --batch --import
+gpg --batch --fingerprint security@hashicorp.com   # must show C874 011F 0AB4 0511 0D02 1055 3436 5D94 72D7 468F
+gpg --batch --verify "terraform_${V}_SHA256SUMS.sig" "terraform_${V}_SHA256SUMS"
+grep "terraform_${V}_${OS}.zip" "terraform_${V}_SHA256SUMS" | sha256sum -c -
+mkdir -p "$HOME/tools/terraform-$V" && unzip -q -n "terraform_${V}_${OS}.zip" -d "$HOME/tools/terraform-$V"
+"$HOME/tools/terraform-$V/terraform" version   # must report Terraform v1.16.2
+```
+
+Confirm the fingerprint against a second source, such as HashiCorp's [security page](https://www.hashicorp.com/en/trust/security) or `keys.openpgp.org`.
+
+## Evidence
+
+### Read-only preflight (2026-12-10, 18:59 UTC)
+
+| Check | Result |
+|---|---|
+| Profile and account | `linkly`, `264724983119` |
+| Bucket owner and region | Owned by `264724983119`, `eu-west-2` |
+| Versioning | `Enabled` (MFA Delete not configured) |
+| Encryption / public access | AES256 / all four blocks on |
+| Lifecycle / Object Lock / bucket policy | None / none / none |
+| `recovery-test/teambravo-50/` | Empty: no versions or delete markers |
+| Live state metadata (HEAD only) | All three keys present. Nothing was downloaded or changed. |
+
+### Terraform 1.16.2 (2026-12-10)
+
+| Check | Result |
+|---|---|
+| Signing key fingerprint | `C874011F0AB405110D02105534365D9472D7468F`. It matched in HashiCorp's `.well-known` key, `keys.openpgp.org` and HashiCorp's security page. |
+| `SHA256SUMS` signature | Good signature from HashiCorp Security (signing subkey `C820C6D5CD27AB87`) |
+| `terraform_1.16.2_windows_amd64.zip` | SHA-256 `6ef140ce1d399dc43b8315194176ddc2dfb5c21d607968e82ef20a55cfff40d0`, matches `SHA256SUMS` |
+| Binary | Reports `Terraform v1.16.2` |
+
+### Script checks
+
+`bash -n` and ShellCheck 0.12.0 pass. Local guard tests pass:
+
+- environment credentials are refused;
+- an evidence folder inside a Git repository is refused;
+- phases that need an existing run stop when there isn't one;
+- a 404 is classed as absent and a 403 as an access problem.
+
+### Live test
+
+Pending. Recorded here after the run: run ID, the v1–v3 version IDs and SHA-256 values, corruption and loss detection, both verifications, the cleanup list and result, and live metadata before and after.
+
+## Acceptance-test checklist
+
+- [x] London backend verified: account, owner, region and versioning (read-only)
+- [x] Terraform 1.16.2 verified by signature and checksum
+- [x] Test procedure, safety checks and cleanup documented
+- [ ] TEAMBRAVO-23 coordination confirmed and test window posted
+- [ ] Unique test prefix confirmed empty before the first write
+- [ ] Three test state versions created
+- [ ] Corruption detected; previous version restored; checksum, serial, lineage and plan verified
+- [ ] Loss detected; previous version restored; checksum, serial, lineage and plan verified
+- [ ] Test state and lockfile versions and delete markers removed; run prefix empty
+- [ ] Live state metadata unchanged from baseline
+- [ ] Evidence recorded on TEAMBRAVO-50, with no state contents
+
+## Appendix: test script
+
+Save as `tb50.sh` outside the repository and run it as shown in [Running the test](#running-the-test).
+
+```bash
+#!/usr/bin/env bash
+# TEAMBRAVO-50: practise restoring a previous S3 version of a disposable
+# Terraform state. Live bootstrap, foundation and platform state are never
+# written, restored or downloaded; only their metadata is read (HEAD).
+#
+# Usage: tb50.sh <preflight|create|corrupt|lose|cleanup-list|cleanup-delete|rebaseline>
+# Inputs (environment):
+#   TF_BIN  path to Terraform 1.16.2
+#   WORK    local evidence folder outside every Git repository; never deleted
+set -Eeuo pipefail
+umask 077
+
+# Credentials come only from the linkly profile. Environment keys would
+# silently override it, so they are refused.
+for v in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN; do
+  [[ -z "${!v:-}" ]] || { echo "ABORT: unset $v; only AWS_PROFILE=linkly is allowed" >&2; exit 1; }
+done
+export AWS_PROFILE=linkly AWS_REGION=eu-west-2 AWS_PAGER=""
+
+ACCOUNT=264724983119
+REGION=eu-west-2
+BUCKET=linkly-tfstate-264724983119-eu-west-2
+BASE_PREFIX=recovery-test/teambravo-50/
+LIVE_KEYS=(bootstrap/terraform.tfstate foundation/terraform.tfstate platform/terraform.tfstate)
+PHASE="${1:?usage: tb50.sh <preflight|create|corrupt|lose|cleanup-list|cleanup-delete|rebaseline>}"
+TF_BIN="${TF_BIN:?set TF_BIN to Terraform 1.16.2}"
+WORK="${WORK:?set WORK to a local evidence folder outside every repository}"
+parent="$(dirname "$WORK")"
+[[ -d "$parent" ]] || { echo "ABORT: parent folder of WORK does not exist" >&2; exit 1; }
+if git -C "$parent" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  echo "ABORT: WORK is inside a Git repository" >&2; exit 1
+fi
+mkdir -p "$WORK"
+EVIDENCE="$WORK/evidence.log"
+S3=(--bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT")
+
+# Logs hold only our own messages and AWS error codes: never command output
+# that could contain credentials or state contents.
+log()   { printf '%s [%s] %s\n' "$(date -u +%FT%TZ)" "$PHASE" "$*" | tee -a "$EVIDENCE"; }
+abort() { log "ABORT: $*"; exit 1; }
+trap 'log "ERROR at line $LINENO (exit $?)"' ERR
+trap 'rc=$?; [[ $rc -eq 0 ]] || log "phase failed (exit $rc); evidence kept in WORK"' EXIT
+awst()  { aws "$@" --output text | tr -d '\r'; }
+sha()   { sha256sum < "$1" | cut -d' ' -f1; }
+# Reduce an AWS CLI error to its HTTP status or error code only.
+errcode() { grep -oE '\((40[0-9]|50[0-9])\)|\(([A-Za-z]+)\)|Not Found|Forbidden' <<<"$1" | head -1; }
+facts() { # serial, lineage and the test marker of a test state file
+  python -I -c 'import json,sys
+d=json.load(open(sys.argv[1]))
+m=[i["attributes"]["input"]["value"] for r in d.get("resources",[]) if r["type"]=="terraform_data" for i in r["instances"]]
+print(d["serial"], d["lineage"], m[0] if m else "-")' "$1"
+}
+urlenc() { python -I -c 'import sys,urllib.parse as u;print(u.quote(sys.argv[1],safe=sys.argv[2]))' "$1" "$2"; }
+count_versions() { # versions plus delete markers under a prefix
+  # shellcheck disable=SC2016 # backticks are JMESPath literals, not shell
+  awst s3api list-object-versions "${S3[@]}" --prefix "$1" \
+    --query 'length([Versions||`[]`, DeleteMarkers||`[]`][])'
+}
+
+# --- Checks that abort immediately ---------------------------------------------
+preflight() {
+  [[ "$(awst sts get-caller-identity --query Account)" == "$ACCOUNT" ]] || abort "wrong AWS account"
+  aws s3api head-bucket "${S3[@]}" >/dev/null 2>&1 || abort "bucket missing, wrong owner or no access"
+  [[ "$(awst s3api get-bucket-location "${S3[@]}" --query LocationConstraint)" == "$REGION" ]] || abort "bucket not in $REGION"
+  [[ "$(awst s3api get-bucket-versioning "${S3[@]}" --query Status)" == "Enabled" ]] || abort "versioning not Enabled"
+  local v; v="$("$TF_BIN" version | head -1 | tr -d '\r')"
+  [[ "$v" == "Terraform v1.16.2" ]] || abort "TF_BIN is '$v', expected Terraform v1.16.2"
+  log "preflight PASS: profile $AWS_PROFILE, account $ACCOUNT, owner, region $REGION, versioning Enabled, $v"
+}
+
+live_metadata() { # HEAD only. 404 = absent; anything else (e.g. 403) aborts.
+  local k out code
+  for k in "${LIVE_KEYS[@]}"; do
+    if out="$(aws s3api head-object "${S3[@]}" --key "$k" \
+        --query '[VersionId,ETag,LastModified,ContentLength]' --output text 2>&1)"; then
+      printf '%s %s\n' "$k" "$(tr -d '\r' <<<"$out")"
+    else
+      code="$(errcode "$out")"
+      case "$code" in
+        "(404)" | "Not Found") printf '%s ABSENT\n' "$k" ;;
+        *) abort "cannot read metadata of $k: ${code:-unknown error} (permission or access problem, not absence)" ;;
+      esac
+    fi
+  done
+}
+
+live_unchanged() { # stop if live state changed since the baseline
+  [[ -s "$WORK/live-before.txt" ]] || abort "no live-state baseline; run create first"
+  live_metadata > "$WORK/live-now.txt"
+  if ! diff -q "$WORK/live-before.txt" "$WORK/live-now.txt" >/dev/null; then
+    diff "$WORK/live-before.txt" "$WORK/live-now.txt" | tee -a "$EVIDENCE" || true
+    abort "live state metadata changed since baseline; stop and investigate (then run: rebaseline)"
+  fi
+  log "live state metadata unchanged"
+}
+
+no_test_lock() { # the lock must be confirmed absent (404), not merely unreadable
+  local out code
+  if out="$(aws s3api head-object "${S3[@]}" --key "$LOCK_KEY" 2>&1)"; then
+    abort "active test lock $LOCK_KEY"
+  fi
+  code="$(errcode "$out")"
+  [[ "$code" == "(404)" || "$code" == "Not Found" ]] || abort "cannot confirm lock absence: ${code:-unknown error}"
+}
+
+# --- Run identity and keys -------------------------------------------------------
+if [[ "$PHASE" == create ]]; then
+  [[ ! -e "$WORK/run.env" ]] || abort "WORK already holds a run; use a new WORK folder"
+  printf 'RUN_ID=%s-%s\n' "$(date -u +%Y%m%dT%H%M%SZ)" "$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')" > "$WORK/run.env"
+fi
+if [[ "$PHASE" != preflight ]]; then
+  [[ -s "$WORK/run.env" ]] || abort "no run in WORK; run create first"
+  # shellcheck source=/dev/null
+  source "$WORK/run.env"
+  RUN_PREFIX="${BASE_PREFIX}${RUN_ID}/"
+  TEST_KEY="${RUN_PREFIX}terraform.tfstate"
+  LOCK_KEY="${TEST_KEY}.tflock"
+  [[ "$TEST_KEY" =~ ^recovery-test/teambravo-50/[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}/terraform\.tfstate$ ]] ||
+    abort "unexpected test key $TEST_KEY"
+  for k in "${LIVE_KEYS[@]}"; do [[ "$TEST_KEY" != "$k" ]] || abort "test key equals a live key"; done
+fi
+TF() { "$TF_BIN" -chdir="$WORK/root" "$@"; }
+tfq() { # run Terraform, keep its output in WORK only, return its exit code
+  local out="$1"; shift
+  local rc=0
+  TF "$@" > "$WORK/$out" 2>&1 || rc=$?
+  return "$rc"
+}
+
+verify_good() { # aborts on any mismatch
+  local s l m gs gl gm rc list
+  no_test_lock
+  aws s3api get-object "${S3[@]}" --key "$TEST_KEY" "$WORK/current.tfstate" >/dev/null 2>&1 ||
+    abort "cannot download current test state"
+  [[ "$(sha "$WORK/current.tfstate")" == "$GOOD_SHA" ]] || abort "checksum mismatch"
+  read -r s l m <<<"$(facts "$WORK/current.tfstate")"
+  read -r gs gl gm <<<"$(facts "$WORK/v3.tfstate")"
+  [[ "$s" == "$gs" ]] || abort "serial $s != $gs"
+  [[ "$l" == "$gl" ]] || abort "lineage mismatch"
+  [[ "$m" == "v3" && "$gm" == "v3" ]] || abort "marker $m, expected v3"
+  list="$(TF state list 2>/dev/null | tr -d '\r')" || abort "terraform state list failed"
+  [[ "$list" == "terraform_data.recovery_test" ]] || abort "unexpected state list"
+  rc=0; tfq plan-verify.txt plan -input=false -lock-timeout=30s -var marker=v3 -detailed-exitcode || rc=$?
+  [[ $rc -eq 0 ]] || abort "plan exit $rc after restore, expected 0 (see plan-verify.txt)"
+  log "verify PASS: sha256 $GOOD_SHA, serial $s, lineage $l, marker $m, plan exit 0"
+}
+
+restore_good() { # copy the known-good version back as the newest version
+  local new out
+  no_test_lock
+  out="$(aws s3api head-object "${S3[@]}" --key "$TEST_KEY" --version-id "$GOOD_VID" 2>&1)" ||
+    abort "good version $GOOD_VID unavailable: $(errcode "$out")"
+  new="$(awst s3api copy-object "${S3[@]}" --key "$TEST_KEY" \
+    --copy-source "${BUCKET}/$(urlenc "$TEST_KEY" /)?versionId=$(urlenc "$GOOD_VID" '')" \
+    --expected-source-bucket-owner "$ACCOUNT" --server-side-encryption AES256 \
+    --query VersionId 2>/dev/null)" || abort "copy-object restore failed"
+  log "restored version $GOOD_VID as new current version $new"
+}
+
+load_good() { read -r _ GOOD_VID GOOD_SHA < <(grep '^v3 ' "$WORK/versions.tsv") || abort "no v3 record"; }
+
+case "$PHASE" in
+preflight)
+  preflight
+  [[ "$(count_versions "$BASE_PREFIX")" == "0" ]] || log "NOTE: earlier runs exist under $BASE_PREFIX"
+  live_metadata | tee -a "$EVIDENCE"
+  ;;
+create)
+  preflight
+  live_metadata > "$WORK/live-before.txt"
+  cat "$WORK/live-before.txt" >> "$EVIDENCE"
+  [[ "$(count_versions "$RUN_PREFIX")" == "0" ]] || abort "run prefix $RUN_PREFIX is not empty"
+  log "run prefix $RUN_PREFIX is empty; test key $TEST_KEY"
+  mkdir -p "$WORK/root"
+  cat > "$WORK/root/main.tf" <<'EOF'
+terraform {
+  required_version = "= 1.16.2"
+  backend "s3" {
+    bucket              = "linkly-tfstate-264724983119-eu-west-2"
+    region              = "eu-west-2"
+    profile             = "linkly"
+    encrypt             = true
+    use_lockfile        = true
+    allowed_account_ids = ["264724983119"]
+    # key is passed at init and must be under recovery-test/teambravo-50/
+  }
+}
+
+variable "marker" {
+  type = string
+}
+
+resource "terraform_data" "recovery_test" {
+  input = var.marker
+}
+EOF
+  tfq init.txt init -input=false -backend-config="key=${TEST_KEY}" || abort "terraform init failed (see init.txt)"
+  for v in v1 v2 v3; do
+    no_test_lock
+    tfq "plan-$v.txt" plan -input=false -lock-timeout=30s -var "marker=$v" -out="$WORK/$v.tfplan" ||
+      abort "plan $v failed (see plan-$v.txt)"
+    tfq "apply-$v.txt" apply -input=false -lock-timeout=30s "$WORK/$v.tfplan" ||
+      abort "apply $v failed (see apply-$v.txt)"
+    vid="$(awst s3api head-object "${S3[@]}" --key "$TEST_KEY" --query VersionId)"
+    aws s3api get-object "${S3[@]}" --key "$TEST_KEY" --version-id "$vid" "$WORK/$v.tfstate" >/dev/null 2>&1 ||
+      abort "cannot download $v"
+    printf '%s %s %s\n' "$v" "$vid" "$(sha "$WORK/$v.tfstate")" >> "$WORK/versions.tsv"
+    log "$v version $vid sha256 $(sha "$WORK/$v.tfstate") serial/lineage/marker $(facts "$WORK/$v.tfstate")"
+  done
+  live_unchanged
+  ;;
+corrupt)
+  preflight; live_unchanged; load_good; no_test_lock
+  head -c 120 "$WORK/v3.tfstate" > "$WORK/corrupt.tfstate"
+  bad="$(awst s3api put-object "${S3[@]}" --key "$TEST_KEY" --body "$WORK/corrupt.tfstate" \
+    --server-side-encryption AES256 --query VersionId 2>/dev/null)" || abort "upload of corrupt state failed"
+  log "uploaded truncated state as version $bad"
+  rc=0; tfq plan-corrupt.txt plan -input=false -lock-timeout=30s -var marker=v3 || rc=$?
+  [[ $rc -ne 0 ]] || abort "corruption was not detected (plan exit 0)"
+  log "corruption detected: plan exit $rc"
+  restore_good; verify_good; live_unchanged
+  ;;
+lose)
+  preflight; live_unchanged; load_good; no_test_lock
+  dm="$(awst s3api delete-object "${S3[@]}" --key "$TEST_KEY" --query '[DeleteMarker,VersionId]' 2>/dev/null)" ||
+    abort "delete (marker) failed"
+  log "deleted current object without a version id, delete marker: $dm"
+  list="$(TF state list 2>/dev/null | tr -d '\r')" || abort "terraform state list failed"
+  [[ -z "$list" ]] || abort "state still visible after delete"
+  rc=0; tfq plan-lost.txt plan -input=false -lock-timeout=30s -var marker=v3 -detailed-exitcode || rc=$?
+  [[ $rc -eq 2 ]] || abort "plan exit $rc after loss, expected 2 (would create)"
+  log "loss detected: state empty, plan would recreate (not applied)"
+  restore_good; verify_good; live_unchanged
+  ;;
+cleanup-list)
+  preflight; live_unchanged; no_test_lock
+  q="[(Versions||\`[]\`)[?Key=='${TEST_KEY}'||Key=='${LOCK_KEY}'].[Key,VersionId], (DeleteMarkers||\`[]\`)[?Key=='${TEST_KEY}'||Key=='${LOCK_KEY}'].[Key,VersionId]][]"
+  awst s3api list-object-versions "${S3[@]}" --prefix "$TEST_KEY" --query "$q" > "$WORK/delete-list.tsv"
+  total="$(count_versions "$RUN_PREFIX")"
+  [[ "$total" == "$(wc -l < "$WORK/delete-list.tsv" | tr -d ' ')" ]] ||
+    abort "run prefix holds $total entries but only the listed ones are allowed; not deleting"
+  sha "$WORK/delete-list.tsv" > "$WORK/delete-list.sha256"
+  log "$total versions and delete markers listed for deletion; review delete-list.tsv"
+  cat "$WORK/delete-list.tsv"
+  ;;
+cleanup-delete)
+  preflight; live_unchanged; no_test_lock
+  [[ "$(sha "$WORK/delete-list.tsv")" == "$(cat "$WORK/delete-list.sha256")" ]] || abort "delete list changed since review"
+  while IFS=$'\t' read -r key vid; do
+    [[ "$key" == "$TEST_KEY" || "$key" == "$LOCK_KEY" ]] || abort "refusing key $key"
+    [[ -n "$vid" && "$vid" != None ]] || abort "missing version id for $key"
+    found="$(awst s3api list-object-versions "${S3[@]}" --prefix "$key" \
+      --query "length([(Versions||\`[]\`)[?Key=='${key}'&&VersionId=='${vid}'], (DeleteMarkers||\`[]\`)[?Key=='${key}'&&VersionId=='${vid}']][])")"
+    [[ "$found" == "1" ]] || abort "version $vid of $key not found exactly once"
+    aws s3api delete-object "${S3[@]}" --key "$key" --version-id "$vid" >/dev/null 2>&1 ||
+      abort "delete of $key version $vid failed"
+    log "permanently deleted $key version $vid"
+  done < "$WORK/delete-list.tsv"
+  [[ "$(count_versions "$RUN_PREFIX")" == "0" ]] || abort "versions or markers remain under $RUN_PREFIX"
+  log "cleanup PASS: run prefix empty"
+  live_unchanged
+  ;;
+rebaseline) # only after a live-state change has been investigated and explained
+  preflight
+  cp "$WORK/live-before.txt" "$WORK/live-before.$(date -u +%Y%m%dT%H%M%SZ).txt"
+  live_metadata > "$WORK/live-before.txt"
+  log "new live-state baseline recorded after investigation"
+  ;;
+*) abort "unknown phase $PHASE" ;;
+esac
+log "phase $PHASE complete"
+```
+
+## References
+
+- [Terraform S3 backend](https://developer.hashicorp.com/terraform/language/backend/s3)
+- [Restoring previous versions in S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/RestoringPreviousVersions.html)
+- [Deleting object versions](https://docs.aws.amazon.com/AmazonS3/latest/userguide/DeletingObjectVersions.html)
+- [Verifying HashiCorp downloads](https://www.hashicorp.com/en/trust/security)

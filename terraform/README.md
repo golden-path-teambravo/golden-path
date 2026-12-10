@@ -308,7 +308,7 @@ Initial simulations tested policies together with boundaries; evidence was recor
 
 The state bucket blocks public access, encrypts state, retains versions and uses `force_destroy = false` and `prevent_destroy = true`. These Terraform safeguards do not prevent authorised direct AWS deletion. Never commit state files, backups, plans, local credentials or temporary backend files.
 
-For state recovery, stop pipelines and local operations, coordinate with the platform team, retain a secure recovery copy and review the impact before restoring an S3 version. Verify restored state and review a Terraform plan before further applies. Versioning is not a complete disaster recovery solution.
+For state recovery, stop pipelines and local operations, coordinate with the platform team, retain a secure recovery copy and review the impact before restoring an S3 version. Verify restored state and review a Terraform plan before further applies. Versioning is not a complete disaster recovery solution. See the [Terraform state recovery runbook](../docs/runbooks/terraform-state-recovery.md) for the full procedure and the tested recovery steps.
 
 Routine teardown must preserve IAM and the backend. S3 storage, historical versions and requests can still incur charges; do not report zero AWS spending without billing verification.
 
