@@ -1,0 +1,198 @@
+name: Terraform Apply
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "terraform/platform/**"
+      - "terraform/modules/**"
+      - "terraform/foundation/**"
+      - ".github/workflows/terraform-apply.yml"
+
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+# Prevent simultaneous platform deployments.
+concurrency:
+  group: terraform-platform
+  cancel-in-progress: false
+
+env:
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  TF_WORKSPACE: default
+
+defaults:
+  run:
+    working-directory: terraform/platform
+
+jobs:
+  # Generate the final plan from the merged commit.
+  final-plan:
+    name: Final Plan
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: 1.16.2
+          terraform_wrapper: false
+
+      # Authenticate using the read-only planning role.
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@00943011d9042930efac3dcd3a170e4273319bc8 # v5.1.0
+        with:
+          role-to-assume: arn:aws:iam::264724983119:role/linkly-terraform-plan-role
+          aws-region: eu-west-2
+          allowed-account-ids: "264724983119"
+          role-session-name: terraform-final-plan-${{ github.run_id }}
+
+      - name: Verify AWS Identity
+        run: aws sts get-caller-identity
+
+      - name: Terraform Init
+        run: terraform init -lockfile=readonly -input=false
+
+      # Generate and save the final deployment plan.
+      - name: Terraform Final Plan
+        run: |
+          if ! terraform plan -no-color -input=false \
+            -lock-timeout=5m \
+            -out="$RUNNER_TEMP/platform.tfplan" \
+            > "$RUNNER_TEMP/plan.log" 2>&1; then
+            echo "::error::Terraform plan failed. Investigate securely."
+            exit 1
+          fi
+
+      # Publish resource changes without exposing attribute values.
+      - name: Publish Plan Summary
+        run: |
+          {
+            echo "### Terraform Final Plan"
+            echo "- Commit: $GITHUB_SHA"
+
+            terraform show -json "$RUNNER_TEMP/platform.tfplan" |
+              jq -r '
+                [.resource_changes[]?.change.actions] as $a |
+                "- Add: \([$a[] | select(index("create"))] | length)",
+                "- Change: \([$a[] | select(index("update"))] | length)",
+                "- Destroy: \([$a[] | select(index("delete"))] | length)"
+              '
+
+            echo ""
+            echo "### Planned Resource Changes"
+
+            terraform show -json "$RUNNER_TEMP/platform.tfplan" |
+              jq -r '
+                .resource_changes[]? |
+                select(.change.actions != ["no-op"]) |
+                "- \(.address): \(.change.actions | join(", "))"
+              '
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Protect sensitive information inside the saved plan.
+      - name: Encrypt Saved Plan
+        env:
+          PLAN_KEY: ${{ secrets.TF_PLAN_ENCRYPTION_KEY }}
+        run: |
+          test -n "$PLAN_KEY"
+          openssl enc -aes-256-cbc -salt -pbkdf2 \
+            -iter 600000 -pass env:PLAN_KEY \
+            -in "$RUNNER_TEMP/platform.tfplan" \
+            -out "$RUNNER_TEMP/platform.tfplan.enc"
+
+      - name: Upload Saved Plan
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: platform-plan-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/platform.tfplan.enc
+          retention-days: 1
+          if-no-files-found: error
+
+  # Deploy the reviewed plan after manual approval.
+  apply:
+    name: Apply
+    runs-on: ubuntu-latest
+    needs: final-plan
+    environment: foundation
+
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: 1.16.2
+          terraform_wrapper: false
+
+      # Retrieve the saved plan from Final Plan.
+      - name: Download Saved Plan
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: platform-plan-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}
+
+      - name: Decrypt Saved Plan
+        env:
+          PLAN_KEY: ${{ secrets.TF_PLAN_ENCRYPTION_KEY }}
+        run: |
+          test -n "$PLAN_KEY"
+          openssl enc -d -aes-256-cbc -pbkdf2 \
+            -iter 600000 -pass env:PLAN_KEY \
+            -in "$RUNNER_TEMP/platform.tfplan.enc" \
+            -out "$RUNNER_TEMP/platform.tfplan"
+
+      # Authenticate using the protected deployment role.
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@00943011d9042930efac3dcd3a170e4273319bc8 # v5.1.0
+        with:
+          role-to-assume: arn:aws:iam::264724983119:role/linkly-terraform-apply-role
+          aws-region: eu-west-2
+          allowed-account-ids: "264724983119"
+          role-session-name: terraform-apply-${{ github.run_id }}
+
+      - name: Verify AWS Identity
+        run: aws sts get-caller-identity
+
+      - name: Terraform Init
+        run: terraform init -lockfile=readonly -input=false
+
+      # Ensure main has not changed since the plan was generated.
+      - name: Verify Current Commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          MAIN_SHA=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
+
+          if [[ "$MAIN_SHA" != "$GITHUB_SHA" ]]; then
+            echo "::error::Plan is outdated. Generate and approve a new plan."
+            exit 1
+          fi
+
+      # Apply the exact reviewed plan.
+      - name: Terraform Apply
+        run: |
+          terraform apply -no-color -input=false \
+            -lock-timeout=5m \
+            "$RUNNER_TEMP/platform.tfplan"
