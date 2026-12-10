@@ -40,11 +40,6 @@ variable "state_bucket_name" {
   type        = string
 }
 
-variable "foundation_state_key" {
-  description = "S3 object key for the foundation Terraform state"
-  type        = string
-}
-
 variable "platform_state_key" {
   description = "S3 object key for platform Terraform state"
   type        = string
