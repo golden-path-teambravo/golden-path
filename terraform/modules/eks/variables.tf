@@ -123,7 +123,7 @@ variable "min_size" {
 
   validation {
     condition = (
-      var.desired_size == floor(var.desired_size) &&
+      var.min_size == floor(var.min_size) &&
       var.min_size >= 0
     )
 
