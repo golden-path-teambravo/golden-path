@@ -39,13 +39,41 @@ Two things follow from this:
 A restore **copies** a known-good version back on top of the key with `copy-object`. S3 stores the copy as a new current version and keeps every older version, including the bad one, for investigation. Recovery never deletes versions.
 
 - **Corrupted state:** the newest version is unreadable or wrong. Restore the last good version.
-- **Lost state:** the object was deleted, so a delete marker is now the newest version and Terraform sees an empty state. Restore the last good version.
+- **Lost state:** the object was deleted, so a delete marker is now the newest version and Terraform finds no state. `terraform state list` exits `1` with only `No state file was found!` and its explanation, and `terraform plan` would create everything. Any other error, such as access denied or expired credentials, is a different problem: stop and investigate it before restoring. Restore the last good version.
 
 ## Recovering live state
 
 **Before you start:**
 
-1. Stop all pipelines and local Terraform runs for the affected root. Tell the team in the team thread and agree who is operating.
+1. Stop every change to the affected root, and tell the team in the team thread who is operating:
+   - No `Terraform Apply` runs (`.github/workflows/terraform-apply.yml`). Its `terraform-platform` concurrency group only queues pipeline runs behind each other; it does not cover local Terraform, `scripts/teardown.sh` or this procedure.
+   - No merges to `main` that touch `terraform/platform/**`, `terraform/modules/**` or `terraform/foundation/**`. Each one starts a Final Plan automatically.
+   - No `scripts/teardown.sh` runs and no local `terraform` commands against the root.
+   - Check that no run of either Terraform workflow is queued, running or waiting. Paste this into Git Bash. It prints `STOP` and returns a non-zero status if `gh` is not signed in, GitHub cannot be reached, any query fails or any run is found:
+
+     ```bash
+     tf_workflows_idle() {
+       local wf s out busy=0
+       gh auth status --hostname github.com > /dev/null 2>&1 ||
+         { echo "STOP: gh is not installed or not signed in to github.com"; return 1; }
+       for wf in terraform-apply.yml terraform-ci.yml; do
+         for s in queued in_progress waiting requested pending; do
+           if ! out="$(gh run list --repo golden-path-teambravo/golden-path --workflow "$wf" \
+               --status "$s" --json databaseId,event,createdAt \
+               --jq '.[] | "\(.databaseId) \(.event) \(.createdAt)"')"; then
+             echo "STOP: could not list $wf runs with status $s"; return 1
+           fi
+           [[ -z "$out" ]] || { echo "STOP: $wf has runs with status $s:"; echo "$out"; busy=1; }
+         done
+       done
+       [[ $busy -eq 0 ]] || return 1
+       echo "OK: no queued, running or waiting run of either workflow"
+     }
+     tf_workflows_idle
+     ```
+
+     A clean result only shows that GitHub has nothing queued or running at that moment. It does not replace the team's agreement in the thread: get that agreement first, then run the check again just before you start.
+
 2. Read [Safety precautions](#safety-precautions-and-rollback).
 3. Run every command from Git Bash with the `linkly` profile.
 
@@ -103,7 +131,7 @@ A restore **copies** a known-good version back on top of the key with `copy-obje
    - `terraform state list` shows the expected resources.
    - `terraform plan` (never `apply`) shows no unexpected changes. Review every change it does show with the team before any apply.
 
-7. Delete the local copies (`rm -rf "$SAFE"`), post the outcome, then resume pipelines.
+7. Delete the local copies (`rm -rf "$SAFE"`), post the outcome, then tell the team that applies, merges and teardown can resume.
 
 ## Practice test on a disposable state
 
@@ -125,7 +153,7 @@ The script checks the key against that exact pattern and against the three live 
 - **AWS CLI v2, Python 3 and Git Bash**, signed in with `aws login --profile linkly`.
 - **No credentials in environment variables.** The script refuses to run if `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` or `AWS_SESSION_TOKEN` is set.
 - **A local evidence folder outside every Git repository**, passed as `WORK`. Nothing in it is deleted automatically.
-- **TEAMBRAVO-23 coordinated and the test window posted in the team thread.** No Terraform applies or teardowns may run during the window.
+- **TEAMBRAVO-23 coordinated and the test window posted in the team thread.** During the window there are no `Terraform Apply` runs, no `scripts/teardown.sh` runs and no merges that start the pipeline, as in step 1 of [Recovering live state](#recovering-live-state). The test writes only under `recovery-test/`, but `tb50.sh` stops if live state metadata changes, so any live change ends the run early.
 
 ### Disposable configuration
 
@@ -175,7 +203,7 @@ bash tb50.sh cleanup-delete   # permanently deletes the listed test versions onl
 | `preflight` | Checks the account, bucket owner, region, versioning and the Terraform version. Records live state metadata (HEAD only). | No |
 | `create` | Records a live-state baseline and checks the run prefix is empty. Applies the configuration with markers `v1`, `v2` and `v3`. Saves each version's ID, SHA-256, serial and lineage. | Test key |
 | `corrupt` | Uploads a truncated copy of v3, so `terraform plan` must fail. Restores v3 with `copy-object`, then verifies. | Test key |
-| `lose` | Deletes the object without a version ID, which only adds a delete marker. `state list` must be empty and `plan -detailed-exitcode` must return 2. Restores v3, then verifies. | Test key |
+| `lose` | Deletes the object without a version ID, which only adds a delete marker. Checks that the marker is the newest entry of the test key, that no current version remains and that `head-object` returns 404. `state list` must then report no state: exit 1 with exactly the `No state file was found!` message, or exit 0 with an empty list. Any other result stops the test. `plan -detailed-exitcode` must return 2. Restores v3, then verifies. | Test key |
 | `cleanup-list` | Lists every version and delete marker of exactly the test state and its lockfile. Stops if the run prefix holds anything else. Saves the list's SHA-256. | No |
 | `cleanup-delete` | Re-checks each listed key and version ID, then deletes them one at a time. Confirms the run prefix is empty. | Test key and lockfile (permanent) |
 | `rebaseline` | Records a new live-state baseline, only after a change has been investigated | No |
@@ -186,7 +214,7 @@ After each restore, the script aborts unless all of these hold:
 
 - The SHA-256 of the current object equals the SHA-256 of v3.
 - The serial and lineage equal v3's, and the stored marker is `v3`.
-- `terraform state list` returns exactly `terraform_data.recovery_test`.
+- `terraform state list` exits 0 with nothing on stderr and returns exactly `terraform_data.recovery_test`.
 - `terraform plan -detailed-exitcode` returns `0` (no changes).
 
 Corruption must make `plan` fail. Loss must make it propose recreating the resource (exit `2`), and that plan is never applied.
@@ -413,6 +441,20 @@ tfq() { # run Terraform, keep its output in WORK only, return its exit code
   TF "$@" > "$WORK/$out" 2>&1 || rc=$?
   return "$rc"
 }
+state_list() { # "terraform state list": stdout and stderr to separate files in WORK, returns its exit code
+  local rc=0
+  TF state list -no-color > "$WORK/$1.out" 2> "$WORK/$1.err" || rc=$?
+  return "$rc"
+}
+
+# Complete stderr of "terraform state list -no-color" (Terraform 1.16.2) when
+# the backend holds no state. Access, credential and backend errors also exit
+# 1, so only an exact match of the whole message counts as missing state.
+STATE_NOT_FOUND='No state file was found!
+
+State management commands require a state file. Run this command
+in a directory where Terraform has been run or use the -state flag
+to point the command to a specific state location.'
 
 verify_good() { # aborts on any mismatch
   local s l m gs gl gm rc list
@@ -425,7 +467,10 @@ verify_good() { # aborts on any mismatch
   [[ "$s" == "$gs" ]] || abort "serial $s != $gs"
   [[ "$l" == "$gl" ]] || abort "lineage mismatch"
   [[ "$m" == "v3" && "$gm" == "v3" ]] || abort "marker $m, expected v3"
-  list="$(TF state list 2>/dev/null | tr -d '\r')" || abort "terraform state list failed"
+  rc=0; state_list state-list-verify || rc=$?
+  [[ $rc -eq 0 && ! -s "$WORK/state-list-verify.err" ]] ||
+    abort "terraform state list failed after restore (exit $rc, see state-list-verify.err)"
+  list="$(tr -d '\r' < "$WORK/state-list-verify.out")"
   [[ "$list" == "terraform_data.recovery_test" ]] || abort "unexpected state list"
   rc=0; tfq plan-verify.txt plan -input=false -lock-timeout=30s -var marker=v3 -detailed-exitcode || rc=$?
   [[ $rc -eq 0 ]] || abort "plan exit $rc after restore, expected 0 (see plan-verify.txt)"
@@ -445,6 +490,49 @@ restore_good() { # copy the known-good version back as the newest version
 }
 
 load_good() { read -r _ GOOD_VID GOOD_SHA < <(grep '^v3 ' "$WORK/versions.tsv") || abort "no v3 record"; }
+
+# --- Used only by "lose", after its deliberate delete -----------------------------
+# S3 version IDs are opaque, URL-ready strings of at most 1,024 bytes; older ones
+# also use "+", "/" and "=". The ID is only compared in Bash, never put in a query.
+# The ASCII set is spelt out because letter ranges can match accented letters in
+# some locales; the length is checked apart because {1,1024} exceeds RE_DUP_MAX.
+VERSION_ID_RE='^[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~+/=-]+$'
+marker_is_latest() { # $1 = delete-object output "<DeleteMarker> <VersionId>"
+  local flag id extra latest n out code
+  read -r flag id extra <<<"$1"
+  [[ "$flag" == True ]] || abort "delete-object did not report a delete marker"
+  [[ -z "$extra" && "$id" != None && "$id" =~ $VERSION_ID_RE && ${#id} -le 1024 ]] ||
+    abort "unexpected delete marker id"
+  latest="$(awst s3api list-object-versions "${S3[@]}" --prefix "$TEST_KEY" \
+    --query "(DeleteMarkers||\`[]\`)[?Key=='${TEST_KEY}' && IsLatest].VersionId")" ||
+    abort "cannot list the delete markers of the test key"
+  [[ "$latest" == "$id" ]] || abort "delete marker $id is not the latest entry of the test key"
+  n="$(awst s3api list-object-versions "${S3[@]}" --prefix "$TEST_KEY" \
+    --query "length((Versions||\`[]\`)[?Key=='${TEST_KEY}' && IsLatest])")" ||
+    abort "cannot list the versions of the test key"
+  [[ "$n" == "0" ]] || abort "the test key still has a current version"
+  if out="$(aws s3api head-object "${S3[@]}" --key "$TEST_KEY" 2>&1)"; then
+    abort "the test key is still readable after the delete"
+  fi
+  code="$(errcode "$out")"
+  [[ "$code" == "(404)" || "$code" == "Not Found" ]] || abort "cannot confirm the test key is gone: ${code:-unknown error}"
+  log "delete marker $id verified: newest entry of the test key, no current version, HEAD 404"
+}
+
+state_is_lost() { # Terraform must report no state; any other error aborts
+  local rc=0 out err
+  state_list state-list-lost || rc=$?
+  out="$(tr -d '\r' < "$WORK/state-list-lost.out")"
+  err="$(tr -d '\r' < "$WORK/state-list-lost.err")"
+  if [[ $rc -eq 0 && -z "$err" ]]; then
+    [[ -z "$out" ]] || abort "state still visible after delete (see state-list-lost.out)"
+    log "terraform state list: exit 0, no resources"
+  elif [[ $rc -eq 1 && -z "$out" && "$err" == "$STATE_NOT_FOUND" ]]; then
+    log "terraform state list: exit 1, 'No state file was found!' (expected after the delete)"
+  else
+    abort "terraform state list failed (exit $rc, see state-list-lost.err)"
+  fi
+}
 
 case "$PHASE" in
 preflight)
@@ -511,9 +599,9 @@ lose)
   preflight; live_unchanged; load_good; no_test_lock
   dm="$(awst s3api delete-object "${S3[@]}" --key "$TEST_KEY" --query '[DeleteMarker,VersionId]' 2>/dev/null)" ||
     abort "delete (marker) failed"
-  log "deleted current object without a version id, delete marker: $dm"
-  list="$(TF state list 2>/dev/null | tr -d '\r')" || abort "terraform state list failed"
-  [[ -z "$list" ]] || abort "state still visible after delete"
+  log "deleted current object without a version id"
+  marker_is_latest "$dm"
+  state_is_lost
   rc=0; tfq plan-lost.txt plan -input=false -lock-timeout=30s -var marker=v3 -detailed-exitcode || rc=$?
   [[ $rc -eq 2 ]] || abort "plan exit $rc after loss, expected 2 (would create)"
   log "loss detected: state empty, plan would recreate (not applied)"
