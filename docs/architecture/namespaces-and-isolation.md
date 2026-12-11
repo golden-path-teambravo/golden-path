@@ -63,14 +63,14 @@ Every squad namespace is labelled `team: <squad>` and `environment: dev|prod`. T
 
 | Developers cannot | Why |
 |---|---|
-| Read or change Secrets | App secrets come from Secrets Manager through Pod Identity |
+| Read or change Secrets directly | App secrets come from Secrets Manager through Pod Identity (see the note below on the namespace boundary) |
 | Create ServiceAccounts, Roles or RoleBindings | Can't create identities or give themselves more access |
 | Change NetworkPolicies | Only the platform team changes traffic rules |
 | Create or change Ingresses | Public routes only change through GitOps PRs |
 | Change ResourceQuotas or LimitRanges | Can't lift their own limits |
 | Open a shell in a pod (`pods/exec`) | Not needed for normal debugging |
 
-A pod can still run as an existing service account in its own dev namespace. That only gives the AWS access of that dev service, because Pod Identity roles are scoped per service and environment.
+**The namespace is the access boundary.** Anyone who can change deployments in a squad's dev namespace can make a pod mount a Kubernetes Secret or run as an existing service account in that namespace, so blocking direct Secret reads does not stop that. Services in the same squad dev namespace therefore share one access boundary. This is accepted for dev: it never reaches another squad's namespace or prod, and Pod Identity roles are scoped per service and environment, so the most a developer can reach is that squad's dev AWS access.
 
 - **Prod:** developers cannot change prod directly. All normal prod changes go through reviewed GitOps PRs. Platform admins keep cluster admin for recovery only; an emergency change must be recorded and followed by the matching Git change, or Argo CD will revert it.
 - **Self-healing is a backup, not the control:** Argo CD puts back anything changed by hand, but RBAC stops the change from happening in the first place.
@@ -118,7 +118,8 @@ The squad request ceilings add up to about 4.5 vCPU. With the platform tools tha
 
 - **Settings:** each service has separate `values-dev.yaml` and `values-prod.yaml` files in the GitOps repo, as in the shared Helm chart.
 - **Secrets (proposed):** stored in AWS Secrets Manager, split by environment, never in Git. Each service reads only its own environment's secrets through its own Pod Identity role, so a dev pod cannot read a prod secret. Secrets Manager has a monthly cost per secret, so add it to the cost estimate. Details in [TEAMBRAVO-91](https://pilot-program.coderco.io/production-simulation/browse/TEAMBRAVO-91/).
-
+ Within a squad's dev namespace, any developer who can deploy can reach that namespace's secrets through a pod, so dev should only hold dev secrets; prod secrets live only in prod namespaces, which developers can't deploy to.
+ 
 ## Bring back
 
 - **Finding:** one shared cluster is safe enough at our scale if every namespace has limited access, pod security, quotas and network rules.
