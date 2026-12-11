@@ -6,6 +6,9 @@
 *.tfstate.*
 .terraform.tfstate.lock.info
 
+# Terraform child module dependency lockfiles
+/terraform/modules/**/.terraform.lock.hcl
+
 # Terraform variable files
 *.tfvars
 *.tfvars.json
