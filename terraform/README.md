@@ -11,26 +11,24 @@ terraform/
 ├── foundation/      # IAM roles, policies and GitHub OIDC
 ├── platform/        # VPC and EKS infrastructure
 └── modules/iam/     # Reusable IAM module
-
 ```
 
-Deployment order: **Bootstrap → Foundation → Platform**. Routine platform teardown preserves bootstrap and IAM.
+Deployment order: **Bootstrap → Foundation → Platform**. Routine platform teardown preserves bootstrap and IAM.
 
 ## Tool versions
 
-| Tool                    | Version                                                     |
+| Tool | Version |
 | :---------------------- | :---------------------------------------------------------- |
-| AWS CLI                 | 2.32.0 or later                                             |
-| Terraform CLI           | 1.16.2 (original documented pin; team confirmation pending) |
-| Terraform constraint    | >= 1.15.0, < 2.0.0                                          |
-| AWS provider            | 6.74.0                                                      |
-| AWS provider constraint | >= 6.23.0, < 7.0                                            |
+| AWS CLI | 2.32.0 or later |
+| Terraform CLI | 1.16.2 (original documented pin; team confirmation pending) |
+| Terraform constraint | >= 1.15.0, < 2.0.0 |
+| AWS provider | 6.74.0 |
+| AWS provider constraint | >= 6.23.0, < 7.0 |
 
-Use the repository's `.terraform-version` and each root configuration's `.terraform.lock.hcl` as the source of truth. Commit provider lockfiles with checksums for Windows AMD64, Linux AMD64, macOS Intel and Apple Silicon. If checksums are missing, run the following in each affected root and review the changes:
+Use the repository's `.terraform-version` and each root configuration's `.terraform.lock.hcl` as the source of truth. Commit provider lockfiles with checksums for Windows AMD64, Linux AMD64, macOS Intel and Apple Silicon. If checksums are missing, run the following in each affected root and review the changes:
 
 ```bash
 terraform providers lock -platform=windows_amd64 -platform=linux_amd64 -platform=darwin_amd64 -platform=darwin_arm64
-
 ```
 
 Never delete lockfiles or disable checksum verification to resolve provider errors.
@@ -39,22 +37,22 @@ The Terraform CLI pin is recorded at the repository root in `.terraform-version`
 
 ## AWS and remote state configuration
 
-| Setting                    | Value                                      |
+| Setting | Value |
 | :------------------------- | :----------------------------------------- |
-| AWS account                | `264724983119`                             |
-| Region                     | `eu-west-2`                                |
-| CLI profile                | `linkly`                                   |
-| State bucket               | `linkly-tfstate-264724983119-eu-west-2`    |
-| Bootstrap state            | `bootstrap/terraform.tfstate`              |
-| Foundation state           | `foundation/terraform.tfstate`             |
-| Platform state             | `platform/terraform.tfstate`               |
-| Encryption                 | SSE-S3 (AES256)                            |
-| Versioning / public access | Enabled / blocked                          |
-| Locking                    | Native S3 lockfile (`use_lockfile = true`) |
+| AWS account | `264724983119` |
+| Region | `eu-west-2` |
+| CLI profile | `linkly` |
+| State bucket | `linkly-tfstate-264724983119-eu-west-2` |
+| Bootstrap state | `bootstrap/terraform.tfstate` |
+| Foundation state | `foundation/terraform.tfstate` |
+| Platform state | `platform/terraform.tfstate` |
+| Encryption | SSE-S3 (AES256) |
+| Versioning / public access | Enabled / blocked |
+| Locking | Native S3 lockfile (`use_lockfile = true`) |
 
 S3 was selected over local state or HCP Terraform for shared access using existing AWS infrastructure. Native S3 locking avoids DynamoDB; SSE-S3 avoids a separate customer-managed KMS key. Separate state keys support independent lifecycles. Account restrictions (`allowed_account_ids`) protect against using the wrong AWS account, but do not replace IAM access controls.
 
-Required tags are `team`, `service`, `environment` and `cost-centre`, using lowercase kebab-case. The state bucket uses `platform`, `terraform-state`, `shared` and `platform` respectively.
+Required tags are `team`, `service`, `environment` and `cost-centre`, using lowercase kebab-case. The state bucket uses `platform`, `terraform-state`, `shared` and `platform` respectively.
 
 ## Authentication
 
@@ -66,17 +64,17 @@ aws login --profile linkly
 export AWS_PROFILE=linkly
 aws sts get-caller-identity
 terraform version
-
 ```
 
-PowerShell users should set `$env:AWS_PROFILE = "linkly"` instead of using `export`. If necessary, use `aws login --remote --profile linkly` for browser authentication on another device. Verify the account ID before continuing.
+PowerShell users should set `$env:AWS_PROFILE = "linkly"` instead of using `export`. If necessary, use `aws login --remote --profile linkly` for browser authentication on another device. Verify the account ID before continuing.
 
 ## One-time S3 backend bootstrap
 
-**The Linkly bucket already exists. Skip bootstrap for normal operations.** This procedure is only for an authorised first-time deployment, with independent review and an approved exception to pipeline-only deployment.
+**The Linkly bucket already exists. Skip bootstrap for normal operations.** This procedure is only for an authorised first-time deployment, with independent review and an approved exception to pipeline-only deployment.
 
-1. Verify your AWS identity and check the bucket with `aws s3api head-bucket --bucket linkly-tfstate-264724983119-eu-west-2`. A failed request does not prove absence. Confirm there is no existing bucket or state requiring recovery before proceeding.
-2. In a clean, previously uninitialised `terraform/bootstrap` directory, temporarily disable the remote backend and create a local plan:
+1. Verify your AWS identity and check the bucket with `aws s3api head-bucket --bucket linkly-tfstate-264724983119-eu-west-2`. A failed request does not prove absence. Confirm there is no existing bucket or state requiring recovery before proceeding.
+
+2. In a clean, previously uninitialised `terraform/bootstrap` directory, temporarily disable the remote backend and create a local plan:
 
 ```bash
 cd terraform/bootstrap
@@ -85,7 +83,6 @@ terraform init
 terraform fmt -check
 terraform validate
 terraform plan -out=bootstrap.tfplan
-
 ```
 
 The original bootstrap expects four additions: the bucket, versioning, encryption and public access block. Stop if unexpected changes appear. After approval, apply the saved plan (no further prompt):
@@ -97,7 +94,6 @@ aws s3api get-bucket-versioning --bucket "$BUCKET"
 aws s3api get-bucket-encryption --bucket "$BUCKET"
 aws s3api get-public-access-block --bucket "$BUCKET"
 aws s3api get-bucket-tagging --bucket "$BUCKET"
-
 ```
 
 Verify versioning, AES256 encryption, all four public access restrictions and mandatory tags. Wait at least 15 minutes after first enabling versioning before migration.
@@ -106,14 +102,13 @@ Expected first-time plan: `Plan: 4 to add, 0 to change, 0 to destroy.` Expected 
 
 ## Migrate local state to S3
 
-From `terraform/bootstrap`, securely back up local state and restore the backend configuration:
+From `terraform/bootstrap`, securely back up local state and restore the backend configuration:
 
 ```bash
 umask 077
 cp terraform.tfstate terraform.tfstate.pre-migration.backup
 mv backend.tf.disabled backend.tf
 aws s3api head-object --bucket "$BUCKET" --key bootstrap/terraform.tfstate
-
 ```
 
 Check the backend bucket, key, region and account restriction. Confirm the destination key is empty; access denied or connectivity errors are not proof of absence. Stop if remote state already exists.
@@ -123,10 +118,9 @@ terraform init -migrate-state
 terraform state list
 aws s3 ls "s3://$BUCKET/bootstrap/"
 terraform plan
-
 ```
 
-Approve only migration to an empty destination. Never use `-force-copy` or `-reconfigure` to bypass migration. Verify the four bootstrap resources are in remote state and the plan reports no changes. Only after verification and team approval securely remove redundant local state, backups and plans. Never commit them.
+Approve only migration to an empty destination. Never use `-force-copy` or `-reconfigure` to bypass migration. Verify the four bootstrap resources are in remote state and the plan reports no changes. Only after verification and team approval securely remove redundant local state, backups and plans. Never commit them.
 
 If Terraform requests permission to overwrite existing remote state, answer `no` and investigate. Expected bootstrap state entries:
 
@@ -149,20 +143,19 @@ terraform -chdir=terraform/platform init
 terraform -chdir=terraform/platform fmt -check
 terraform -chdir=terraform/platform validate
 terraform -chdir=terraform/platform plan
-
 ```
 
 Use the required platform variables and deploy approved changes through GitHub Actions, not unapproved local applies.
 
-Native S3 locking creates `<state-key>.tflock` for each root. No DynamoDB table is required. Authorised default-workspace identities need:
+Native S3 locking creates `<state-key>.tflock` for each root. No DynamoDB table is required. Authorised default-workspace identities need:
 
-| Resource     | Permissions                                         |
+| Resource | Permissions |
 | :----------- | :-------------------------------------------------- |
-| Bucket       | `s3:ListBucket` (appropriately scoped)              |
-| State object | `s3:GetObject`; `s3:PutObject` for apply identities |
-| Lock object  | `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`   |
+| Bucket | `s3:ListBucket` (appropriately scoped) |
+| State object | `s3:GetObject`; `s3:PutObject` for apply identities |
+| Lock object | `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` |
 
-Routine operations do not require deletion of the state object. On a lock error, contact the owner and retry with `terraform plan -lock-timeout=60s`. Never use `-lock=false` or manually delete an active lock. Force-unlock only a confirmed stale lock with team approval. Locking does not prevent direct S3 modifications by administrators.
+Routine operations do not require deletion of the state object. On a lock error, contact the owner and retry with `terraform plan -lock-timeout=60s`. Never use `-lock=false` or manually delete an active lock. Force-unlock only a confirmed stale lock with team approval. Locking does not prevent direct S3 modifications by administrators.
 
 The lock objects are associated with their respective state keys:
 
@@ -176,21 +169,21 @@ platform/terraform.tfstate.tflock
 
 The foundation creates five roles, two permissions boundaries and a GitHub OIDC provider. Its Terraform state is separate from platform state.
 
-| Role                          | Trust                                | Purpose / permissions                                                                                                         |
+| Role | Trust | Purpose / permissions |
 | :---------------------------- | :----------------------------------- | :---------------------------------------------------------------------------------------------------------------------------- |
-| `linkly-eks-cluster-role`     | `eks.amazonaws.com`                  | `AmazonEKSClusterPolicy`                                                                                                      |
-| `linkly-eks-node-role`        | `ec2.amazonaws.com`                  | `AmazonEKSWorkerNodePolicy`, `AmazonEC2ContainerRegistryPullOnly`                                                             |
-| `linkly-vpc-cni-role`         | `pods.eks.amazonaws.com`             | `AmazonEKS_CNI_Policy` through Pod Identity                                                                                   |
-| `linkly-terraform-plan-role`  | GitHub OIDC pull requests and main          | Infrastructure inspection, platform state reads and locking                                                                   |
-| `linkly-terraform-apply-role` | GitHub OIDC `foundation` environment | Approved platform changes in London, platform state writes and locking, scoped role passing and required service-linked roles |
+| `linkly-eks-cluster-role` | `eks.amazonaws.com` | `AmazonEKSClusterPolicy` |
+| `linkly-eks-node-role` | `ec2.amazonaws.com` | `AmazonEKSWorkerNodePolicy`, `AmazonEC2ContainerRegistryPullOnly` |
+| `linkly-vpc-cni-role` | `pods.eks.amazonaws.com` | `AmazonEKS_CNI_Policy` through Pod Identity |
+| `linkly-terraform-plan-role` | GitHub OIDC pull requests and main | Infrastructure inspection, platform state reads and locking |
+| `linkly-terraform-apply-role` | GitHub OIDC `foundation` environment | Approved platform changes in London, platform state writes and locking, scoped role passing and required service-linked roles |
 
-The CNI trust restricts Pod Identity to namespace `kube-system` and service account `aws-node`; session tags must remain enabled. The three EKS service roles have no permissions boundary in the documented design.
+The CNI trust restricts Pod Identity to namespace `kube-system` and service account `aws-node`; session tags must remain enabled. The three EKS service roles have no permissions boundary in the documented design.
 
 ### Permissions boundaries
 
-| Policy                          | Boundary                     |
+| Policy | Boundary |
 | :------------------------------ | :--------------------------- |
-| `linkly-terraform-plan-policy`  | `linkly-plan-boundary`       |
+| `linkly-terraform-plan-policy` | `linkly-plan-boundary` |
 | `linkly-terraform-apply-policy` | `linkly-foundation-boundary` |
 
 Identity permissions must also be permitted by the boundary. The plan role cannot create infrastructure or write platform state. The apply boundary denies IAM privilege escalation, including changing role policies, removing boundaries and passing unauthorised roles. Neither CI role has access to foundation state.
@@ -203,37 +196,37 @@ GitHub Actions assumes temporary AWS credentials without permanent AWS keys. Tru
 repo:golden-path-teambravo@363236741/golden-path@1477074510:pull_request
 repo:golden-path-teambravo@363236741/golden-path@1477074510:ref:refs/heads/main
 repo:golden-path-teambravo@363236741/golden-path@1477074510:environment:foundation
-
 ```
 
-The OIDC audience is `sts.amazonaws.com`. The pull_request and ref:refs/heads/main subjects are
+The OIDC audience is `sts.amazonaws.com`. The pull_request and ref:refs/heads/main subjects are
+
 for the Terraform plan role. The environment:foundation
+
 subject is for the Terraform apply role.
 
 ### Module inputs and outputs
 
-Inputs: `project_name` (`linkly`), `github_repository` (immutable identifier above without `repo:` or subject suffix), `aws_region`, `state_bucket_name`, `platform_state_key` and `tags`.
+Inputs: `project_name` (`linkly`), `github_repository` (immutable identifier above without `repo:` or subject suffix), `aws_region`, `state_bucket_name`, `platform_state_key` and `tags`.
 
-| Output                                         | Consumer                 |
+| Output | Consumer |
 | :--------------------------------------------- | :----------------------- |
-| `eks_cluster_role_arn`                         | EKS cluster              |
-| `eks_node_role_arn`                            | EKS node group           |
-| `vpc_cni_role_arn`                             | Pod Identity association |
-| `github_oidc_provider_arn`                     | GitHub OIDC              |
-| `terraform_plan_role_arn`                      | GitHub plan workflow     |
-| `terraform_apply_role_arn`                     | GitHub apply workflow    |
-| `foundation_boundary_arn`, `plan_boundary_arn` | IAM administration       |
+| `eks_cluster_role_arn` | EKS cluster |
+| `eks_node_role_arn` | EKS node group |
+| `vpc_cni_role_arn` | Pod Identity association |
+| `github_oidc_provider_arn` | GitHub OIDC |
+| `terraform_plan_role_arn` | GitHub plan workflow |
+| `terraform_apply_role_arn` | GitHub apply workflow |
+| `foundation_boundary_arn`, `plan_boundary_arn` | IAM administration |
 
 ### Deploy the foundation
 
-An authorised AWS administrator must deploy the initial foundation using temporary credentials because the GitHub roles do not yet exist. Use approved configuration from `main`, authenticate as above and run:
+An authorised AWS administrator must deploy the initial foundation using temporary credentials because the GitHub roles do not yet exist. Use approved configuration from `main`, authenticate as above and run:
 
 ```bash
 terraform fmt -check -recursive terraform
 terraform -chdir=terraform/foundation init
 terraform -chdir=terraform/foundation validate
 terraform -chdir=terraform/foundation plan -out=foundation.tfplan
-
 ```
 
 Review the plan and obtain explicit deployment approval before applying:
@@ -241,19 +234,17 @@ Review the plan and obtain explicit deployment approval before applying:
 ```bash
 terraform -chdir=terraform/foundation apply foundation.tfplan
 terraform -chdir=terraform/foundation output
-
 ```
 
-The CI/CD owner uses the plan and apply role ARN outputs as `role-to-assume` in the respective workflows. The apply workflow must use the `foundation` environment. No additional plan/apply roles are needed.
+The CI/CD owner uses the plan and apply role ARN outputs as `role-to-assume` in the respective workflows. The apply workflow must use the `foundation` environment. No additional plan/apply roles are needed.
 
 ## CI and pull request governance
 
-The original `.github/workflows/terraform-ci.yml` validates PRs targeting `main`, checks conventional PR titles and Terraform formatting, and initialises/validates bootstrap and platform without AWS access. Include foundation validation in the review process.
+The original `.github/workflows/terraform-ci.yml` validates PRs targeting `main`, checks conventional PR titles and Terraform formatting, and initialises/validates bootstrap and platform without AWS access. Include foundation validation in the review process.
 
 ```bash
 terraform init -backend=false -lockfile=readonly
 terraform validate
-
 ```
 
 Run these in each root for credential-free validation. Keep lockfiles read-only in CI, pin third-party actions to full commit SHAs, disable persisted checkout credentials and use read-only repository permissions for validation. Authenticated plan/apply workflows are separate (TEAMBRAVO-22).
@@ -264,9 +255,16 @@ Before deployment, verify that GitHub branch protection or rulesets enforce:
 
 - Conventional PR titles, linked tickets, at least one independent approval, required CI checks and resolution of P1/P2 findings and conversations.
 - No direct pushes or unauthorised bypasses, dismissal of stale approvals and squash-only merges.
-- A `foundation` environment restricted to deployments from `main`.
+- A `foundation` environment restricted to deployments from `main`.
 
 The documented GitHub Team private-repository limitation prevents required environment reviewers; independent approval is therefore enforced through protected PRs. Verify the actual repository settings before deployment.
+
+### Deployment considerations
+
+- Always generate a fresh Final Plan run rather than rerunning an existing Final Plan job to avoid artifact conflicts.
+- Review the final plan before manually triggering Apply.
+- Perform a manual follow-up plan after deployment to confirm there are no unexpected changes.
+- Coordinate deployments and teardown with the team, as GitHub Actions concurrency does not cover local Terraform or Kubernetes operations.
 
 ## Acceptance testing
 
@@ -274,42 +272,46 @@ The documented GitHub Team private-repository limitation prevents required envir
 
 The original acceptance procedure requires the two-person test on the PR branch before approval and merging, followed by reviewed cleanup and a CI rerun. The CI workflow sets `TF_INPUT=false`; the manual acceptance test must enable interactive input. The ticket remains in progress until the test passes and evidence is recorded. Any repeat test on deployed infrastructure requires team approval and must affect only the temporary test resource.
 
-Two independently authenticated team members must demonstrate shared platform state and locking. Coordinate with the team, use the same reviewed configuration and backend, enable interactive input (`TF_INPUT=true` or unset), and ensure no other operations are active. Stop if any unrelated infrastructure changes appear.
+Two independently authenticated team members must demonstrate shared platform state and locking. Coordinate with the team, use the same reviewed configuration and backend, enable interactive input (`TF_INPUT=true` or unset), and ensure no other operations are active. Stop if any unrelated infrastructure changes appear.
 
-Temporarily add `terraform/platform/test.tf`:
+Temporarily add `terraform/platform/test.tf`:
 
 ```hcl
 resource "terraform_data" "shared_state_test" {
   input = "Linkly shared Terraform state is working"
 }
-
 ```
 
-1. Both testers authenticate independently, initialise `terraform/platform` and run `terraform state list`. Verify the same account, bucket and state key.
-2. Tester A runs `terraform apply` (or `terraform apply -replace=terraform_data.shared_state_test` if it already exists), confirms only the test resource is affected and leaves the approval prompt open.
-3. Tester B runs `terraform plan -lock-timeout=5s`. Record the expected state-lock error, not an authentication or permission error. Do not bypass the lock.
-4. Tester A enters `yes` to complete the reviewed test operation and release the lock. This creates no additional AWS service.
-5. Tester B runs `terraform state list` and `terraform plan -lock-timeout=30s`. Verify the test resource is visible, the lock is available and the plan reports no changes if the configuration is unchanged.
-6. Remove `test.tf` through the reviewed cleanup process. Review and apply a plan that removes only the test resource. Confirm it is absent from state and the S3 backend remains intact. Rerun CI after committing cleanup.
+1. Both testers authenticate independently, initialise `terraform/platform` and run `terraform state list`. Verify the same account, bucket and state key.
+
+2. Tester A runs `terraform apply` (or `terraform apply -replace=terraform_data.shared_state_test` if it already exists), confirms only the test resource is affected and leaves the approval prompt open.
+
+3. Tester B runs `terraform plan -lock-timeout=5s`. Record the expected state-lock error, not an authentication or permission error. Do not bypass the lock.
+
+4. Tester A enters `yes` to complete the reviewed test operation and release the lock. This creates no additional AWS service.
+
+5. Tester B runs `terraform state list` and `terraform plan -lock-timeout=30s`. Verify the test resource is visible, the lock is available and the plan reports no changes if the configuration is unchanged.
+
+6. Remove `test.tf` through the reviewed cleanup process. Review and apply a plan that removes only the test resource. Confirm it is absent from state and the S3 backend remains intact. Rerun CI after committing cleanup.
 
 Record tester names, date/time/timezone, independent authentication, backend initialisation, lock error, successful operation, second tester's state access, plan after release, cleanup and backend preservation on TEAMBRAVO-18 with a link from PR #3. Do not include sensitive state or credentials. Acceptance remains pending unless recorded evidence confirms completion; CI alone is not proof of shared-state access or locking.
 
 ### IAM permission testing (PR #6)
 
-| Test                           | Action                              | Expected | Initial result |
+| Test | Action | Expected | Initial result |
 | :----------------------------- | :---------------------------------- | :------- | :------------- |
-| Plan reads platform state      | `s3:GetObject`                      | Allow    | Allowed        |
-| Plan writes platform state     | `s3:PutObject`                      | Deny     | Denied         |
-| Apply creates VPC in London    | `ec2:CreateVpc`                     | Allow    | Allowed        |
-| Apply modifies own policies    | `iam:PutRolePolicy`                 | Deny     | Explicit deny  |
-| Apply removes boundary         | `iam:DeleteRolePermissionsBoundary` | Deny     | Explicit deny  |
-| Apply passes unauthorised role | `iam:PassRole`                      | Deny     | Explicit deny  |
+| Plan reads platform state | `s3:GetObject` | Allow | Allowed |
+| Plan writes platform state | `s3:PutObject` | Deny | Denied |
+| Apply creates VPC in London | `ec2:CreateVpc` | Allow | Allowed |
+| Apply modifies own policies | `iam:PutRolePolicy` | Deny | Explicit deny |
+| Apply removes boundary | `iam:DeleteRolePermissionsBoundary` | Deny | Explicit deny |
+| Apply passes unauthorised role | `iam:PassRole` | Deny | Explicit deny |
 
 Initial simulations tested policies together with boundaries; evidence was recorded on PR #6. Rerun them against the latest policies and boundaries, including newly added permissions and their scope restrictions. Validate the latest foundation configuration and verify GitHub protections before deployment. Runtime role assumption and OIDC testing remain subject to TEAMBRAVO-22 integration and recorded evidence.
 
 ## Security, recovery and teardown
 
-The state bucket blocks public access, encrypts state, retains versions and uses `force_destroy = false` and `prevent_destroy = true`. These Terraform safeguards do not prevent authorised direct AWS deletion. Never commit state files, backups, plans, local credentials or temporary backend files.
+The state bucket blocks public access, encrypts state, retains versions and uses `force_destroy = false` and `prevent_destroy = true`. These Terraform safeguards do not prevent authorised direct AWS deletion. Never commit state files, backups, plans, local credentials or temporary backend files.
 
 For state recovery, stop pipelines and local operations, coordinate with the platform team, retain a secure recovery copy and review the impact before restoring an S3 version. Verify restored state and review a Terraform plan before further applies. Versioning is not a complete disaster recovery solution.
 
@@ -322,12 +324,12 @@ Final bucket deletion requires separate approval: stop operations, remove and ve
 - Authentication or access denied: verify account, profile, temporary credentials and backend permissions; reauthenticate or contact the access owner. Never remove account restrictions.
 - State locks: contact the owner and follow the stale-lock procedure above.
 - Provider checksum errors: regenerate cross-platform checksums using the documented lock command and commit reviewed changes.
-- Formatting failures: run `terraform fmt -recursive terraform`, then `terraform fmt -check -recursive terraform` and rerun CI.
+- Formatting failures: run `terraform fmt -recursive terraform`, then `terraform fmt -check -recursive terraform` and rerun CI.
 
 ## References
 
 - [Terraform S3 backend](https://developer.hashicorp.com/terraform/language/backend/s3)
-- [Terraform init](https://developer.hashicorp.com/terraform/cli/commands/init) and [provider locking](https://developer.hashicorp.com/terraform/cli/commands/providers/lock)
+- [Terraform init](https://developer.hashicorp.com/terraform/cli/commands/init) and [provider locking](https://developer.hashicorp.com/terraform/cli/commands/providers/lock)
 - [S3 versioning](https://docs.aws.amazon.com/AmazonS3/latest/userguide/Versioning.html)
 - [IAM permissions boundaries](https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_boundaries.html)
 - [EKS Pod Identity](https://docs.aws.amazon.com/eks/latest/userguide/pod-id-role.html)
