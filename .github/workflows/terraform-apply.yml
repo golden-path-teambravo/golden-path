@@ -10,7 +10,12 @@ on:
       - "terraform/foundation/**"
       - ".github/workflows/terraform-apply.yml"
 
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      plan_run_id:
+        description: "Reviewed plan run ID (leave empty to generate a fresh plan)"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -27,14 +32,18 @@ env:
 
 defaults:
   run:
+    shell: bash
     working-directory: terraform/platform
 
 jobs:
-  # Generate the final plan from the merged commit.
+  # Generate the final plan from main.
   final-plan:
     name: Final Plan
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main'
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' ||
+       inputs.plan_run_id == '')
 
     permissions:
       contents: read
@@ -84,6 +93,8 @@ jobs:
           {
             echo "### Terraform Final Plan"
             echo "- Commit: $GITHUB_SHA"
+            echo "- Plan Run ID: $GITHUB_RUN_ID"
+            echo ""
 
             terraform show -json "$RUNNER_TEMP/platform.tfplan" |
               jq -r '
@@ -118,20 +129,25 @@ jobs:
       - name: Upload Saved Plan
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: platform-plan-${{ github.sha }}-${{ github.run_attempt }}
+          name: platform-plan-${{ github.sha }}
           path: ${{ runner.temp }}/platform.tfplan.enc
           retention-days: 1
           if-no-files-found: error
 
-  # Deploy the reviewed plan after manual approval.
+  # Deploy the reviewed plan only when manually triggered.
   apply:
     name: Apply
     runs-on: ubuntu-latest
-    needs: final-plan
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.plan_run_id != ''
+
     environment: foundation
 
     permissions:
       contents: read
+      actions: read
       id-token: write
 
     steps:
@@ -146,12 +162,31 @@ jobs:
           terraform_version: 1.16.2
           terraform_wrapper: false
 
-      # Retrieve the saved plan from Final Plan.
+      # Verify the selected plan came from this workflow and commit.
+      - name: Verify Saved Plan Run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN_RUN_ID: ${{ inputs.plan_run_id }}
+        run: |
+          [[ "$PLAN_RUN_ID" =~ ^[0-9]+$ ]]
+
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PLAN_RUN_ID" |
+            jq -e --arg sha "$GITHUB_SHA" '
+              .conclusion == "success" and
+              .head_branch == "main" and
+              .head_sha == $sha and
+              .path == ".github/workflows/terraform-apply.yml" and
+              (.event == "push" or .event == "workflow_dispatch")
+            '
+
+      # Retrieve the exact reviewed plan.
       - name: Download Saved Plan
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: platform-plan-${{ github.sha }}-${{ github.run_attempt }}
+          name: platform-plan-${{ github.sha }}
           path: ${{ runner.temp }}
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.plan_run_id }}
 
       - name: Decrypt Saved Plan
         env:
@@ -163,7 +198,7 @@ jobs:
             -in "$RUNNER_TEMP/platform.tfplan.enc" \
             -out "$RUNNER_TEMP/platform.tfplan"
 
-      # Authenticate using the protected deployment role.
+      # Authenticate using the deployment role.
       - name: Configure AWS Credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@00943011d9042930efac3dcd3a170e4273319bc8 # v5.1.0
         with:
@@ -178,7 +213,7 @@ jobs:
       - name: Terraform Init
         run: terraform init -lockfile=readonly -input=false
 
-      # Ensure main has not changed since the plan was generated.
+      # Reject outdated plans.
       - name: Verify Current Commit
         env:
           GH_TOKEN: ${{ github.token }}
@@ -186,7 +221,7 @@ jobs:
           MAIN_SHA=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
 
           if [[ "$MAIN_SHA" != "$GITHUB_SHA" ]]; then
-            echo "::error::Plan is outdated. Generate and approve a new plan."
+            echo "::error::Plan is outdated. Generate and review a new plan."
             exit 1
           fi
 
