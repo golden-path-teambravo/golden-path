@@ -181,7 +181,7 @@ The foundation creates five roles, two permissions boundaries and a GitHub OIDC 
 | `linkly-eks-cluster-role`     | `eks.amazonaws.com`                  | `AmazonEKSClusterPolicy`                                                                                                      |
 | `linkly-eks-node-role`        | `ec2.amazonaws.com`                  | `AmazonEKSWorkerNodePolicy`, `AmazonEC2ContainerRegistryPullOnly`                                                             |
 | `linkly-vpc-cni-role`         | `pods.eks.amazonaws.com`             | `AmazonEKS_CNI_Policy` through Pod Identity                                                                                   |
-| `linkly-terraform-plan-role`  | GitHub OIDC pull requests            | Infrastructure inspection, platform state reads and locking                                                                   |
+| `linkly-terraform-plan-role`  | GitHub OIDC pull requests and main          | Infrastructure inspection, platform state reads and locking                                                                   |
 | `linkly-terraform-apply-role` | GitHub OIDC `foundation` environment | Approved platform changes in London, platform state writes and locking, scoped role passing and required service-linked roles |
 
 The CNI trust restricts Pod Identity to namespace `kube-system` and service account `aws-node`; session tags must remain enabled. The three EKS service roles have no permissions boundary in the documented design.
@@ -201,11 +201,14 @@ GitHub Actions assumes temporary AWS credentials without permanent AWS keys. Tru
 
 ```text
 repo:golden-path-teambravo@363236741/golden-path@1477074510:pull_request
+repo:golden-path-teambravo@363236741/golden-path@1477074510:ref:refs/heads/main
 repo:golden-path-teambravo@363236741/golden-path@1477074510:environment:foundation
 
 ```
 
-The OIDC audience is `sts.amazonaws.com`. The first subject is for plan; the second is for apply.
+The OIDC audience is `sts.amazonaws.com`. The pull_request and ref:refs/heads/main subjects are
+for the Terraform plan role. The environment:foundation
+subject is for the Terraform apply role.
 
 ### Module inputs and outputs
 
