@@ -344,22 +344,34 @@ Run on the appendix script with Terraform 1.16.2. Nothing contacted AWS: Terrafo
 
 The overrides suite also confirms that an evidence folder inside a Git repository is refused, and that phases that need an existing run stop when there isn't one.
 
-### Live test
+### Live test (2026-12-12, 21:06–21:35 UTC)
 
-Pending. Recorded here after the run: run ID, the v1–v3 version IDs and SHA-256 values, corruption and loss detection, both verifications, the cleanup list and result, and live metadata before and after.
+Run `20261212T212522Z-0eb4f0`, in the testing window agreed with the team. It used the appendix script at commit `9f95203` and Terraform 1.16.2 against the London bucket. Live state was read with HEAD requests only, and was never written, restored or downloaded.
+
+| # | Checkpoint | Result |
+|---|---|---|
+| 1 | Workflow check and preflight, run at 21:06 and repeated at 21:25 | Pass. No queued, running or waiting runs of either Terraform workflow. Account, bucket owner, region, versioning and Terraform version correct. Test prefix empty. |
+| 2 | Three disposable versions | Pass. Backend record verified: bucket, test key, region, profile, `default` workspace and no other settings. v1–v3 written with serials 1–3 and a single lineage. |
+| 3 | Corruption | Pass. A truncated upload made `plan` fail with "Unsupported state file format". v3 was restored as a new version, and the step 6 checks passed: SHA-256 equal to v3, serial 3, the same lineage and a no-change plan. |
+| 4 | Loss | Pass. A delete marker became the newest entry. `state list` reported exactly "No state file was found!", and `plan` proposed recreating the resource; the plan was not applied. v3 was restored and the same checks passed. |
+| 5 | Independent verification | Pass. A separate read-only check of the current test object agreed: SHA-256, serial and lineage. |
+| 6 | Cleanup | Pass. 27 entries were listed: 6 state versions and 1 delete marker, plus 10 lockfile versions and 10 lockfile delete markers. The list was reviewed and approved, and its checksum was unchanged before deletion. All 27 were deleted, matching the approved list exactly. No versions or delete markers remain under the run prefix or under `recovery-test/teambravo-50/`. |
+| 7 | Live state | Pass. The bootstrap, foundation and platform state files were unchanged after every phase and after cleanup: version ID, ETag, last-modified time and size identical to the baseline taken before the first write. |
+
+The sanitised logs are kept outside the repository, for the TEAMBRAVO-50 ticket. They contain no credentials or state contents.
 
 ## Acceptance-test checklist
 
 - [x] London backend verified: account, owner, region and versioning (read-only)
 - [x] Terraform 1.16.2 verified by signature and checksum
 - [x] Test procedure, safety checks and cleanup documented
-- [ ] TEAMBRAVO-23 coordination confirmed and test window posted
-- [ ] Unique test prefix confirmed empty before the first write
-- [ ] Three test state versions created
-- [ ] Corruption detected; previous version restored; checksum, serial, lineage and plan verified
-- [ ] Loss detected; previous version restored; checksum, serial, lineage and plan verified
-- [ ] Test state and lockfile versions and delete markers removed; run prefix empty
-- [ ] Live state metadata unchanged from baseline
+- [x] TEAMBRAVO-23 coordination confirmed and test window posted
+- [x] Unique test prefix confirmed empty before the first write
+- [x] Three test state versions created
+- [x] Corruption detected; previous version restored; checksum, serial, lineage and plan verified
+- [x] Loss detected; previous version restored; checksum, serial, lineage and plan verified
+- [x] Test state and lockfile versions and delete markers removed; run prefix empty
+- [x] Live state metadata unchanged from baseline
 - [ ] Evidence recorded on TEAMBRAVO-50, with no state contents
 
 ## Appendix: test script
