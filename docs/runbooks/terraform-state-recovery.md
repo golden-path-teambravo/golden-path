@@ -47,7 +47,7 @@ A restore **copies** a known-good version back on top of the key with `copy-obje
 
 1. Stop every change to the affected root, and tell the team in the team thread who is operating:
    - No `Terraform Apply` runs (`.github/workflows/terraform-apply.yml`). Its `terraform-platform` concurrency group only queues pipeline runs behind each other; it does not cover local Terraform, `scripts/teardown.sh` or this procedure.
-   - No merges to `main` that touch `terraform/platform/**`, `terraform/modules/**` or `terraform/foundation/**`. Each one starts a Final Plan automatically.
+   - No merges to `main` that touch `terraform/platform/**`, `terraform/modules/**`, `terraform/foundation/**` or `.github/workflows/terraform-apply.yml`. Each one starts a Final Plan automatically.
    - No `scripts/teardown.sh` runs and no local `terraform` commands against the root.
    - Check that no run of either Terraform workflow is queued, running or waiting. Paste this into Git Bash. It prints `STOP` and returns a non-zero status if `gh` is not signed in, GitHub cannot be reached, any query fails or any run is found:
 
@@ -79,17 +79,39 @@ A restore **copies** a known-good version back on top of the key with `copy-obje
 
 **Steps:**
 
-1. Set the variables and check the account:
+1. Set the variables, then check the environment and the account. Continue only if the check prints `OK`:
 
    ```bash
-   export AWS_PROFILE=linkly AWS_REGION=eu-west-2 AWS_PAGER=""
+   export AWS_PROFILE=linkly AWS_REGION=eu-west-2 AWS_PAGER="" AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true
    export TF_WORKSPACE=default      # Terraform must read the same key as the S3 commands
    ACCOUNT=264724983119
    BUCKET=linkly-tfstate-264724983119-eu-west-2
    KEY=platform/terraform.tfstate   # the affected state
    S3=(--bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT")
-   aws sts get-caller-identity --query Account --output text   # must print 264724983119
+   recovery_env_ok() {
+     local v s acct
+     for v in $(compgen -e); do
+       case "$v" in
+         AWS_ACCESS_KEY_ID | AWS_SECRET_ACCESS_KEY | AWS_SESSION_TOKEN | TF_CLI_ARGS | TF_CLI_ARGS_* | TF_DATA_DIR | \
+           TF_LOG | TF_LOG_* | AWS_ENDPOINT_URL | AWS_ENDPOINT_URL_* | AWS_S3_ENDPOINT | AWS_STS_ENDPOINT | \
+           AWS_IAM_ENDPOINT | AWS_DYNAMODB_ENDPOINT | AWS_SSO_ENDPOINT)
+           echo "STOP: unset $v"; return 1 ;;
+         *) ;;
+       esac
+     done
+     for s in endpoint_url services; do
+       [[ -z "$(aws configure get "$s" --profile linkly 2>/dev/null)" ]] ||
+         { echo "STOP: the linkly profile sets $s"; return 1; }
+     done
+     acct="$(aws sts get-caller-identity --query Account --output text)" || { echo "STOP: no valid AWS session"; return 1; }
+     acct="${acct//$'\r'/}"
+     [[ "$acct" == "$ACCOUNT" ]] || { echo "STOP: signed in to account $acct, expected $ACCOUNT"; return 1; }
+     echo "OK: account $ACCOUNT; no credential, Terraform or endpoint overrides"
+   }
+   recovery_env_ok
    ```
+
+   The check stops on credentials in environment variables, on inherited Terraform settings that change what `init`, `plan` or `apply` do or where Terraform keeps its data and logs, and on any custom AWS endpoint, including an `endpoint_url` or `services` setting in the `linkly` profile. Unset the variable or remove the profile setting, then run it again.
 
 2. Confirm nobody holds the lock. The command must fail with `(404)`. Any other error means you can't tell, so stop.
 
@@ -107,8 +129,8 @@ A restore **copies** a known-good version back on top of the key with `copy-obje
 4. Record the current version ID, for rollback. Then download the candidate version into a private local folder and check it:
 
    ```bash
-   GOOD=<version id to restore>
-   CURRENT=<current version id or delete marker id>
+   GOOD='<version id to restore>'                       # replace with the ID from step 3
+   CURRENT='<current version id or delete marker id>'   # replace; needed for rollback
    umask 077; SAFE="$(mktemp -d)"
    aws s3api get-object "${S3[@]}" --key "$KEY" --version-id "$GOOD" "$SAFE/candidate.tfstate" >/dev/null
    python -I -c 'import json,sys;d=json.load(open(sys.argv[1]));print("serial",d["serial"],"lineage",d["lineage"],"resources",len(d["resources"]))' "$SAFE/candidate.tfstate"
@@ -121,15 +143,38 @@ A restore **copies** a known-good version back on top of the key with `copy-obje
 
    ```bash
    enc() { python -I -c 'import sys,urllib.parse as u;print(u.quote(sys.argv[1],safe=sys.argv[2]))' "$1" "$2"; }
-   aws s3api copy-object "${S3[@]}" --key "$KEY" \
+   NEW="$(aws s3api copy-object "${S3[@]}" --key "$KEY" \
      --copy-source "$BUCKET/$(enc "$KEY" /)?versionId=$(enc "$GOOD" '')" \
      --expected-source-bucket-owner "$ACCOUNT" --server-side-encryption AES256 \
-     --query VersionId --output text
+     --query VersionId --output text)"; NEW="${NEW//$'\r'/}"; echo "new current version: $NEW"
    ```
 
 6. Verify the restore from the affected root, in the same terminal as step 1:
-   - `terraform workspace show` prints `default`. Any other workspace stores its state under `env:/<workspace>/`, not under `$KEY`, so its results say nothing about the restored object.
-   - The new current object's SHA-256 matches `candidate.tfstate`.
+
+   ```bash
+   restore_verified() {
+     local now got want ws
+     [[ -n "$NEW" ]] || { echo "STOP: no new version ID from step 5"; return 1; }
+     now="$(aws s3api head-object "${S3[@]}" --key "$KEY" --query VersionId --output text)" ||
+       { echo "STOP: cannot read the current version of $KEY"; return 1; }
+     [[ "${now//$'\r'/}" == "$NEW" ]] || { echo "STOP: the current version is not $NEW"; return 1; }
+     aws s3api get-object "${S3[@]}" --key "$KEY" --version-id "$NEW" "$SAFE/restored.tfstate" >/dev/null ||
+       { echo "STOP: cannot download version $NEW"; return 1; }
+     got="$(sha256sum < "$SAFE/restored.tfstate")" || { echo "STOP: cannot hash restored.tfstate"; return 1; }
+     want="$(sha256sum < "$SAFE/candidate.tfstate")" || { echo "STOP: cannot hash candidate.tfstate"; return 1; }
+     got="${got%% *}"; want="${want%% *}"
+     [[ "$got" =~ ^[0-9a-f]{64}$ && "$want" =~ ^[0-9a-f]{64}$ ]] || { echo "STOP: missing or invalid SHA-256"; return 1; }
+     [[ "$got" == "$want" ]] || { echo "STOP: the restored object does not match candidate.tfstate"; return 1; }
+     ws="$(terraform workspace show)" || { echo "STOP: terraform workspace show failed"; return 1; }
+     [[ "${ws//$'\r'/}" == default ]] || { echo "STOP: Terraform workspace is not default"; return 1; }
+     echo "OK: $NEW is the current version, SHA-256 $got matches candidate.tfstate, workspace default"
+   }
+   restore_verified && terraform state list && terraform plan -input=false
+   ```
+
+   `terraform state list` and `terraform plan` run only if every check passes. On `STOP`, do not continue: the restore is unverified. Find the cause, and roll back to `CURRENT` if needed (see [Safety precautions](#safety-precautions-and-rollback)).
+
+   - The check prints `OK`: the restored version is current, both SHA-256 values are valid and equal, and the workspace is `default`. Any other workspace stores its state under `env:/<workspace>/`, not under `$KEY`, so its results say nothing about the restored object.
    - `terraform state list` shows the expected resources.
    - `terraform plan` (never `apply`) shows no unexpected changes. Review every change it does show with the team before any apply.
 
@@ -153,13 +198,13 @@ The script checks the key against that exact pattern and against the three live 
 
 - **Terraform 1.16.2**, the repository pin, installed separately. See [Terraform 1.16.2 verification](#terraform-1162-verification).
 - **AWS CLI v2, Python 3 and Git Bash**, signed in with `aws login --profile linkly`.
-- **No credentials in environment variables.** The script refuses to run if `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` or `AWS_SESSION_TOKEN` is set.
+- **No credentials or overrides in environment variables.** The script refuses to run if `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` or `AWS_SESSION_TOKEN` is set, or if any of these is exported: `TF_CLI_ARGS`, `TF_CLI_ARGS_*`, `TF_DATA_DIR`, `TF_LOG`, `TF_LOG_*`, `AWS_ENDPOINT_URL`, `AWS_ENDPOINT_URL_*` or the older `AWS_S3_ENDPOINT`, `AWS_STS_ENDPOINT`, `AWS_IAM_ENDPOINT`, `AWS_DYNAMODB_ENDPOINT` and `AWS_SSO_ENDPOINT`. It also refuses an `endpoint_url` or `services` setting in the `linkly` profile, and sets `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true` so that only the default AWS endpoints are used.
 - **A local evidence folder outside every Git repository**, passed as `WORK`. Nothing in it is deleted automatically.
 - **TEAMBRAVO-23 coordinated and the test window posted in the team thread.** During the window there are no `Terraform Apply` runs, no `scripts/teardown.sh` runs and no merges that start the pipeline, as in step 1 of [Recovering live state](#recovering-live-state). The test writes only under `recovery-test/`, but `tb50.sh` stops if live state metadata changes, so any live change ends the run early.
 
 ### Disposable configuration
 
-`create` writes this to `$WORK/root/main.tf`. It uses Terraform's built-in `terraform_data` resource, so it creates no AWS resources and downloads no provider.
+`create` writes this to `$WORK/root/main.tf`. It uses Terraform's built-in `terraform_data` resource, so it creates no AWS resources and downloads no provider. After `init`, and again at the start of `corrupt` and `lose`, the script reads the backend record in `$WORK/root/.terraform/` and stops unless it is exactly this configuration with the run's key: no other setting, such as an endpoint, credentials or a workspace prefix, may be present, and the workspace must be `default`.
 
 ```hcl
 terraform {
@@ -203,11 +248,11 @@ bash tb50.sh cleanup-delete   # permanently deletes the listed test versions onl
 | Phase | What it does | Writes to S3 |
 |---|---|---|
 | `preflight` | Checks the account, bucket owner, region, versioning and the Terraform version. Records live state metadata (HEAD only). | No |
-| `create` | Records a live-state baseline and checks the run prefix is empty. Applies the configuration with markers `v1`, `v2` and `v3`. Saves each version's ID, SHA-256, serial and lineage. | Test key |
-| `corrupt` | Uploads a truncated copy of v3, so `terraform plan` must fail. Restores v3 with `copy-object`, then verifies. | Test key |
-| `lose` | Deletes the object without a version ID, which only adds a delete marker. Checks that the marker is the newest entry of the test key, that no current version remains and that `head-object` returns 404. `state list` must then report no state: exit 1 with exactly the `No state file was found!` message, or exit 0 with an empty list. Any other result stops the test. `plan -detailed-exitcode` must return 2. Restores v3, then verifies. | Test key |
+| `create` | Records a live-state baseline and checks the run prefix is empty. Checks the initialised backend, then applies the configuration with markers `v1`, `v2` and `v3`. Saves each version's ID, SHA-256, serial and lineage. | Test key |
+| `corrupt` | Checks the initialised backend. Uploads a truncated copy of v3, so `terraform plan` must fail. Restores v3 with `copy-object`, then verifies. | Test key |
+| `lose` | Checks the initialised backend. Deletes the object without a version ID, which only adds a delete marker. Checks that the marker is the newest entry of the test key, that no current version remains and that `head-object` returns 404. `state list` must then report no state: exit 1 with exactly the `No state file was found!` message, or exit 0 with an empty list. Any other result stops the test. `plan -detailed-exitcode` must return 2. Restores v3, then verifies. | Test key |
 | `cleanup-list` | Lists every version and delete marker of exactly the test state and its lockfile. Stops if the run prefix holds anything else. Saves the list's SHA-256. | No |
-| `cleanup-delete` | Re-checks each listed key and version ID, then deletes them one at a time. Confirms the run prefix is empty. | Test key and lockfile (permanent) |
+| `cleanup-delete` | Before the first delete, checks every listed key and version ID and confirms that every listed version still exists. Then deletes them one at a time, re-checking the lock and the version before each. Confirms the run prefix is empty. | Test key and lockfile (permanent) |
 | `rebaseline` | Records a new live-state baseline, only after a change has been investigated | No |
 
 ### Verification
@@ -228,12 +273,13 @@ Only `cleanup-delete` deletes anything, and it deletes only:
 - versions and delete markers whose key is **exactly** the run's `terraform.tfstate` or `terraform.tfstate.tflock`;
 - entries listed by `cleanup-list` and reviewed by the operator. It stops if the list file changed after review.
 
-Each version ID is checked to exist exactly once before it is deleted. Afterwards the run prefix must be empty, and live state metadata must equal the baseline. Keep the `WORK` folder until the evidence has been recorded on the ticket, then delete it.
+Before the first delete, every entry must have exactly two columns, one of those two keys and a well-formed version ID: ASCII letters, digits and `. _ ~ + / = -`, at most 1,024 characters. No entry may appear twice, and every listed version must still exist. Otherwise nothing is deleted. Version IDs are compared in Bash and never put into an S3 query. Just before each delete, the script checks again that the test lock is absent and that the version appears exactly once in a fresh listing of that key's versions and delete markers. Afterwards the run prefix must be empty, and live state metadata must equal the baseline. Keep the `WORK` folder until the evidence has been recorded on the ticket, then delete it.
 
 ## Safety precautions and rollback
 
 - **Never write, restore or delete live state during the test.** The script reads live state with HEAD requests only, never downloading contents. It stops if live metadata changes, or if any check cannot tell a missing object (404) from an access problem (403).
 - **Every write checks first that the test lock is absent.**
+- **Inherited overrides are refused, not overridden.** The script and the step 1 check stop on Terraform argument, data-directory and logging variables and on custom AWS endpoints, so Terraform and the AWS CLI always use the same bucket, key and default AWS endpoints.
 - **Credentials come only from the `linkly` profile.** Logs hold only the script's own messages, version IDs, hashes and AWS error codes. Terraform output stays in `WORK`.
 - **Never commit state, plans, version lists or the `WORK` folder.**
 - **Never delete versions to recover.** Always copy the good version forward.
@@ -283,14 +329,20 @@ Confirm the fingerprint against a second source, such as HashiCorp's [security p
 | `terraform_1.16.2_windows_amd64.zip` | SHA-256 `6ef140ce1d399dc43b8315194176ddc2dfb5c21d607968e82ef20a55cfff40d0`, matches `SHA256SUMS` |
 | Binary | Reports `Terraform v1.16.2` |
 
-### Script checks
+### Script checks (2026-12-12, local only)
 
-`bash -n` and ShellCheck 0.12.0 pass. Local guard tests pass:
+Run on the appendix script with Terraform 1.16.2. Nothing contacted AWS: Terraform used a local S3 stub or a local backend, and AWS CLI calls were mocked.
 
-- environment credentials are refused;
-- an evidence folder inside a Git repository is refused;
-- phases that need an existing run stop when there isn't one;
-- a 404 is classed as absent and a 403 as an access problem.
+| Suite | Result | What it covers |
+|---|---|---|
+| Syntax and lint | Pass | `bash -n` on the script and every `bash` block in this runbook; ShellCheck 0.12.0 at default and style severity |
+| Recovery regression | 47/47 | Missing-state detection against real Terraform output, access and credential errors, delete-marker checks and version ID validation |
+| Workspace | 9/9 | An inherited `TF_WORKSPACE` is overridden, and Terraform reads exactly the test key |
+| Overrides and backend | 65/65 | Inherited Terraform, credential and endpoint variables and profile endpoint settings stop the script before any AWS call. Real `init` records with a different bucket, key, region, endpoint, profile, lock setting or workspace fail the backend check. Invalid, injected, duplicate or missing versions, including a missing version after a valid first entry, stop `cleanup-delete` before any delete. A version that disappears, or a lock that appears, stops it before the next delete. |
+| Manual steps | 20/20 | The step 1 check stops on a wrong account, a missing session, overrides and a profile endpoint. The step 6 check stops, without running `state list` or `plan`, on a missing new version ID, a failed HEAD request or download, a failed, empty or malformed SHA-256, a mismatch, another current version or a non-default workspace. |
+| Workflow check | 18/18 | `tf_workflows_idle` stops when `gh` is missing or signed out, a query fails, or any run is queued, running or waiting |
+
+The overrides suite also confirms that an evidence folder inside a Git repository is refused, and that phases that need an existing run stop when there isn't one.
 
 ### Live test
 
@@ -332,7 +384,23 @@ umask 077
 for v in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN; do
   [[ -z "${!v:-}" ]] || { echo "ABORT: unset $v; only AWS_PROFILE=linkly is allowed" >&2; exit 1; }
 done
-export AWS_PROFILE=linkly AWS_REGION=eu-west-2 AWS_PAGER=""
+# Inherited settings that could send Terraform or the AWS CLI to another
+# bucket, key, endpoint or log file are refused, never silently overridden.
+for v in $(compgen -e); do
+  case "$v" in
+    TF_CLI_ARGS | TF_CLI_ARGS_* | TF_DATA_DIR | TF_LOG | TF_LOG_* | AWS_ENDPOINT_URL | AWS_ENDPOINT_URL_* | \
+      AWS_S3_ENDPOINT | AWS_STS_ENDPOINT | AWS_IAM_ENDPOINT | AWS_DYNAMODB_ENDPOINT | AWS_SSO_ENDPOINT)
+      echo "ABORT: unset $v; inherited Terraform and AWS endpoint settings are not allowed" >&2; exit 1 ;;
+    *) ;;
+  esac
+done
+for s in endpoint_url services; do
+  [[ -z "$(aws configure get "$s" --profile linkly 2>/dev/null)" ]] ||
+    { echo "ABORT: the linkly profile sets $s; only the default AWS endpoints are allowed" >&2; exit 1; }
+done
+# AWS_IGNORE_CONFIGURED_ENDPOINT_URLS also makes the AWS CLI and Terraform
+# ignore any endpoint set in the environment or AWS config files.
+export AWS_PROFILE=linkly AWS_REGION=eu-west-2 AWS_PAGER="" AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true
 # Terraform must use the default workspace. A TF_WORKSPACE left set in the
 # terminal would make Terraform use env:/<workspace>/<key> in S3 while the
 # recovery commands below check <key> itself.
@@ -372,6 +440,12 @@ m=[i["attributes"]["input"]["value"] for r in d.get("resources",[]) if r["type"]
 print(d["serial"], d["lineage"], m[0] if m else "-")' "$1"
 }
 urlenc() { python -I -c 'import sys,urllib.parse as u;print(u.quote(sys.argv[1],safe=sys.argv[2]))' "$1" "$2"; }
+# S3 version IDs are opaque, URL-ready strings of at most 1,024 bytes; older ones
+# also use "+", "/" and "=". IDs are only compared in Bash, never put in a query.
+# The ASCII set is spelt out because letter ranges can match accented letters in
+# some locales; the length is checked apart because {1,1024} exceeds RE_DUP_MAX.
+VERSION_ID_RE='^[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~+/=-]+$'
+valid_vid() { [[ "$1" != None && "$1" =~ $VERSION_ID_RE && ${#1} -le 1024 ]]; }
 count_versions() { # versions plus delete markers under a prefix
   # shellcheck disable=SC2016 # backticks are JMESPath literals, not shell
   awst s3api list-object-versions "${S3[@]}" --prefix "$1" \
@@ -452,6 +526,30 @@ state_list() { # "terraform state list": stdout and stderr to separate files in 
   TF state list -no-color > "$WORK/$1.out" 2> "$WORK/$1.err" || rc=$?
   return "$rc"
 }
+backend_ok() { # Terraform must use exactly the disposable backend with this run's key
+  local ws out
+  [[ "${TF_WORKSPACE:-}" == default ]] || abort "TF_WORKSPACE is not default"
+  ws="$(TF workspace show | tr -d '\r')" || abort "terraform workspace show failed"
+  [[ "$ws" == default ]] || abort "Terraform workspace is '$ws', expected default"
+  # Prints setting names only, never values.
+  out="$(python -I -c 'import json,sys
+f,bucket,key,region,acct=sys.argv[1:6]
+try:
+    b=json.load(open(f)).get("backend") or {}
+except (OSError,ValueError):
+    sys.exit("no initialised backend record")
+c=b.get("config") or {}
+want={"bucket":bucket,"key":key,"region":region,"profile":"linkly",
+      "encrypt":True,"use_lockfile":True,"allowed_account_ids":[acct]}
+def unset(v):
+    return v is None or v is False or v in ("",[]) or (isinstance(v,dict) and all(unset(x) for x in v.values()))
+bad=[k for k in want if c.get(k)!=want[k]]+[k for k in sorted(c) if k not in want and not unset(c[k])]
+if b.get("type")!="s3" or bad:
+    sys.exit("backend type %s; unexpected settings: %s" % (b.get("type"), ", ".join(bad) or "none"))' \
+    "$WORK/root/.terraform/terraform.tfstate" "$BUCKET" "$TEST_KEY" "$REGION" "$ACCOUNT" 2>&1)" ||
+    abort "initialised backend is not the test backend: $out"
+  log "backend verified: s3, $BUCKET, $TEST_KEY, $REGION, profile linkly, workspace default, no other settings"
+}
 
 # Complete stderr of "terraform state list -no-color" (Terraform 1.16.2) when
 # the backend holds no state. Access, credential and backend errors also exit
@@ -495,20 +593,27 @@ restore_good() { # copy the known-good version back as the newest version
   log "restored version $GOOD_VID as new current version $new"
 }
 
-load_good() { read -r _ GOOD_VID GOOD_SHA < <(grep '^v3 ' "$WORK/versions.tsv") || abort "no v3 record"; }
+version_listed() { # $1 = test key or lockfile key (checked by the caller), $2 = version ID
+  # True if the ID appears exactly once among the key's versions and delete markers.
+  # The ID is compared in Bash; only the fixed key is put in the query.
+  local ids
+  ids="$(awst s3api list-object-versions "${S3[@]}" --prefix "$1" \
+    --query "[(Versions||\`[]\`)[?Key=='${1}'].VersionId, (DeleteMarkers||\`[]\`)[?Key=='${1}'].VersionId][]")" ||
+    abort "cannot list the versions of $1"
+  [[ "$(tr '\t' '\n' <<<"$ids" | grep -cxF -- "$2" || true)" == 1 ]]
+}
+
+load_good() {
+  read -r _ GOOD_VID GOOD_SHA < <(grep '^v3 ' "$WORK/versions.tsv") || abort "no v3 record"
+  valid_vid "$GOOD_VID" || abort "unexpected v3 version id in versions.tsv"
+}
 
 # --- Used only by "lose", after its deliberate delete -----------------------------
-# S3 version IDs are opaque, URL-ready strings of at most 1,024 bytes; older ones
-# also use "+", "/" and "=". The ID is only compared in Bash, never put in a query.
-# The ASCII set is spelt out because letter ranges can match accented letters in
-# some locales; the length is checked apart because {1,1024} exceeds RE_DUP_MAX.
-VERSION_ID_RE='^[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~+/=-]+$'
 marker_is_latest() { # $1 = delete-object output "<DeleteMarker> <VersionId>"
   local flag id extra latest n out code
   read -r flag id extra <<<"$1"
   [[ "$flag" == True ]] || abort "delete-object did not report a delete marker"
-  [[ -z "$extra" && "$id" != None && "$id" =~ $VERSION_ID_RE && ${#id} -le 1024 ]] ||
-    abort "unexpected delete marker id"
+  if [[ -n "$extra" ]] || ! valid_vid "$id"; then abort "unexpected delete marker id"; fi
   latest="$(awst s3api list-object-versions "${S3[@]}" --prefix "$TEST_KEY" \
     --query "(DeleteMarkers||\`[]\`)[?Key=='${TEST_KEY}' && IsLatest].VersionId")" ||
     abort "cannot list the delete markers of the test key"
@@ -576,6 +681,7 @@ resource "terraform_data" "recovery_test" {
 }
 EOF
   tfq init.txt init -input=false -backend-config="key=${TEST_KEY}" || abort "terraform init failed (see init.txt)"
+  backend_ok
   for v in v1 v2 v3; do
     no_test_lock
     tfq "plan-$v.txt" plan -input=false -lock-timeout=30s -var "marker=$v" -out="$WORK/$v.tfplan" ||
@@ -583,6 +689,7 @@ EOF
     tfq "apply-$v.txt" apply -input=false -lock-timeout=30s "$WORK/$v.tfplan" ||
       abort "apply $v failed (see apply-$v.txt)"
     vid="$(awst s3api head-object "${S3[@]}" --key "$TEST_KEY" --query VersionId)"
+    valid_vid "$vid" || abort "unexpected version id for $v"
     aws s3api get-object "${S3[@]}" --key "$TEST_KEY" --version-id "$vid" "$WORK/$v.tfstate" >/dev/null 2>&1 ||
       abort "cannot download $v"
     printf '%s %s %s\n' "$v" "$vid" "$(sha "$WORK/$v.tfstate")" >> "$WORK/versions.tsv"
@@ -591,7 +698,7 @@ EOF
   live_unchanged
   ;;
 corrupt)
-  preflight; live_unchanged; load_good; no_test_lock
+  preflight; live_unchanged; load_good; backend_ok; no_test_lock
   head -c 120 "$WORK/v3.tfstate" > "$WORK/corrupt.tfstate"
   bad="$(awst s3api put-object "${S3[@]}" --key "$TEST_KEY" --body "$WORK/corrupt.tfstate" \
     --server-side-encryption AES256 --query VersionId 2>/dev/null)" || abort "upload of corrupt state failed"
@@ -602,7 +709,7 @@ corrupt)
   restore_good; verify_good; live_unchanged
   ;;
 lose)
-  preflight; live_unchanged; load_good; no_test_lock
+  preflight; live_unchanged; load_good; backend_ok; no_test_lock
   dm="$(awst s3api delete-object "${S3[@]}" --key "$TEST_KEY" --query '[DeleteMarker,VersionId]' 2>/dev/null)" ||
     abort "delete (marker) failed"
   log "deleted current object without a version id"
@@ -627,16 +734,30 @@ cleanup-list)
 cleanup-delete)
   preflight; live_unchanged; no_test_lock
   [[ "$(sha "$WORK/delete-list.tsv")" == "$(cat "$WORK/delete-list.sha256")" ]] || abort "delete list changed since review"
-  while IFS=$'\t' read -r key vid; do
+  # 1. Nothing is deleted until every entry has passed: the key is exactly the
+  #    test state or its lockfile, the version ID is well formed and listed once
+  #    in delete-list.tsv, and that version still exists.
+  keys=(); vids=(); seen=" "
+  while IFS=$'\t' read -r key vid extra; do
     [[ "$key" == "$TEST_KEY" || "$key" == "$LOCK_KEY" ]] || abort "refusing key $key"
-    [[ -n "$vid" && "$vid" != None ]] || abort "missing version id for $key"
-    found="$(awst s3api list-object-versions "${S3[@]}" --prefix "$key" \
-      --query "length([(Versions||\`[]\`)[?Key=='${key}'&&VersionId=='${vid}'], (DeleteMarkers||\`[]\`)[?Key=='${key}'&&VersionId=='${vid}']][])")"
-    [[ "$found" == "1" ]] || abort "version $vid of $key not found exactly once"
+    if [[ -n "$extra" ]] || ! valid_vid "$vid"; then abort "unexpected version id for $key in delete-list.tsv"; fi
+    [[ "$seen" != *" $key/$vid "* ]] || abort "duplicate entry for $key version $vid in delete-list.tsv"
+    seen+="$key/$vid "; keys+=("$key"); vids+=("$vid")
+  done < "$WORK/delete-list.tsv"
+  for i in "${!keys[@]}"; do
+    version_listed "${keys[$i]}" "${vids[$i]}" ||
+      abort "version ${vids[$i]} of ${keys[$i]} not found exactly once; nothing deleted"
+  done
+  log "${#keys[@]} entries checked: exact keys, valid unique version IDs, every version present"
+  # 2. Delete one at a time, re-checking the lock and the version just before each delete.
+  for i in "${!keys[@]}"; do
+    key="${keys[$i]}"; vid="${vids[$i]}"
+    no_test_lock
+    version_listed "$key" "$vid" || abort "version $vid of $key not found exactly once"
     aws s3api delete-object "${S3[@]}" --key "$key" --version-id "$vid" >/dev/null 2>&1 ||
       abort "delete of $key version $vid failed"
     log "permanently deleted $key version $vid"
-  done < "$WORK/delete-list.tsv"
+  done
   [[ "$(count_versions "$RUN_PREFIX")" == "0" ]] || abort "versions or markers remain under $RUN_PREFIX"
   log "cleanup PASS: run prefix empty"
   live_unchanged
