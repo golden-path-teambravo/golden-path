@@ -83,6 +83,7 @@ A restore **copies** a known-good version back on top of the key with `copy-obje
 
    ```bash
    export AWS_PROFILE=linkly AWS_REGION=eu-west-2 AWS_PAGER=""
+   export TF_WORKSPACE=default      # Terraform must read the same key as the S3 commands
    ACCOUNT=264724983119
    BUCKET=linkly-tfstate-264724983119-eu-west-2
    KEY=platform/terraform.tfstate   # the affected state
@@ -126,7 +127,8 @@ A restore **copies** a known-good version back on top of the key with `copy-obje
      --query VersionId --output text
    ```
 
-6. Verify the restore:
+6. Verify the restore from the affected root, in the same terminal as step 1:
+   - `terraform workspace show` prints `default`. Any other workspace stores its state under `env:/<workspace>/`, not under `$KEY`, so its results say nothing about the restored object.
    - The new current object's SHA-256 matches `candidate.tfstate`.
    - `terraform state list` shows the expected resources.
    - `terraform plan` (never `apply`) shows no unexpected changes. Review every change it does show with the team before any apply.
@@ -331,6 +333,10 @@ for v in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN; do
   [[ -z "${!v:-}" ]] || { echo "ABORT: unset $v; only AWS_PROFILE=linkly is allowed" >&2; exit 1; }
 done
 export AWS_PROFILE=linkly AWS_REGION=eu-west-2 AWS_PAGER=""
+# Terraform must use the default workspace. A TF_WORKSPACE left set in the
+# terminal would make Terraform use env:/<workspace>/<key> in S3 while the
+# recovery commands below check <key> itself.
+export TF_WORKSPACE=default
 
 ACCOUNT=264724983119
 REGION=eu-west-2
