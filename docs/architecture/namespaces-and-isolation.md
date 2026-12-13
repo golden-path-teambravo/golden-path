@@ -48,7 +48,8 @@ Every squad namespace is labelled `team: <squad>` and `environment: dev|prod`. T
 | Group `<squad>-developers` | `<squad>-dev` | Custom `squad-developer` ClusterRole, through a RoleBinding |
 | Group `<squad>-developers` | `<squad>-prod`, other squads | None |
 | Platform team | Whole cluster | Cluster admin (PR #11), for setup and recovery |
-| Argo CD | Squad namespaces | Deploys from Git |
+| Argo CD (`dev` project) | `<squad>-dev` | Deploys the shared chart's Deployments, Services, ServiceAccounts and Ingresses from Git. Cannot create Namespaces, RBAC or anything cluster-scoped |
+| Platform bootstrap | Namespaces and RBAC | Applies `platform/namespaces/` from a reviewed, pinned GitOps commit (see [Argo CD](../../kubernetes/argocd/README.md)) |
 
 **Why not the built-in `edit` role:** it also lets developers read Secrets, run pods as any service account, create LoadBalancer and NodePort services, change Ingresses and change NetworkPolicies. Squads don't need any of that.
 
@@ -135,7 +136,7 @@ The squad request ceilings add up to about 4.5 vCPU. With the platform tools tha
 
 | Ticket | What it does | Status |
 |---|---|---|
-| [TEAMBRAVO-45](https://pilot-program.coderco.io/production-simulation/browse/TEAMBRAVO-45/) | Namespaces, `squad-developer` role, RoleBindings and Pod Security labels | In progress (gitops PR #2) |
+| [TEAMBRAVO-45](https://pilot-program.coderco.io/production-simulation/browse/TEAMBRAVO-45/) | Namespaces, `squad-developer` role, RoleBindings and Pod Security labels | In progress (gitops PR #2). Applied by the Argo CD bootstrap (TEAMBRAVO-41), not synced by Argo CD |
 | [TEAMBRAVO-46](https://pilot-program.coderco.io/production-simulation/browse/TEAMBRAVO-46/) | Quotas (including zero LoadBalancer/NodePort) and default limits | Not started |
 | [TEAMBRAVO-47](https://pilot-program.coderco.io/production-simulation/browse/TEAMBRAVO-47/) | Network policies between squads | Not started |
 | [TEAMBRAVO-91](https://pilot-program.coderco.io/production-simulation/browse/TEAMBRAVO-91/) | Application secrets | Not started |

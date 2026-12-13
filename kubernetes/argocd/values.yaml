@@ -1,8 +1,9 @@
 # Argo CD Helm values for the Linkly platform (TEAMBRAVO-41).
-# Chart: argo-cd 10.20.6 (Argo CD v3.6.4) from https://argoproj.github.io/argo-helm
-# Installed by scripts/bootstrap-argocd.sh. The configs below already match
-# the chart defaults; they are pinned so a chart upgrade cannot quietly
-# change them. dex and notifications are real changes from the defaults.
+# Chart: argo-cd 10.20.9 (Argo CD v3.6.6) from https://argoproj.github.io/argo-helm
+# Installed by scripts/bootstrap-argocd.sh. configs.cm, configs.rbac and
+# configs.ssh already match the chart defaults; they are pinned so a chart
+# upgrade cannot quietly change them. configs.params, dex and notifications
+# are real changes from the defaults.
 
 configs:
   cm:
@@ -16,6 +17,21 @@ configs:
   rbac:
     # Users with no explicit role get no access.
     policy.default: ""
+
+  # ApplicationSet controller. ApplicationSets are only applied by the
+  # platform bootstrap from a reviewed GitOps commit; these settings limit
+  # what any ApplicationSet can do even so.
+  params:
+    # No SCM provider or pull request generators: they call external APIs
+    # with tokens read from Secrets.
+    applicationsetcontroller.enable.scm.providers: false
+    # A generator may only read Secrets labelled
+    # argocd.argoproj.io/secret-type: scm-creds, not any Secret in argocd.
+    applicationsetcontroller.enable.tokenref.strict.mode: true
+    # ApplicationSets create and update Applications but never delete them,
+    # and an ApplicationSet cannot ask for more.
+    applicationsetcontroller.policy: create-update
+    applicationsetcontroller.enable.policy.override: false
 
   ssh:
     # Argo CD only connects to GitHub. These are GitHub's published host

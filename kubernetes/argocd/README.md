@@ -1,6 +1,6 @@
 # Argo CD
 
-Argo CD deploys workloads to the Linkly EKS cluster from the
+Argo CD deploys squad services to the Linkly EKS cluster from the
 [golden-path-gitops](https://github.com/golden-path-teambravo/golden-path-gitops)
 repository (TEAMBRAVO-41). It is installed by
 [`scripts/bootstrap-argocd.sh`](../../scripts/bootstrap-argocd.sh) after the
@@ -10,29 +10,65 @@ every rebuild.
 | File | Purpose |
 |---|---|
 | `values.yaml` | Helm values for the pinned Argo CD chart |
-| `../../scripts/bootstrap-argocd.sh` | Installs Argo CD and connects the GitOps repository |
+| `projects/default.yaml`, `projects/dev.yaml` | AppProjects: `default` (locked) and `dev` |
+| `gitops-revision` | The reviewed `golden-path-gitops` commit the bootstrap applies. **Intentionally empty for now** (see below) |
+| `gitops-admin-manifests` | The approved list of admin manifest paths and Git blob hashes at that commit. **Intentionally empty for now** |
+| `../../scripts/bootstrap-argocd.sh` | Installs Argo CD and applies the admin-approved configuration |
+| `../../scripts/argocd_admin_policy.py` | Checks the pinned commit and every admin manifest before anything is applied |
+
+## Two kinds of change
+
+| Change | Who approves it | How it reaches the cluster |
+|---|---|---|
+| **Application change:** a service's `values-dev.yaml` (image digest, replicas, settings) or the shared chart in `charts/service` | A reviewed `golden-path-gitops` PR | **Automatically.** Argo CD watches `main` and syncs. |
+| **New service:** a new `services/<squad>/<service>/values-dev.yaml` | A reviewed `golden-path-gitops` PR | **Automatically.** The `dev-services` ApplicationSet creates its Application. |
+| **Admin change:** a file in `argocd/applicationsets/` or `platform/namespaces/` | A reviewed `golden-path-gitops` PR, **then** a reviewed `golden-path` PR that pins its merge commit | **Only when a platform admin runs the bootstrap.** Argo CD never reads these folders. |
+| **Argo CD itself:** `values.yaml`, `projects/`, the chart version | A reviewed `golden-path` PR | Only when a platform admin runs the bootstrap. |
+
+Eid approved this approach on 12 December 2026: the ApplicationSets stay in the GitOps repository, but they are applied by the trusted bootstrap from an explicitly reviewed commit, not by an Argo CD Application. The implementation details below, the `services/<squad>/<service>/values-dev.yaml` layout and the pruning setting are proposals for team review, not part of that approval. See [design decisions](../../docs/architecture/design-decisions.md#argo-cd-applicationsets-are-applied-by-the-platform-bootstrap).
+
+> **Deployment blocker (intentional).** `gitops-revision` and `gitops-admin-manifests` contain no commit and no files yet, so the bootstrap stops before contacting AWS. They stay empty until `golden-path-gitops` PR #1 (shared chart), PR #2 (namespaces and RBAC) and the dev ApplicationSet PR are merged, and a reviewed `golden-path` PR pins the result (section 10).
 
 ## What is installed
 
-- Chart `argo-cd` **10.20.6** (Argo CD **v3.6.4**) from `https://argoproj.github.io/argo-helm`, in namespace `argocd`.
+- Chart `argo-cd` **10.20.9** (Argo CD **v3.6.6**) from `https://argoproj.github.io/argo-helm`, in namespace `argocd`. The bootstrap checks the chart file's SHA-256 before installing it.
 - Components: application controller, repo-server, API server and UI, ApplicationSet controller, Redis.
 - Disabled: Dex (single sign-on) and notifications.
 - No Ingress or LoadBalancer. All Services are `ClusterIP`; the UI is reached with `kubectl port-forward`.
 - Host verification on: Argo CD trusts only GitHub's published SSH host keys.
 - Anonymous access and the pod terminal are off; users without a role get no access.
+- ApplicationSet controller limits (`configs.params`): SCM provider and pull request generators off, token references limited to `scm-creds` Secrets, and policy `create-update` with per-ApplicationSet overrides off, so no ApplicationSet can delete Applications.
 - Small resource requests (250m CPU and 640Mi memory in total) sized for 3 x t3.medium nodes.
 
-## Prerequisites
+## 1. Initial EKS deployment
 
-- The platform Terraform has been applied and the EKS cluster is `ACTIVE`.
-- You are signed in to AWS in the Linkly account with an identity that has an EKS cluster-admin access entry.
-- `aws`, `kubectl` and `helm` (v3 or v4) are installed.
-- On Windows, run the script from Git Bash. `.gitattributes` keeps `*.sh` files with Unix line endings, so the script runs even when Git converts other files to Windows line endings.
+Argo CD needs a running cluster. The platform stack (`terraform/platform`) is applied only by the **Terraform Apply** workflow on `main`:
+
+1. Run **Terraform Apply** from `main` with `plan_run_id` empty. It creates an encrypted saved plan and a plan summary. On a fresh account, check that the summary only adds resources.
+2. Run **Terraform Apply** again from `main` with `plan_run_id` set to that run's ID. It applies the saved plan in the `foundation` environment, and stops if `main` has moved since the plan.
+3. Wait until the cluster is `ACTIVE`:
+
+   ```bash
+   aws eks describe-cluster --name linkly-eks --region eu-west-2 --query cluster.status --output text
+   ```
+
+Never use **Re-run** on an Apply run: a saved plan is valid once, and a re-run after any change fails with `Saved plan is stale`. Create a new plan instead.
+
+The cluster runs Kubernetes 1.36 with access entries only (`authentication_mode = "API"`). The person running the bootstrap needs an EKS cluster-admin access entry from `admin_principal_arns`.
+
+## 2. Installing Argo CD
+
+Prerequisites:
+
+- The cluster is `ACTIVE` and you are signed in to AWS in the Linkly account with a cluster-admin identity.
+- `aws`, `kubectl`, `helm` (v3 or v4), `gh`, `git` and `python3` (3.9 or later, standard library only) are installed.
+- `gh auth login` is done with an account that can read `golden-path-gitops`.
+- You are on a clean, up-to-date checkout of `golden-path` `main`. The script refuses to run if `kubernetes/argocd/` or the bootstrap scripts have uncommitted or untracked changes, and records the commit it ran from.
+- On Windows, run the script from Git Bash. `.gitattributes` keeps `*.sh` and `*.py` files with Unix line endings.
 - The read-only deploy key's private key is on your machine, outside every Git repository.
 
-## Installation
-
 ```bash
+export AWS_PROFILE=linkly
 export AWS_ACCOUNT_ID=264724983119
 export CLUSTER_NAME=linkly-eks
 export AWS_REGION=eu-west-2
@@ -41,16 +77,223 @@ export GITOPS_SSH_KEY_FILE="$HOME/.ssh/linkly-argocd-gitops"
 ./scripts/bootstrap-argocd.sh
 ```
 
-The script stops with an error if anything is wrong. In order, it:
+The script never prompts and stops at the first error. Everything that comes from GitHub is downloaded and checked **before** AWS or the cluster is contacted, so a failed check changes nothing. In order, it:
 
-1. Checks the tools, the values file and that the key file is an OpenSSH private key (without printing it).
-2. Checks that AWS credentials belong to `AWS_ACCOUNT_ID` and that the cluster is `ACTIVE`.
-3. Writes a temporary kubeconfig that contains only this cluster and deletes it on exit. Every `kubectl` and `helm` call names this cluster's context, so your own kubeconfig and other clusters are never used.
-4. Waits for the nodes (10 min) and CoreDNS (5 min).
-5. Runs `helm upgrade --install` with `--wait` (10 min). This installs the first time and updates on reruns.
-6. Creates or updates the repository Secret `argocd/gitops-repo` with server-side apply. The key goes straight from the file into the cluster: it is not printed, not written to disk and not stored in a `last-applied-configuration` annotation. The Secret is scoped to the `dev` project. If someone else changed the Secret, the script stops instead of overwriting it.
+1. Checks the tools, the files and that the key file is an OpenSSH private key (without printing it).
+2. Verifies the pinned GitOps commit and its review (section 5).
+3. Downloads `platform/namespaces/` and `argocd/applicationsets/` at exactly that commit, checks them against the approved list, checks where every file came from, and checks them and the two AppProjects against the platform policy (section 5).
+4. Downloads chart 10.20.9 and checks its SHA-256.
+5. Checks that AWS credentials belong to `AWS_ACCOUNT_ID` and that the cluster is `ACTIVE`.
+6. Writes a temporary kubeconfig that contains only this cluster and deletes it on exit. Your own kubeconfig and other clusters are never used.
+7. Waits for the nodes (10 min) and CoreDNS (5 min).
+8. Runs `helm upgrade --install` with `--wait` (10 min). This installs the first time and updates on reruns.
+9. Applies, with server-side apply as field manager `bootstrap-argocd`:
+   1. the squad Namespaces, the `squad-developer` ClusterRole and the squad RoleBindings;
+   2. the `default` and `dev` AppProjects;
+   3. the repository Secret `argocd/gitops-repo`;
+   4. the ApplicationSets.
+10. Records what it applied in the ConfigMap `argocd/platform-bootstrap`: GitOps commit, PR number, chart version and `golden-path` commit.
+11. Warns about ApplicationSets or Namespaces it applied earlier that are no longer in the pinned commit. It never deletes them (section 11).
 
-It never prompts, so the same command can run as a pipeline step with the key supplied from a secret.
+Every applied object is labelled `platform.linkly.internal/managed-by: bootstrap-argocd`, and the GitOps objects are annotated with `platform.linkly.internal/gitops-revision`. Conflicts are not forced for Namespaces, RBAC or ApplicationSets: if someone changed one of their fields by hand, the script stops instead of overwriting it. The AppProjects are forced, because Argo CD creates `default` with everything allowed and the bootstrap must take it over.
+
+## 3. GitOps repository authentication
+
+Argo CD reads `golden-path-gitops` over SSH with a dedicated **read-only deploy key**:
+
+- ED25519, comment `linkly-argocd-readonly`, fingerprint `SHA256:/HWCsUCv9LJky9/Dflfq986r/A3p/c0bbwL+YmGlldc`.
+- Registered by a gitops repository admin with **Allow write access** unchecked.
+- No passphrase, because Argo CD signs in unattended. The private key is never committed and only enters the cluster as the `gitops-repo` Secret.
+- The Secret is built in memory and sent with server-side apply, so the key is not printed, not written to disk and not stored in a `last-applied-configuration` annotation.
+- The Secret is scoped to the `dev` project (`project: dev`). Only Applications in `dev` can use it, and the `dev-services` ApplicationSet must keep the fixed project name `dev` so its Git generator finds the same credentials.
+- If it is exposed: remove the deploy key in GitHub, delete the local files, create a new key and rerun the bootstrap.
+
+The bootstrap itself reads the GitOps repository through the GitHub API with your `gh` login, not with the deploy key.
+
+### Deploy key test evidence (2026-12-10, rechecked 2026-12-12)
+
+Run with only the deploy key (`IdentitiesOnly=yes`) and strict host checking against GitHub's host keys from `https://api.github.com/meta` (ED25519 `SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU`).
+
+| Test | Command | Result |
+|---|---|---|
+| Signs in as the deploy key | `ssh -T git@github.com` | PASS: `Hi golden-path-teambravo/golden-path-gitops! You've successfully authenticated, but GitHub does not provide shell access.` |
+| Can read | `git ls-remote git@github.com:golden-path-teambravo/golden-path-gitops.git` | PASS: refs listed, including `refs/heads/main`; exit 0 |
+| Cannot write | `git push --dry-run … HEAD:refs/heads/argocd-readonly-test` | PASS: `ERROR: The key you are authenticating with has been marked as read only.`; exit 128 |
+
+## 4. Trusted bootstrap of namespaces, AppProjects and ApplicationSets
+
+| What | Source | Applied by |
+|---|---|---|
+| 12 squad Namespaces, `squad-developer` ClusterRole, 6 dev RoleBindings | `golden-path-gitops` `platform/namespaces/` at the pinned commit (TEAMBRAVO-45) | Bootstrap |
+| AppProjects `default` and `dev` | This folder, `projects/` | Bootstrap |
+| Repository Secret | Deploy key file on the admin's machine | Bootstrap |
+| ApplicationSets | `golden-path-gitops` `argocd/applicationsets/` at the pinned commit | Bootstrap |
+| Applications | Generated by the ApplicationSets | ApplicationSet controller |
+| Deployments, Services, ServiceAccounts, Ingresses | `charts/service` with each service's `values-dev.yaml`, on `main` | Argo CD, through the `dev` project |
+
+The AppProjects are kept in this repository, not in the GitOps repository, so a GitOps change cannot widen them:
+
+| Project | Can deploy |
+|---|---|
+| `default` | Nothing: no sources, destinations or resource kinds. Any Application that falls back to it cannot sync. |
+| `dev` | `Deployment`, `Service`, `ServiceAccount` and `Ingress`, only in the six `<squad>-dev` namespaces, only from `golden-path-gitops`. No cluster-scoped resources. |
+
+Namespaces and RBAC are never deployed by Argo CD: no project allows them. Only the bootstrap applies them, from the reviewed commit and after the policy check.
+
+## 5. Verifying the reviewed commit and the admin paths
+
+The bootstrap does not rely on branch protection or `CODEOWNERS` in `golden-path-gitops`: their settings cannot be checked from the API, so every rule below is checked directly.
+
+**The pinned commit.** `gitops-revision` must hold exactly one full 40-character lowercase SHA. Anything else stops the bootstrap, including an empty file, a short SHA, a branch name or extra text. Using the GitHub API, the bootstrap then checks that:
+
+1. GitHub knows that exact commit.
+2. The commit is on `golden-path-gitops` `main` (`compare/<commit>...main` is `identical` or `ahead`).
+3. It is the merge commit of exactly one merged pull request into `main`.
+4. That pull request has no outstanding **Changes requested**, and has an **approval of its final commit** from someone other than its author.
+
+**The exact files.** Only these two folders are downloaded, at that commit:
+
+- `platform/namespaces/`
+- `argocd/applicationsets/`
+
+Each folder may only contain lowercase `*.yaml` files (and `README.md`, which is skipped). Subfolders, links and other names stop the bootstrap. Each downloaded file's Git blob hash must match the hash GitHub lists for it at that commit.
+
+The set of paths and hashes must then equal `gitops-admin-manifests` exactly. That file is reviewed in `golden-path`. An added, missing or changed file stops the bootstrap, even if it was merged in GitOps.
+
+**Where every file came from.** For each admin file, the bootstrap finds the last commit that changed it before the pinned commit. That commit must belong to a pull request merged into `main`, either as one of its commits or as its merge commit. That pull request must have an approval of its final commit from someone other than its author, with no outstanding **Changes requested**. The file at the pinned commit must also be byte-for-byte the file in that pull request's final commit.
+
+This covers the whole history of every file that will be applied, not just the last pull request. A direct push, an unapproved pull request, or a merge that changed the approved content stops the bootstrap.
+
+**The content.** `kubectl` converts the YAML to JSON locally, and the policy check accepts only:
+
+| Folder | Allowed |
+|---|---|
+| `platform/namespaces/` | The 12 agreed squad Namespaces with matching `team` and `environment` labels and Pod Security `enforce` set to `baseline` or `restricted`; the `squad-developer` ClusterRole with only the agreed resources and verbs (no Secrets, `pods/exec`, RBAC, wildcards, escalation or aggregation); RoleBindings only in `<squad>-dev`, only to `squad-developer`, only for Group `<squad>-developers`. |
+| `argocd/applicationsets/` | ApplicationSets in `argocd` with only the Git generator on this repository at `main` and paths under `services/`; `syncPolicy` exactly `applicationsSync: create-update` and `preserveResourcesOnDeletion: true`; a template with the fixed project `dev`, sources only from this repository at `main` (`charts/service` and value files under `services/`), the in-cluster server, a `-dev` namespace, automatic sync and self-heal on, pruning off, and no finalizers, `templatePatch`, inline Helm values or Helm parameters. |
+
+The JSON that passed the check is exactly what is applied. Anything not explicitly allowed is refused.
+
+Use a merge commit or a squash merge for GitOps pull requests that change these folders. A rebase merge with more than one commit rewrites the approved commits, so the bootstrap refuses it.
+
+## 6. Automatic service discovery
+
+The `dev-services` ApplicationSet uses the Git files generator on `services/*/*/values-dev.yaml`. For each file it creates an Application named `<squad>-<service>-dev` in project `dev` that:
+
+- renders `charts/service` from `main` with that file as its values;
+- deploys to `<squad>-dev`. Namespaces are never created by Argo CD (`CreateNamespace=false`), so a squad name without an agreed namespace fails to sync.
+
+The ApplicationSet controller rechecks the repository about every 3 minutes, so a new service appears within a few minutes of its PR merging. No admin action is needed.
+
+Because the policy is `create-update`, removing a `values-dev.yaml` does **not** delete the Application or its workloads. Retiring a service is an admin step (section 11).
+
+Discovery never touches admin configuration. The generator only matches `services/<squad>/<service>/values-dev.yaml`. The generated Applications only render `charts/service` with values from `services/`. The `dev` project refuses Namespaces, RBAC, Argo CD objects, Secrets and anything outside `<squad>-dev`. Merging a change to `argocd/` or `platform/` has no effect until it is pinned.
+
+## 7. Automatic deployment of application changes
+
+Each Application tracks `main`. Argo CD compares every Application with Git every 120 seconds, plus up to 60 seconds of jitter. When a merged PR changes a service's values or the shared chart, Argo CD syncs automatically, usually within 3 minutes. Typical changes are a new image digest, replica count or setting.
+
+Pruning is **off** (proposed safety default). If a resource disappears from the rendered chart, Argo CD shows the Application as `OutOfSync` but does not delete it. An admin can then remove it with a manual sync with prune. The team will decide whether to turn pruning on after the first live tests. Changing it means editing the ApplicationSet and the policy check together, through sections 9 and 10.
+
+## 8. Self-healing
+
+`selfHeal: true`. If someone changes or deletes a resource that Argo CD manages, for example `kubectl scale` or editing a Deployment, Argo CD puts it back to what Git says, normally within seconds of noticing the change. Self-healing is a backup; RBAC stops squad developers changing most of these objects in the first place.
+
+## 9. Updating ApplicationSets through a reviewed GitOps PR
+
+1. Open a PR in `golden-path-gitops` that changes `argocd/applicationsets/` (or `platform/namespaces/`).
+2. Before asking for review, check it locally against the same policy, using a `golden-path` checkout:
+
+   ```bash
+   kubectl annotate --local -f argocd/applicationsets/dev-services.yaml -o json \
+     platform.linkly.internal/policy-check=1 > /tmp/sets.json
+   python3 ../golden-path/scripts/argocd_admin_policy.py check applicationsets \
+     0000000000000000000000000000000000000000 /tmp/sets.json /tmp/approved.json
+   ```
+
+3. Someone other than the author approves the **final** commit. A new push needs a new approval.
+4. Merge it. Nothing changes in the cluster yet.
+
+## 10. Validating and applying a new pin
+
+1. Print the new approved list at the merge commit of the GitOps PR (`NEW`):
+
+   ```bash
+   NEW=<full merge commit SHA>
+   gh api "repos/golden-path-teambravo/golden-path-gitops/git/trees/${NEW}?recursive=1" --jq \
+     '.tree[] | select(.type == "blob" and (.path | test("^(platform/namespaces|argocd/applicationsets)/[a-z0-9]([a-z0-9-]*[a-z0-9])?\\.yaml$"))) | "\(.sha) \(.path)"'
+   ```
+
+2. Open a `golden-path` PR that changes only `kubernetes/argocd/gitops-revision` (to `NEW`) and `kubernetes/argocd/gitops-admin-manifests` (to that list). Link the GitOps PR(s) in the description.
+3. The reviewer reads the **complete** admin change between the current pin (`OLD`) and `NEW`, not just the last GitOps PR:
+
+   ```bash
+   git -C golden-path-gitops fetch origin
+   git -C golden-path-gitops diff OLD NEW -- argocd/applicationsets platform/namespaces
+   ```
+
+   The diff of `gitops-admin-manifests` in the PR shows every added, removed or changed admin file by hash. Every line must be explained by the diff above. For the first pin, `OLD` is the empty tree: review the full content of both folders.
+4. After it is approved and merged, a platform admin runs the bootstrap from an up-to-date `main` (section 2). The output names the pinned commit, its PR and approvers, and the PR each admin file came from. Check the result:
+
+   ```bash
+   kubectl --context linkly-eks -n argocd get configmap platform-bootstrap -o jsonpath='{.data}'; echo
+   kubectl --context linkly-eks -n argocd get applicationsets,applications
+   ```
+
+If any check fails, the bootstrap stops before touching the cluster and the previous configuration keeps running.
+
+## 11. Safe rollback
+
+| What to roll back | How |
+|---|---|
+| A service release (bad digest or values) | Revert the GitOps PR (`git revert`, reviewed PR). Argo CD syncs the previous state automatically. `argocd app rollback` is not used, because automatic sync would undo it. |
+| An ApplicationSet or namespace change | Revert the `golden-path` pin PR, so `gitops-revision` and `gitops-admin-manifests` return to the previous approved pair, then rerun the bootstrap. The previous pin is still a reviewed merge on `main` and passes the same checks. |
+| Argo CD chart or values | Revert the `golden-path` PR and rerun the bootstrap. |
+
+Restoring an earlier pin is safe: the bootstrap only creates and updates, the ApplicationSet controller cannot delete Applications (`create-update`), and Applications have no deletion finalizer. Fields that only the newer version set are removed from objects the bootstrap owns, as server-side apply intends. The bootstrap never deletes anything. After a rollback it warns about ApplicationSets or Namespaces that are no longer in the pin. An admin removes them by hand, after checking what they own:
+
+- `kubectl -n argocd delete applicationset <name> --cascade=orphan` removes the ApplicationSet and **keeps** its Applications and workloads.
+- Without `--cascade=orphan`, its Applications are deleted too. The workloads still stay running, because the Applications have no deletion finalizer (`preserveResourcesOnDeletion: true`).
+- To retire a service completely, first remove its `values-dev.yaml` through a reviewed PR, then delete its Application, then delete its Deployment, Service, ServiceAccount and Ingress in `<squad>-dev`.
+
+## 12. Security boundaries
+
+- **Who can change what Argo CD may deploy:** only `golden-path` reviewers (AppProjects, values, pin and approved list) and a platform admin running the bootstrap. A GitOps PR alone can change service workloads in `<squad>-dev`, within the `dev` project's kinds, and nothing else.
+- **No reliance on GitOps branch protection or `CODEOWNERS`:** the bootstrap checks the review of every admin file itself (section 5).
+- **`default` project locked;** `dev` limited to six namespaces, four kinds, one repository and no cluster-scoped resources.
+- **No Namespaces or RBAC from Argo CD.** They come only from the reviewed pin, through the policy check.
+- **ApplicationSet controller:** no SCM provider or pull request generators, strict token references, and `create-update` enforced for every ApplicationSet.
+- **Deploy key:** read-only, scoped to `dev`, never printed.
+- **Argo CD access:** `ClusterIP` only, local admin through port-forward, no anonymous access, no web terminal.
+
+### Why there is no root Application
+
+The first design used a `gitops-root` Application that synced `argocd/` from GitOps `main`. It was rejected because anyone who could merge to the GitOps repository could then:
+
+- **Create any ApplicationSet.** The [Argo CD security guidance](https://argo-cd.readthedocs.io/en/stable/operator-manual/applicationset/Security/) says only admins should do this, because generators can read Secrets in `argocd` and send them to an arbitrary URL. This includes the deploy key and the `argocd-secret` signing key.
+- **Change Namespace Pod Security labels** to `privileged` and run a privileged pod from the shared chart. That leads to node root, the application controller's token, and cluster admin, because the controller's ClusterRole is `*` on `*`.
+- **Create RoleBindings or name-colliding objects** inside the namespaces Argo CD manages.
+
+With the bootstrap, a merged GitOps change to these folders does nothing until a second, explicit admin review pins it.
+
+### Follow-ups (not in this change)
+
+- Sync impersonation (`application.sync.impersonation.enabled`, enforced) so the `dev` project deploys with a namespaced service account instead of the controller's cluster-wide one.
+- `CODEOWNERS` and branch protection on `golden-path-gitops` for `argocd/` and `platform/`, as defence in depth (the bootstrap does not depend on them).
+- Admission control for Service `externalIPs` (CVE-2020-8554) and quotas (TEAMBRAVO-46) before squad access entries exist.
+
+## 13. Teardown and re-bootstrap
+
+Teardown (follow the session checklist in [design decisions](../../docs/architecture/design-decisions.md#session-checklist-and-cleanup-ownership)):
+
+1. Remove anything that created a load balancer while the controllers still run. The bootstrap creates none: Argo CD is `ClusterIP` only.
+2. Tear down the platform stack with the team's reviewed Terraform procedure. Argo CD, its Secrets and the namespaces go with the cluster. Nothing for Argo CD lives outside it.
+3. The deploy key stays registered in GitHub and on the admin's machine. Remove it only if it is no longer needed or was exposed.
+
+Re-bootstrap after the cluster is back:
+
+1. Section 1, then section 2 from an up-to-date `golden-path` `main`. The same pin restores the same namespaces, projects and ApplicationSets.
+2. The ApplicationSet recreates every service's Application from `main`, and Argo CD deploys them.
+3. A new admin password is generated. Read it again (below).
 
 ## Opening the UI
 
@@ -69,33 +312,15 @@ kubectl --context linkly-eks -n argocd port-forward svc/argocd-server 8080:443
 
 Open `https://localhost:8080` and sign in as `admin`. The certificate is self-signed.
 
-## GitOps repository access
-
-Argo CD reads `golden-path-gitops` over SSH with a dedicated **read-only deploy key**:
-
-- ED25519, comment `linkly-argocd-readonly`, fingerprint `SHA256:/HWCsUCv9LJky9/Dflfq986r/A3p/c0bbwL+YmGlldc`.
-- Registered by a gitops repository admin with **Allow write access** unchecked.
-- No passphrase, because Argo CD signs in unattended. The private key is never committed and only enters the cluster as the `gitops-repo` Secret.
-- If it is exposed: remove the deploy key in GitHub, delete the local files, create a new key and rerun the bootstrap.
-
-### Deploy key test evidence (2026-12-10)
-
-Run with only the deploy key (`IdentitiesOnly=yes`) and strict host checking against GitHub's host keys from `https://api.github.com/meta` (ED25519 `SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU`).
-
-| Test | Command | Result |
-|---|---|---|
-| Signs in as the deploy key | `ssh -T git@github.com` | PASS: `Hi golden-path-teambravo/golden-path-gitops! You've successfully authenticated, but GitHub does not provide shell access.` |
-| Can read | `git ls-remote git@github.com:golden-path-teambravo/golden-path-gitops.git` | PASS: refs listed, including `refs/heads/main`; exit 0 |
-| Cannot write | `git push --dry-run … HEAD:refs/heads/argocd-readonly-test` | PASS: `ERROR: The key you are authenticating with has been marked as read only.`; exit 128 |
-
 ## Status
 
 | Item | Status |
 |---|---|
 | Read-only deploy key | Done (evidence above) |
-| Argo CD Helm values and bootstrap script | Written; checked with `helm lint`, `helm template` and `bash -n` |
-| EKS cluster available | Unverified: to be checked once the AWS session is renewed |
-| Argo CD installed on EKS | Pending: EKS availability |
-| Repository connection from Argo CD | Pending: install |
-| AppProjects and dev ApplicationSet | Pending: team agreement on architecture and namespace ownership |
+| Helm values, bootstrap and policy check | Written; checked offline: `helm lint` and `helm template` for Kubernetes 1.36, CRD schemas, policy, provenance and mocked bootstrap tests, `bash -n`, ShellCheck |
+| `platform/namespaces` (gitops PR #2) | Approved, not merged |
+| Shared chart (gitops PR #1) | Changes requested, not merged |
+| `argocd/applicationsets/dev-services.yaml` | Draft GitOps PR, not merged |
+| `gitops-revision` and `gitops-admin-manifests` | Intentionally empty (deployment blocker) until the GitOps PRs are merged and pinned |
+| EKS cluster, Argo CD install, repository connection | Pending: platform apply |
 | Test workload healthy, automatic sync, self-heal | Pending |
