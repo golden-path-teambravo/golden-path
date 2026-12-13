@@ -1,0 +1,22 @@
+name: Python Example
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "examples/python/**"
+      - ".github/workflows/reusable-build.yml"
+      - ".github/workflows/example-python.yml"
+
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/reusable-build.yml
+    with:
+      test_command: python3 -m unittest discover -s examples/python
+      dockerfile_path: examples/python/Dockerfile

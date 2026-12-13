@@ -1,0 +1,44 @@
+name: Reusable Build
+
+on:
+  workflow_call:
+    inputs:
+      test_command:
+        description: "Command to run service tests"
+        required: true
+        type: string
+
+      dockerfile_path:
+        description: "Path to the service Dockerfile"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Test and Build
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+
+      # Run application tests before building.
+      - name: Run Tests
+        env:
+          TEST_COMMAND: ${{ inputs.test_command }}
+        run: bash -e -o pipefail -c "$TEST_COMMAND"
+
+      # Build one image after successful tests.
+      - name: Build Docker Image
+        env:
+          DOCKERFILE: ${{ inputs.dockerfile_path }}
+        run: |
+          docker build \
+            -f "$DOCKERFILE" \
+            -t linkly-service:ci \
+            "$(dirname "$DOCKERFILE")"
