@@ -194,7 +194,7 @@ These notes clarify the intended design. They do not mean the changes have been 
 ### Argo CD: ApplicationSets are applied by the platform bootstrap
 
 - **Agreed approach (Eid approved this approach on 12 December 2026):** keep the ApplicationSets in `golden-path-gitops` (`argocd/applicationsets/`), but apply them through the trusted platform bootstrap from a reviewed, pinned commit. There is no Argo CD Application that syncs the `argocd/` folder.
-- **Still proposals for team review:** the implementation details below, the `services/<squad>/<service>/values-dev.yaml` layout and leaving pruning off.
+- **Still proposals for team review:** the implementation details below, the `services/<squad>/<service>/values-dev.yaml` layout and leaving pruning off. The ApplicationSet was approved and merged in GitOps PR #3; turning on pruning and Application deletion in dev was suggested in that review and agreed as a follow-up.
 - **Where things live:** AppProjects, Argo CD values and the pinned commit (`kubernetes/argocd/gitops-revision`) in `golden-path`; ApplicationSets, squad namespaces and RBAC (`platform/namespaces/`), the shared chart and service values in `golden-path-gitops`.
 - **Two kinds of change:** application changes (values, image digests, the shared chart, new services) deploy automatically from GitOps `main`. ApplicationSet and namespace changes need a reviewed GitOps PR, then a reviewed `golden-path` PR that pins its merge commit, then an admin bootstrap run.
 - **Checks before anything is applied:**
@@ -210,7 +210,7 @@ These notes clarify the intended design. They do not mean the changes have been 
   - Automatic sync and self-heal are on. Pruning stays off until the team reviews it.
 - **Why:** with a root Application, anyone who could merge to GitOps could create ApplicationSets (which can read Secrets in `argocd`) and change namespace Pod Security labels, a path to cluster admin.
 - **Trade-off:** an ApplicationSet change needs two reviews and a manual admin run.
-- **Current status:** no GitOps commit is pinned yet. This intentionally blocks deployment until the dependent GitOps PRs are merged.
+- **Current status:** GitOps PRs #1, #2 and #3 are merged, and `gitops-revision` pins `245146048369454d9e0fb39436baa58a3691fbd5`, the merge commit of PR #3. Live testing waits for the EKS cluster.
 - **Details:** [`kubernetes/argocd/README.md`](../../kubernetes/argocd/README.md).
 
 ### Deployment timings: record measurements, not guesses

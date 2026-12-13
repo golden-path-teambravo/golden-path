@@ -3,7 +3,6 @@
 # approved pull request. Change it only through a reviewed golden-path PR,
 # together with gitops-admin-manifests. See kubernetes/argocd/README.md.
 #
-# INTENTIONALLY NOT SET. This is a deliberate deployment blocker: the
-# bootstrap refuses to run until golden-path-gitops PR #1 (shared chart),
-# PR #2 (namespaces and RBAC) and the dev ApplicationSet PR are merged and a
-# reviewed commit is pinned here.
+# First pin: the merge commit of golden-path-gitops PR #3 (dev ApplicationSet),
+# on top of PR #1 (shared chart) and PR #2 (namespaces and RBAC).
+245146048369454d9e0fb39436baa58a3691fbd5

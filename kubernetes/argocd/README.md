@@ -27,7 +27,7 @@ every rebuild.
 
 Eid approved this approach on 12 December 2026: the ApplicationSets stay in the GitOps repository, but they are applied by the trusted bootstrap from an explicitly reviewed commit, not by an Argo CD Application. The implementation details below, the `services/<squad>/<service>/values-dev.yaml` layout and the pruning setting are proposals for team review, not part of that approval. See [design decisions](../../docs/architecture/design-decisions.md#argo-cd-applicationsets-are-applied-by-the-platform-bootstrap).
 
-> **Deployment blocker (intentional).** `gitops-revision` and `gitops-admin-manifests` contain no commit and no files yet, so the bootstrap stops before contacting AWS. They stay empty until `golden-path-gitops` PR #1 (shared chart), PR #2 (namespaces and RBAC) and the dev ApplicationSet PR are merged, and a reviewed `golden-path` PR pins the result (section 10).
+> **Pinned commit.** `gitops-revision` pins `golden-path-gitops` commit `245146048369454d9e0fb39436baa58a3691fbd5`, the merge commit of GitOps PR #3 (dev ApplicationSet), on top of PR #1 (shared chart) and PR #2 (namespaces and RBAC). `gitops-admin-manifests` lists its eight admin files. Later changes to the admin folders need a new reviewed pin (section 10).
 
 ## What is installed
 
@@ -318,9 +318,10 @@ Open `https://localhost:8080` and sign in as `admin`. The certificate is self-si
 |---|---|
 | Read-only deploy key | Done (evidence above) |
 | Helm values, bootstrap and policy check | Written; checked offline: `helm lint` and `helm template` for Kubernetes 1.36, CRD schemas, policy, provenance and mocked bootstrap tests, `bash -n`, ShellCheck |
-| `platform/namespaces` (gitops PR #2) | Approved, not merged |
-| Shared chart (gitops PR #1) | Changes requested, not merged |
-| `argocd/applicationsets/dev-services.yaml` | Draft GitOps PR, not merged |
-| `gitops-revision` and `gitops-admin-manifests` | Intentionally empty (deployment blocker) until the GitOps PRs are merged and pinned |
+| `platform/namespaces` (gitops PR #2) | Merged |
+| Shared chart (gitops PR #1) | Merged |
+| `argocd/applicationsets/dev-services.yaml` (gitops PR #3) | Merged |
+| `gitops-revision` and `gitops-admin-manifests` | Pinned to `2451460`, the merge commit of gitops PR #3 |
+| Pruning and Application deletion in dev | Follow-up: suggested in the gitops PR #3 review; unchanged for the first live test |
 | EKS cluster, Argo CD install, repository connection | Pending: platform apply |
 | Test workload healthy, automatic sync, self-heal | Pending |
