@@ -19,3 +19,14 @@ resource "aws_eks_access_policy_association" "platform_admin" {
     type = "cluster"
   }
 }
+
+resource "aws_eks_access_entry" "squad" {
+  for_each = var.squad_principal_arns
+
+  cluster_name      = aws_eks_cluster.this.name
+  principal_arn     = each.value
+  type              = "STANDARD"
+  kubernetes_groups = ["${each.key}-developers"]
+
+  tags = var.tags
+}
