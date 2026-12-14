@@ -1,0 +1,22 @@
+name: Go Example
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "examples/go/**"
+      - ".github/workflows/reusable-build.yml"
+      - ".github/workflows/example-go.yml"
+
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/reusable-build.yml
+    with:
+      test_command: cd examples/go && go test ./...
+      dockerfile_path: examples/go/Dockerfile
