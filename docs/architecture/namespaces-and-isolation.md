@@ -136,7 +136,7 @@ The squad request ceilings add up to about 4.5 vCPU. With the platform tools tha
 
 | Ticket | What it does | Status |
 |---|---|---|
-| [TEAMBRAVO-45](https://pilot-program.coderco.io/production-simulation/browse/TEAMBRAVO-45/) | Namespaces, `squad-developer` role, RoleBindings and Pod Security labels | Merged (gitops PR #2) and pinned for the Argo CD bootstrap (TEAMBRAVO-41), which applies it; not synced by Argo CD. Not yet applied to a cluster |
+| [TEAMBRAVO-45](https://pilot-program.coderco.io/production-simulation/browse/TEAMBRAVO-45/) | Namespaces, `squad-developer` role, RoleBindings and Pod Security labels | Merged (gitops PR #2) and pinned for the Argo CD bootstrap (TEAMBRAVO-41), which applies it; not synced by Argo CD. Applied to `linkly-eks` on 14 December 2026: 12 namespaces with Pod Security labels, the role and 6 dev RoleBindings, checked live |
 | [TEAMBRAVO-46](https://pilot-program.coderco.io/production-simulation/browse/TEAMBRAVO-46/) | Quotas (including zero LoadBalancer/NodePort) and default limits | Not started |
 | [TEAMBRAVO-47](https://pilot-program.coderco.io/production-simulation/browse/TEAMBRAVO-47/) | Network policies between squads | Not started |
 | [TEAMBRAVO-91](https://pilot-program.coderco.io/production-simulation/browse/TEAMBRAVO-91/) | Application secrets | Not started |

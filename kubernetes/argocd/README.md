@@ -11,8 +11,8 @@ every rebuild.
 |---|---|
 | `values.yaml` | Helm values for the pinned Argo CD chart |
 | `projects/default.yaml`, `projects/dev.yaml` | AppProjects: `default` (locked) and `dev` |
-| `gitops-revision` | The reviewed `golden-path-gitops` commit the bootstrap applies. **Intentionally empty for now** (see below) |
-| `gitops-admin-manifests` | The approved list of admin manifest paths and Git blob hashes at that commit. **Intentionally empty for now** |
+| `gitops-revision` | The reviewed `golden-path-gitops` commit the bootstrap applies (see "Pinned commit" below) |
+| `gitops-admin-manifests` | The approved list of admin manifest paths and Git blob hashes at that commit |
 | `../../scripts/bootstrap-argocd.sh` | Installs Argo CD and applies the admin-approved configuration |
 | `../../scripts/argocd_admin_policy.py` | Checks the pinned commit and every admin manifest before anything is applied |
 
@@ -110,7 +110,7 @@ Argo CD reads `golden-path-gitops` over SSH with a dedicated **read-only deploy 
 
 The bootstrap itself reads the GitOps repository through the GitHub API with your `gh` login, not with the deploy key.
 
-### Deploy key test evidence (2026-12-10, rechecked 2026-12-12)
+### Deploy key test evidence (2026-12-10, rechecked 2026-12-12, 2026-12-13 and live on 2026-12-14)
 
 Run with only the deploy key (`IdentitiesOnly=yes`) and strict host checking against GitHub's host keys from `https://api.github.com/meta` (ED25519 `SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU`).
 
@@ -198,6 +198,8 @@ Pruning is **off** (proposed safety default). If a resource disappears from the 
 
 `selfHeal: true`. If someone changes or deletes a resource that Argo CD manages, for example `kubectl scale` or editing a Deployment, Argo CD puts it back to what Git says, normally within seconds of noticing the change. Self-healing is a backup; RBAC stops squad developers changing most of these objects in the first place.
 
+In the live test, Argo CD restored a manual scale to 3 replicas in 0.47 seconds and a changed label in 0.41 seconds (see "Live validation"). A self-heal shows up as an automated, partial sync in the Application's events and operation state, not as a new entry in its sync history. Kubernetes keeps events for about an hour.
+
 ## 9. Updating ApplicationSets through a reviewed GitOps PR
 
 1. Open a PR in `golden-path-gitops` that changes `argocd/applicationsets/` (or `platform/namespaces/`).
@@ -280,6 +282,11 @@ With the bootstrap, a merged GitOps change to these folders does nothing until a
 - Sync impersonation (`application.sync.impersonation.enabled`, enforced) so the `dev` project deploys with a namespaced service account instead of the controller's cluster-wide one.
 - `CODEOWNERS` and branch protection on `golden-path-gitops` for `argocd/` and `platform/`, as defence in depth (the bootstrap does not depend on them).
 - Admission control for Service `externalIPs` (CVE-2020-8554) and quotas (TEAMBRAVO-46) before squad access entries exist.
+- Found in live testing:
+  - The shared chart sets no `securityContext`, so hello-web runs as root. It is admitted under `baseline` but warned about under `restricted`. Safe defaults in `charts/service` also need an unprivileged image.
+  - Squad namespaces have no NetworkPolicies, ResourceQuotas or LimitRanges.
+  - Self-heal corrections are only recorded as Kubernetes events, and notifications are off.
+  - After the first sign-in, rotate the admin password and delete `argocd-initial-admin-secret`.
 
 ## 13. Teardown and re-bootstrap
 
@@ -305,23 +312,71 @@ aws eks update-kubeconfig --name linkly-eks --region eu-west-2 \
   --kubeconfig ~/.kube/linkly-eks --alias linkly-eks
 export KUBECONFIG=~/.kube/linkly-eks
 
+# Copy the password to the clipboard without showing it (clip on Windows, pbcopy on macOS)
 kubectl --context linkly-eks -n argocd get secret argocd-initial-admin-secret \
-  -o jsonpath='{.data.password}' | base64 -d; echo
-kubectl --context linkly-eks -n argocd port-forward svc/argocd-server 8080:443
+  -o jsonpath='{.data.password}' | base64 -d | clip
+kubectl --context linkly-eks -n argocd port-forward --address 127.0.0.1 svc/argocd-server 8080:443
 ```
 
-Open `https://localhost:8080` and sign in as `admin`. The certificate is self-signed.
+Open `https://localhost:8080` and sign in as `admin`. The certificate is self-signed. Do not print the password, paste it into a ticket or capture it in a screenshot, and never forward with `--address 0.0.0.0`.
+
+## Live validation (14 December 2026)
+
+The bootstrap ran from `golden-path` commit `5cf1480` against `linkly-eks`: Kubernetes 1.36, 3 x t3.medium nodes, eu-west-2.
+
+- **Run:** 01:39–01:41 UTC, with `pipefail` on. The script exited 0, and its last line was `Done. Argo CD is installed in namespace argocd with GitOps commit 2451460…`.
+- **Isolation:** the script used only its own temporary kubeconfig, and no personal kubeconfig was changed.
+
+**Installation**
+
+| Check | Result |
+|---|---|
+| Checks before the cluster | Pin approved (PR #3, approved by Rowaida03); 8 admin files match the approved list, and each traces to gitops PR #2 or #3; policy accepted 19 namespace and RBAC objects, 1 ApplicationSet and 2 AppProjects; chart SHA-256 verified |
+| Helm release | `argocd` revision 1, `deployed`: chart `argo-cd-10.20.9`, Argo CD `v3.6.6` |
+| Argo CD pods | 5 of 5 Running and Ready with 0 restarts; Services are `ClusterIP` only, with no Ingress |
+| Squad namespaces | 12 of 12, with Pod Security `enforce=baseline`, `audit=restricted` and `warn=restricted`, and the revision annotation set to the pin |
+| RBAC | ClusterRole `squad-developer`; 6 RoleBindings, one per dev namespace (none in prod) |
+| `platform-bootstrap` | `gitopsRevision=2451460…`, `gitopsPullRequest=3`, `chartVersion=10.20.9`, `goldenPathCommit=5cf1480…` |
+| AppProjects | `default` empty (locked); `dev` as in section 4 |
+| Repository | Connected over SSH with the deploy key: both sources of the Application were fetched at `2451460`. The Secret is scoped to `dev` and has no last-applied annotation. |
+| Service discovery | `dev-services` generated `links-hello-web-dev` with no admin action, and its first sync was automated |
+| Workload | `links-hello-web-dev` Synced and Healthy. Deployment, Service and ServiceAccount `hello-web-service` in `links-dev`; image pinned by digest. |
+| HTTP | `GET /` through a localhost port-forward returned `HTTP/1.1 200 OK` |
+
+**Self-healing.** Both drifts were made with `kubectl` as cluster admin and corrected by an automated sync, with no manual sync.
+
+| Drift | Corrected | Time from change to Git value |
+|---|---|---|
+| `kubectl scale --replicas=3` | `spec.replicas` back to 1 (generation 2 → 3) | 0.47 s |
+| Label `app.kubernetes.io/version` set to `drift-test` (not a selector label) | Back to `1.16.0`; pod not restarted | 0.41 s |
+
+**Negative security tests.** Every attempt was refused. The temporary Applications had no sync policy and no finalizer; they created no objects and were deleted straight after.
+
+| Attempt | Refused by | Message |
+|---|---|---|
+| Privileged pod; hostNetwork and hostPath pod in `links-dev` (server-side dry run) | Pod Security admission | `violates PodSecurity "baseline:latest": privileged` / `host namespaces (hostNetwork=true), hostPath volumes` |
+| As `links-developers` (impersonated): Secrets in `links-dev` and `argocd`, pods in `accounts-dev` and `links-prod`, a Deployment in `growth-dev`, changes to the Application, AppProject, ApplicationSet or `argocd-cm`, creating an Application, `exec` | Kubernetes RBAC | `Forbidden` (all 11) |
+| Application in `dev` targeting `links-prod` | `dev` AppProject | `InvalidSpecError: ... namespace 'links-prod' do not match any of the allowed destinations in project 'dev'` |
+| Application in `dev` with Namespaces and a ClusterRole (dry-run sync) | `dev` AppProject | `resource :Namespace is not permitted in project dev; resource rbac.authorization.k8s.io:ClusterRole is not permitted in project dev` |
+| Application in `default` using `golden-path-gitops` | Locked `default` AppProject | `application repo ...golden-path-gitops.git is not permitted in project 'default'` |
+| Argo CD API without a session, and with a forged token (6 endpoints and 1 forged token) | Argo CD API server | `HTTP 401` `no session information` |
+| Dry-run push with the deploy key | GitHub | `The key you are authenticating with has been marked as read only` (exit 128) |
+
+**Known limitation.** Argo CD only rejects cluster-scoped resources in `dev` when a sync is attempted. When it only compares, it lists them with status `Unknown` and raises no condition.
+
+**Pending.** Automatic sync of an independently reviewed Git change: gitops PR #4 raises hello-web's dev `replicaCount` from 1 to 2. Argo CD should pick up the merge within about 3 minutes (section 7), with no manual sync.
 
 ## Status
 
 | Item | Status |
 |---|---|
-| Read-only deploy key | Done (evidence above) |
-| Helm values, bootstrap and policy check | Written; checked offline: `helm lint` and `helm template` for Kubernetes 1.36, CRD schemas, policy, provenance and mocked bootstrap tests, `bash -n`, ShellCheck |
-| `platform/namespaces` (gitops PR #2) | Merged |
-| Shared chart (gitops PR #1) | Merged |
-| `argocd/applicationsets/dev-services.yaml` (gitops PR #3) | Merged |
+| Read-only deploy key | Done; rechecked live |
+| Helm values, bootstrap and policy check | Done; 298 offline tests (policy 115, mocked bootstrap 130, render 53), `helm lint`, `bash -n`, ShellCheck |
+| GitOps PRs #1 (chart), #2 (namespaces and RBAC), #3 (dev ApplicationSet) | Merged |
 | `gitops-revision` and `gitops-admin-manifests` | Pinned to `2451460`, the merge commit of gitops PR #3 |
-| Pruning and Application deletion in dev | Follow-up: suggested in the gitops PR #3 review; unchanged for the first live test |
-| EKS cluster, Argo CD install, repository connection | Pending: platform apply |
-| Test workload healthy, automatic sync, self-heal | Pending |
+| EKS cluster, Argo CD install, repository connection | Done (live validation above) |
+| Test workload healthy, service discovery, self-heal | Done |
+| Negative security tests | Done |
+| Automatic sync after a reviewed Git change | Pending: gitops PR #4 is awaiting independent review |
+| Admin password rotation and removal of the initial Secret | Pending: separate approved step |
+| Pruning and Application deletion in dev | Follow-up: suggested in the gitops PR #3 review; prune stays off |

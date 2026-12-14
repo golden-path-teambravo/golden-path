@@ -210,7 +210,7 @@ These notes clarify the intended design. They do not mean the changes have been 
   - Automatic sync and self-heal are on. Pruning stays off until the team reviews it.
 - **Why:** with a root Application, anyone who could merge to GitOps could create ApplicationSets (which can read Secrets in `argocd`) and change namespace Pod Security labels, a path to cluster admin.
 - **Trade-off:** an ApplicationSet change needs two reviews and a manual admin run.
-- **Current status:** GitOps PRs #1, #2 and #3 are merged, and `gitops-revision` pins `245146048369454d9e0fb39436baa58a3691fbd5`, the merge commit of PR #3. Live testing waits for the EKS cluster.
+- **Current status:** GitOps PRs #1, #2 and #3 are merged, and `gitops-revision` pins `245146048369454d9e0fb39436baa58a3691fbd5`, the merge commit of PR #3. On 14 December 2026 the bootstrap installed Argo CD on `linkly-eks` from that pin. Installation, service discovery, self-healing and the negative security tests passed (see the [Argo CD README](../../kubernetes/argocd/README.md#live-validation-14-december-2026)). Automatic sync after a reviewed Git change is pending GitOps PR #4.
 - **Details:** [`kubernetes/argocd/README.md`](../../kubernetes/argocd/README.md).
 
 ### Deployment timings: record measurements, not guesses
