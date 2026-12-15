@@ -190,7 +190,7 @@ Discovery never touches admin configuration. The generator only matches `service
 
 ## 7. Automatic deployment of application changes
 
-Each Application tracks `main`. Argo CD compares every Application with Git every 120 seconds, plus up to 60 seconds of jitter. When a merged PR changes a service's values or the shared chart, Argo CD syncs automatically, usually within 3 minutes. Typical changes are a new image digest, replica count or setting.
+Each Application tracks `main`. Argo CD compares every Application with Git every 120 seconds, plus up to 60 seconds of jitter. When a merged PR changes a service's values or the shared chart, Argo CD syncs automatically, usually within 2 to 4 minutes. There is no webhook, so the change is found by this periodic comparison; in the live test the sync began 3 minutes 36 seconds after the merge (see "Live validation"). Typical changes are a new image digest, replica count or setting.
 
 Pruning is **off** (proposed safety default). If a resource disappears from the rendered chart, Argo CD shows the Application as `OutOfSync` but does not delete it. An admin can then remove it with a manual sync with prune. The team will decide whether to turn pruning on after the first live tests. Changing it means editing the ApplicationSet and the policy check together, through sections 9 and 10.
 
@@ -286,6 +286,7 @@ With the bootstrap, a merged GitOps change to these folders does nothing until a
   - The shared chart sets no `securityContext`, so hello-web runs as root. It is admitted under `baseline` but warned about under `restricted`. Safe defaults in `charts/service` also need an unprivileged image.
   - Squad namespaces have no NetworkPolicies, ResourceQuotas or LimitRanges.
   - Self-heal corrections are only recorded as Kubernetes events, and notifications are off.
+  - Each new hello-web pod logs one `Readiness probe failed ... connection refused` event as it starts (see "Live validation"). It is harmless; a `startupProbe` or `initialDelaySeconds` in the shared chart would remove the noise.
   - After the first sign-in, rotate the admin password and delete `argocd-initial-admin-secret`.
 
 ## 13. Teardown and re-bootstrap
@@ -320,12 +321,13 @@ kubectl --context linkly-eks -n argocd port-forward --address 127.0.0.1 svc/argo
 
 Open `https://localhost:8080` and sign in as `admin`. The certificate is self-signed. Do not print the password, paste it into a ticket or capture it in a screenshot, and never forward with `--address 0.0.0.0`.
 
-## Live validation (14 December 2026)
+## Live validation
 
-The bootstrap ran from `golden-path` commit `5cf1480` against `linkly-eks`: Kubernetes 1.36, 3 x t3.medium nodes, eu-west-2.
+Validated against `linkly-eks`: Kubernetes 1.36, 3 x t3.medium nodes, eu-west-2.
 
-- **Run:** 01:39–01:41 UTC, with `pipefail` on. The script exited 0, and its last line was `Done. Argo CD is installed in namespace argocd with GitOps commit 2451460…`.
-- **Isolation:** the script used only its own temporary kubeconfig, and no personal kubeconfig was changed.
+- **First install:** 14 December 2026, 01:39–01:41 UTC, from `golden-path` commit `5cf1480`.
+- **Reinstall after the cluster was rebuilt:** 15 December 2026, 03:26–03:27 UTC, from `2cda07b` (see below).
+- **Both runs:** `pipefail` on; the script exited 0, and its last line was `Done. Argo CD is installed in namespace argocd with GitOps commit 2451460…`. The script used only its own temporary kubeconfig, and no personal kubeconfig was changed.
 
 **Installation**
 
@@ -364,7 +366,32 @@ The bootstrap ran from `golden-path` commit `5cf1480` against `linkly-eks`: Kube
 
 **Known limitation.** Argo CD only rejects cluster-scoped resources in `dev` when a sync is attempted. When it only compares, it lists them with status `Unknown` and raises no condition.
 
-**Pending.** Automatic sync of an independently reviewed Git change: gitops PR #4 raises hello-web's dev `replicaCount` from 1 to 2. Argo CD should pick up the merge within about 3 minutes (section 7), with no manual sync.
+**Repeatable bootstrap.** The cluster was destroyed on 14 December and rebuilt on 15 December through the reviewed Terraform pipeline. The same bootstrap, with the same pin, reinstalled Argo CD on the new cluster in about 90 seconds. Every check passed again: pin approval, the 8 admin hashes and their pull requests, the policy check and the chart checksum, then 5/5 Argo CD pods Ready, 12 squad namespaces, RBAC spot checks, the `platform-bootstrap` record and the repository connection. The ApplicationSet recreated `links-hello-web-dev`, and its first sync was automated. A first attempt stopped at the AWS account check because the operator's credentials had expired; nothing had been applied, and the rerun succeeded.
+
+**Automatic sync of a reviewed Git change.** gitops PR #4 changed one line, hello-web's dev `replicaCount` from 1 to 2. Marwaa-m approved its final commit. Nobody synced, refreshed or scaled anything by hand.
+
+| Time (UTC, 15 Dec) | Event |
+|---|---|
+| 03:36:53 | Baseline: `links-hello-web-dev` Synced and Healthy, 1/1 replica, at `2451460`; automated sync and self-heal on, prune off |
+| 03:42:11 | gitops PR #4 merged: `9b0f604f62d63dcdee504482bf1c3a26e11bf6ca` |
+| 03:45:47 | Periodic comparison (`comparison expired`) found `9b0f604`; Argo CD started an automated sync |
+| 03:45:48 | Sync succeeded: Deployment `configured`, Service and ServiceAccount unchanged; second pod created |
+| 03:45:52 | Second pod Ready; Application Healthy, 2/2 replicas |
+
+| Measure | Result |
+|---|---|
+| Merge to automated sync | 3 min 36 s |
+| Sync operation | about 1 s |
+| Merge to 2 healthy replicas | 3 min 41 s |
+| Revision | Both sources at `9b0f604`, the merge commit |
+| How the sync started | `initiatedBy: automated` in the operation and in sync history (entry 1; entry 0 is the automated first sync at `2451460`) |
+| No manual action | No refresh annotation; no sync or refresh calls in the API server log; `spec.replicas` written only by `argocd-controller` |
+| Admin configuration | The 8 admin hashes are identical at `9b0f604`. The cluster's record still shows pin `2451460`, which stays valid now that GitOps `main` has moved on. |
+| Argo CD | 5/5 pods Running and Ready, 0 restarts |
+
+The time to detect a change depends on polling: 120 s, plus up to 60 s of jitter, and the controller notices that a comparison has expired on its next pass. The last comparison before the merge was at 03:41:42, so the next was due from about 03:43:42 and ran at 03:45:47.
+
+**Readiness probe warning.** Each new hello-web pod logged one Warning event, `Readiness probe failed: ... connect: connection refused`. The shared chart's readiness probe (`GET /` on port `http`) has no initial delay. The kubelet probed as soon as the container started, before nginx was listening. The next probe passed. The pod became Ready within a second (03:45:51 to 03:45:52 for the second pod), with no restarts, and the liveness probe never failed. It is not a fault in Argo CD or the deployment.
 
 ## Status
 
@@ -375,8 +402,9 @@ The bootstrap ran from `golden-path` commit `5cf1480` against `linkly-eks`: Kube
 | GitOps PRs #1 (chart), #2 (namespaces and RBAC), #3 (dev ApplicationSet) | Merged |
 | `gitops-revision` and `gitops-admin-manifests` | Pinned to `2451460`, the merge commit of gitops PR #3 |
 | EKS cluster, Argo CD install, repository connection | Done (live validation above) |
+| Re-bootstrap after a cluster rebuild | Done: 15 December 2026, same pin, all checks passed |
 | Test workload healthy, service discovery, self-heal | Done |
 | Negative security tests | Done |
-| Automatic sync after a reviewed Git change | Pending: gitops PR #4 is awaiting independent review |
+| Automatic sync after a reviewed Git change | Done: gitops PR #4, approved by Marwaa-m and merged as `9b0f604`. The sync began 3 min 36 s after the merge, with 2/2 healthy replicas at 3 min 41 s and no manual action. |
 | Admin password rotation and removal of the initial Secret | Pending: separate approved step |
 | Pruning and Application deletion in dev | Follow-up: suggested in the gitops PR #3 review; prune stays off |
