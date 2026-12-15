@@ -39,3 +39,17 @@ module "eks" {
 
   depends_on = [module.vpc]
 }
+
+module "worker" {
+  source = "../modules/worker"
+
+  name            = "${local.project_name}-hello-worker"
+  cluster_name    = module.eks.cluster_name
+  namespace       = "default"
+  service_account = "hello-worker-service"
+  role_arn        = data.aws_iam_role.worker.arn
+
+  tags = merge(local.common_tags, {
+    service = "hello-worker"
+  })
+}
