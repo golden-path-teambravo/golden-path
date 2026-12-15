@@ -39,3 +39,15 @@ module "eks" {
 
   depends_on = [module.vpc]
 }
+
+# Temporary ECR repository for testing the reusable module.
+module "ecr_test" {
+  source = "../modules/ecr"
+
+  name         = "${local.project_name}/test-service"
+  force_delete = true
+
+  tags = merge(local.common_tags, {
+    service = "test-service"
+  })
+}
