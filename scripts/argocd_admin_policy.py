@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks for the trusted Argo CD bootstrap (TEAMBRAVO-41).
+"""Checks for the trusted Argo CD bootstrap (TEAMBRAVO-41, TEAMBRAVO-82).
 
 Used by scripts/bootstrap-argocd.sh. Standard library only. Every check fails
 closed: anything not explicitly allowed stops the bootstrap before it changes
@@ -24,9 +24,14 @@ uses the network):
   sha256 FILE SHA                     check FILE has SHA-256 hash SHA
   check KIND REV IN OUT               check the kubectl JSON stream IN and write
                                       the approved objects to OUT as a List
+  check-repo-secrets MODE LIST        check the Argo CD repository Secrets in LIST
+                                      (kubectl get -o json, "-" for stdin); MODE is
+                                      "before" (the bootstrap's Secrets may be absent)
+                                      or "after" (both must be present)
 KIND is one of: namespaces, applicationsets, projects.
 """
 
+import base64
 import hashlib
 import json
 import re
@@ -36,6 +41,7 @@ GITOPS_URL = "git@github.com:golden-path-teambravo/golden-path-gitops.git"
 IN_CLUSTER = "https://kubernetes.default.svc"
 SQUADS = ("links", "analytics", "accounts", "growth", "integrations", "mobile")
 DEV_NAMESPACES = tuple(f"{s}-dev" for s in SQUADS)
+PROD_NAMESPACES = tuple(f"{s}-prod" for s in SQUADS)
 SQUAD_NAMESPACES = tuple(f"{s}-{e}" for s in SQUADS for e in ("dev", "prod"))
 CHECK_ANNOTATION = "platform.linkly.internal/policy-check"
 REVISION_ANNOTATION = "platform.linkly.internal/gitops-revision"
@@ -59,8 +65,8 @@ ROLE_VERBS = {"get", "list", "watch", "create", "update", "patch", "delete"}
 PSA_KEYS = {f"pod-security.kubernetes.io/{m}{v}" for m in ("enforce", "warn", "audit") for v in ("", "-version")}
 PSA_LEVELS = {"baseline", "restricted"}
 
-# Exactly what the dev project may deploy: the kinds the shared chart creates.
-DEV_KINDS = [
+# Exactly what the dev and prod projects may deploy: the kinds the shared chart creates.
+SERVICE_KINDS = [
     {"group": "", "kind": "Service"},
     {"group": "", "kind": "ServiceAccount"},
     {"group": "apps", "kind": "Deployment"},
@@ -415,7 +421,13 @@ def check_projects(objs):
             "sourceRepos": [GITOPS_URL],
             "destinations": [{"server": IN_CLUSTER, "namespace": ns} for ns in DEV_NAMESPACES],
             "clusterResourceWhitelist": [],
-            "namespaceResourceWhitelist": DEV_KINDS,
+            "namespaceResourceWhitelist": SERVICE_KINDS,
+        },
+        "prod": {
+            "sourceRepos": [GITOPS_URL],
+            "destinations": [{"server": IN_CLUSTER, "namespace": ns} for ns in PROD_NAMESPACES],
+            "clusterResourceWhitelist": [],
+            "namespaceResourceWhitelist": SERVICE_KINDS,
         },
     }
     got = {}
@@ -425,7 +437,7 @@ def check_projects(objs):
         md = o["metadata"]
         need(md.get("namespace") == "argocd", f"AppProject {md.get('name')}: must be in namespace argocd")
         name = md.get("name")
-        need(name in want and name not in got, f"AppProject {name!r}: only default and dev are allowed")
+        need(name in want and name not in got, f"AppProject {name!r}: only default, dev and prod are allowed")
         spec = dict(o.get("spec") or {})
         spec.pop("description", None)
         norm = lambda v: sorted(json.dumps(x, sort_keys=True) for x in v)
@@ -433,7 +445,104 @@ def check_projects(objs):
         for k, v in want[name].items():
             need(norm(spec[k]) == norm(v), f"AppProject {name}: {k} differs from the approved value")
         got[name] = o
-    need(set(got) == set(want), "both the default and dev AppProjects are required")
+    need(set(got) == set(want), "the default, dev and prod AppProjects are all required")
+
+
+# ------------------------------------------------------ repository Secrets ---
+
+# One Secret per project, all for the GitOps repository and created by the
+# bootstrap. Argo CD v3.6.6 picks the Secret whose project matches exactly, and
+# falls back to an unscoped one. Credential templates (repo-creds) are matched
+# by URL prefix and have no project at all. Either kind of extra Secret for
+# the GitOps repository would let other projects use the deploy key, so the
+# bootstrap stops instead of deleting it.
+REPO_SECRETS = {"gitops-repo": "dev", "gitops-repo-prod": "prod"}
+REPO_TYPES = ("repository", "repository-write")
+CREDS_TYPES = ("repo-creds", "repo-write-creds")
+SECRET_TYPE_LABEL = "argocd.argoproj.io/secret-type"
+
+
+def repo_key(url):
+    """Host and path of a Git URL, for comparison: scheme, user, .git and case ignored."""
+    u = url.strip().lower()
+    m = re.match(r"^[a-z][a-z0-9+.-]*://(.*)$", u)
+    if m:
+        u = m.group(1)
+    elif re.match(r"^[^/@:]+@[^/:]+:", u):
+        u = u.replace(":", "/", 1)
+    u = u.split("@", 1)[1] if "@" in u.split("/", 1)[0] else u
+    u = u.rstrip("/")
+    return u[:-4] if u.endswith(".git") else u
+
+
+def b64(value, where):
+    need(isinstance(value, str), f"{where}: field is not a string")
+    try:
+        return base64.b64decode(value, validate=True).decode("utf-8")
+    except ValueError:
+        fail(f"{where}: field is not valid base64 text")
+
+
+def shown(value):
+    """A name or label value safe to print; anything else is not echoed."""
+    return value if isinstance(value, str) and re.fullmatch(r"[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?", value) else "(not a valid name)"
+
+
+def check_repo_secrets(mode, listing):
+    """Reads only each Secret's name, two labels, url and project. Other data,
+    such as the private key, is never decoded, kept or printed. URLs and
+    project values are never printed, and any unexpected error is reported
+    without its message, which could quote the input."""
+    try:
+        _check_repo_secrets(mode, listing)
+    except PolicyError:
+        raise
+    except Exception as e:  # noqa: BLE001 - deliberately broad, see above
+        fail(f"could not read the repository Secrets ({e.__class__.__name__})")
+
+
+def _check_repo_secrets(mode, listing):
+    need(mode in ("before", "after"), "mode must be before or after")
+    if listing == "-":
+        doc = json.loads(sys.stdin.read())
+    else:
+        with open(listing, encoding="utf-8") as f:
+            doc = json.load(f)
+    need(isinstance(doc, dict) and doc.get("kind") in ("List", "SecretList")
+         and isinstance(doc.get("items"), list), "expected a kubectl list of Secrets")
+    gitops = repo_key(GITOPS_URL)
+    seen = set()
+    for item in doc["items"]:
+        need(isinstance(item, dict) and item.get("kind", "Secret") == "Secret", "expected only Secrets")
+        md = item.get("metadata") or {}
+        need(isinstance(md, dict), "expected Secret metadata to be an object")
+        labels = md.get("labels") or {}
+        data = item.get("data") or {}
+        need(isinstance(labels, dict) and isinstance(data, dict), "expected Secret labels and data to be objects")
+        name = md.get("name", "")
+        kind, managed = labels.get(SECRET_TYPE_LABEL, ""), labels.get(MANAGED_LABEL, "")
+        where = f"Secret argocd/{shown(name)}"
+        url, project = b64(data.get("url", ""), where), b64(data.get("project", ""), where)
+        key = repo_key(url)
+        if name in REPO_SECRETS:
+            need(kind == "repository" and managed == MANAGED_VALUE,
+                 f"{where} exists but was not created by the bootstrap as a repository Secret")
+            need(key == gitops and url == GITOPS_URL, f"{where} is not for the GitOps repository")
+            need(project == REPO_SECRETS[name],
+                 f"{where} must be scoped to project {REPO_SECRETS[name]}, not {shown(project) if project else 'no project'}")
+            seen.add(name)
+        elif kind in REPO_TYPES:
+            need(key != gitops, f"{where} also holds credentials for the GitOps repository "
+                                f"({'no project' if not project else 'project ' + shown(project)}); remove it first")
+        elif kind in CREDS_TYPES:
+            need(key and not gitops.startswith(key),
+                 f"{where} is a credential template that matches the GitOps repository; remove it first")
+        else:
+            fail(f"{where}: unexpected secret-type {shown(kind)}")
+    if mode == "after":
+        missing = sorted(set(REPO_SECRETS) - seen)
+        need(not missing, f"repository Secret(s) missing after apply: {', '.join(missing)}")
+    print(f"repository Secrets: {len(seen)} managed, {len(doc['items']) - len(seen)} other, none undermine project scoping")
 
 
 def stamp(o, rev):
@@ -473,6 +582,7 @@ def main(argv):
         "blob-sha": (blob_sha, 2), "sha256": (sha256, 2), "check": (check, 4),
         "check-lock": (check_lock, 2), "last-commit": (last_commit, 1),
         "merged-prs": (merged_prs, 1), "has-commit": (has_commit, 2), "blob-of": (blob_of, 2),
+        "check-repo-secrets": (check_repo_secrets, 2),
     }
     if len(argv) < 2 or argv[1] not in cmds or len(argv) - 2 != cmds[argv[1]][1]:
         print(__doc__, file=sys.stderr)

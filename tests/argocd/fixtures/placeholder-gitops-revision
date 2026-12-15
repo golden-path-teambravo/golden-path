@@ -1,0 +1,9 @@
+# Reviewed golden-path-gitops commit that the bootstrap applies (TEAMBRAVO-41).
+# One full 40-character lowercase commit SHA on main: the merge commit of an
+# approved pull request. Change it only through a reviewed golden-path PR,
+# together with gitops-admin-manifests. See kubernetes/argocd/README.md.
+#
+# INTENTIONALLY NOT SET. This is a deliberate deployment blocker: the
+# bootstrap refuses to run until golden-path-gitops PR #1 (shared chart),
+# PR #2 (namespaces and RBAC) and the dev ApplicationSet PR are merged and a
+# reviewed commit is pinned here.

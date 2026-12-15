@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Fake gh: answers "gh api ENDPOINT" from the routes table in $FIX; anything
+# not listed fails like a 404.
+echo "gh $*" >>"$LOG"
+raw=0; ep=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    api|--paginate) ;;
+    -H) shift; [[ "$1" == *raw* ]] && raw=1 ;;
+    *) ep="$1" ;;
+  esac
+  shift
+done
+key="$ep"; [[ $raw == 1 ]] && key="${ep}#raw"
+file="$(awk -F'\t' -v k="$key" '$1 == k { print $2; exit }' "$FIX/routes")"
+if [[ -z "$file" ]]; then echo "gh: HTTP 404: Not Found ($key)" >&2; exit 1; fi
+cat "$FIX/$file"

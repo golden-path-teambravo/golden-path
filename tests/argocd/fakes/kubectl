@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Fake kubectl: offline calls go to the real kubectl, cluster calls are recorded.
+for a in "$@"; do
+  if [[ "$a" == --local || "$a" == --dry-run=client ]]; then exec "$REAL_KUBECTL" "$@"; fi
+done
+n=$(( $(ls "$APPLIED" | wc -l) + 1 ))
+echo "kubectl $*" >>"$LOG"
+args=" $* "
+if [[ "$args" == *" apply "* ]]; then
+  f=-; prev=""
+  for a in "$@"; do [[ "$prev" == -f ]] && f="$a"; prev="$a"; done
+  if [[ "$f" == - ]]; then cat >"$APPLIED/$n.stdin"; else cp "$f" "$APPLIED/$n.$(basename "$f")"; fi
+  # FAKE_FAIL_SECRET=NAME: the apply of that Secret fails and leaves nothing behind.
+  if [[ -n "${FAKE_FAIL_SECRET:-}" && -f "$APPLIED/$n.stdin" ]] &&
+    grep -qx "  name: ${FAKE_FAIL_SECRET}" "$APPLIED/$n.stdin"; then
+    rm -f "$APPLIED/$n.stdin"; echo "Error from server: etcdserver: request timed out" >&2; exit 1
+  fi
+  echo "$args" >"$APPLIED/$n.args"
+elif [[ "$args" == *" get secrets "* ]]; then
+  [[ -n "${FAKE_SECRETS_ERROR:-}" ]] && { echo "error: the server is unavailable" >&2; exit 1; }
+  exec "$PYTHON" "$(dirname "$0")/../live_secrets.py" "$APPLIED"
+elif [[ "$args" == *" get "* ]]; then
+  [[ "$args" == *applicationsets* ]] && printf '%s' "${FAKE_LIVE_SETS:-}"
+  [[ "$args" == *namespaces* ]] && printf '%s' "${FAKE_LIVE_NS:-}"
+fi
+exit 0
