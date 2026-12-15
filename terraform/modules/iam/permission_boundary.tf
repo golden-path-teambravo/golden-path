@@ -41,6 +41,22 @@ data "aws_iam_policy_document" "plan_boundary" {
       values   = [var.aws_region]
     }
   }
+
+  # Restrict worker queue reads to project queues
+  statement {
+    sid    = "ReadWorkerQueues"
+    effect = "Allow"
+
+    actions = [
+      "sqs:GetQueueAttributes",
+      "sqs:GetQueueUrl",
+      "sqs:ListQueueTags"
+    ]
+
+    resources = [
+      "arn:aws:sqs:${var.aws_region}:${data.aws_caller_identity.current.account_id}:${var.project_name}-*"
+    ]
+  }
 }
 
 resource "aws_iam_policy" "plan_boundary" {
@@ -200,6 +216,24 @@ data "aws_iam_policy_document" "foundation_boundary" {
       variable = "aws:RequestedRegion"
       values   = [var.aws_region]
     }
+  }
+
+  # Restrict worker queue management to project queues
+  statement {
+    sid    = "ManageWorkerQueues"
+    effect = "Allow"
+
+    actions = [
+      "sqs:CreateQueue",
+      "sqs:DeleteQueue",
+      "sqs:SetQueueAttributes",
+      "sqs:TagQueue",
+      "sqs:UntagQueue"
+    ]
+
+    resources = [
+      "arn:aws:sqs:${var.aws_region}:${data.aws_caller_identity.current.account_id}:${var.project_name}-*"
+    ]
   }
 
   statement {
