@@ -237,6 +237,23 @@ data "aws_iam_policy_document" "terraform_apply_permissions" {
     }
   }
 
+  # Allow passing the worker role to Pod Identity only
+  statement {
+    sid     = "PassWorkerRole"
+    effect  = "Allow"
+    actions = ["iam:PassRole"]
+
+    resources = [
+      aws_iam_role.worker.arn
+    ]
+
+    condition {
+      test     = "StringEquals"
+      variable = "iam:PassedToService"
+      values   = ["pods.eks.amazonaws.com"]
+    }
+  }
+
   # Allow creation of required platform service-linked roles
   statement {
     sid     = "CreatePlatformServiceLinkedRoles"

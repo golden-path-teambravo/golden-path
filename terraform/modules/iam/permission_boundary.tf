@@ -239,6 +239,23 @@ data "aws_iam_policy_document" "foundation_boundary" {
     }
   }
 
+  # Restrict worker role passing to Pod Identity only
+  statement {
+    sid     = "PassWorkerRole"
+    effect  = "Allow"
+    actions = ["iam:PassRole"]
+
+    resources = [
+      aws_iam_role.worker.arn
+    ]
+
+    condition {
+      test     = "StringEquals"
+      variable = "iam:PassedToService"
+      values   = ["pods.eks.amazonaws.com"]
+    }
+  }
+
   # Restrict creation of platform service-linked roles
   statement {
     sid     = "CreatePlatformServiceLinkedRoles"
@@ -297,7 +314,8 @@ data "aws_iam_policy_document" "foundation_boundary" {
     not_resources = [
       aws_iam_role.eks_cluster.arn,
       aws_iam_role.eks_node.arn,
-      aws_iam_role.vpc_cni.arn
+      aws_iam_role.vpc_cni.arn,
+      aws_iam_role.worker.arn
     ]
   }
 }
