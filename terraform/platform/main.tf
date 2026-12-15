@@ -40,14 +40,17 @@ module "eks" {
   depends_on = [module.vpc]
 }
 
-# Temporary ECR repository for testing the reusable module.
-module "ecr_test" {
-  source = "../modules/ecr"
+# Create an individual ECR repository for each service.
+module "ecr" {
+  source   = "../modules/ecr"
+  for_each = local.ecr_repositories
 
-  name         = "${local.project_name}/test-service"
-  force_delete = true
+  name         = "${local.project_name}/${each.key}"
+  force_delete = each.value.force_delete
 
   tags = merge(local.common_tags, {
-    service = "test-service"
+    team        = each.value.team
+    service     = each.key
+    cost-centre = each.value.cost_centre
   })
 }

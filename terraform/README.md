@@ -275,6 +275,10 @@ rebuilding.
 | `repository_url` | Container image publishing workflow. |
 | `repository_arn` | Repository-specific IAM permissions. |
 
+The platform uses `for_each` to create one ECR repository per service
+from the configuration in `locals.tf`, avoiding duplicate module blocks
+and supporting future self-service provisioning.
+
 ### IAM permissions
 
 The Terraform Plan role has read-only ECR permissions. The Terraform
@@ -284,7 +288,6 @@ Both the IAM policies and their permissions boundaries restrict ECR
 access to `linkly/*` repositories within the approved AWS account and
 region.
 
-Image publishing permissions are handled separately in TEAMBRAVO-53.
 
 ### Deployment and cleanup
 
