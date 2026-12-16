@@ -45,7 +45,7 @@ module "worker" {
 
   name            = "${local.project_name}-hello-worker"
   cluster_name    = module.eks.cluster_name
-  namespace       = "default"
+  namespace       = "links-dev"
   service_account = "hello-worker-service"
   role_arn        = data.aws_iam_role.worker.arn
 

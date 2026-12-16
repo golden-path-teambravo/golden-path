@@ -13,11 +13,11 @@ data "aws_iam_policy_document" "worker_trust" {
       identifiers = ["pods.eks.amazonaws.com"]
     }
 
-    # Restrict access to the worker example namespace
+    # Restrict access to the links squad dev namespace
     condition {
       test     = "StringEquals"
       variable = "aws:RequestTag/kubernetes-namespace"
-      values   = ["default"]
+      values   = ["links-dev"]
     }
 
     # Restrict access to the worker service account
