@@ -9,3 +9,7 @@ data "aws_iam_role" "eks_node" {
 data "aws_iam_role" "vpc_cni" {
   name = "${local.project_name}-vpc-cni-role"
 }
+
+data "aws_iam_role" "worker" {
+  name = "${local.project_name}-hello-worker-role"
+}
