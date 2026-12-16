@@ -44,6 +44,17 @@ case "${1:-}" in
         ;;
 esac
 
+# Verify that the required yq implementation is available.
+if ! command -v yq >/dev/null 2>&1; then
+    echo "Error: Mike Farah's yq v4 is required but is not installed." >&2
+    exit 1
+fi
+
+if [[ "$(yq --version)" != *"github.com/mikefarah/yq/"*"version v4."* ]]; then
+    echo "Error: Mike Farah's yq v4 is required." >&2
+    exit 1
+fi
+
 # Expose the scenario configuration to yq.
 export JOB_NAME
 export CPU
