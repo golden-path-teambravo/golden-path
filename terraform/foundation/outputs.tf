@@ -37,3 +37,9 @@ output "plan_boundary_arn" {
   description = "ARN of the Terraform plan permissions boundary"
   value       = module.iam.plan_boundary_arn
 }
+
+# Worker Pod Identity role ARN, passed to the platform
+output "worker_role_arn" {
+  description = "ARN of the hello-worker Pod Identity IAM role"
+  value       = module.iam.worker_role_arn
+}
