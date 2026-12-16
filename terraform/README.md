@@ -291,15 +291,25 @@ region.
 
 ### Deployment and cleanup
 
-Deploy the reviewed Foundation IAM changes before generating a fresh
-Platform Plan for ECR.
+This change updates both Foundation IAM and Platform infrastructure.
+The Foundation permissions must be deployed before the Platform
+Apply workflow runs.
+
+Deployment sequence:
+
+1. Obtain PR approval and squash merge into `main`.
+2. Hold the Platform Apply workflow.
+3. An authorised AWS administrator reviews and applies the Foundation
+   changes from `main` using temporary credentials.
+4. Generate and review a fresh Platform Final Plan.
+5. Manually trigger the Platform Apply workflow.
+6. Verify the ECR repository configuration and test normal platform cleanup.
 
 The temporary `linkly/test-service` repository uses `force_delete = true`
 so normal platform teardown can remove it and its temporary images.
 
 Forced deletion must only be enabled for disposable test repositories.
-It deletes all images in the repository, including tagged images.
-Service repositories containing required images must not be force-deleted.
+Repositories containing required promoted images must not be force-deleted.
 
 ### Acceptance testing
 
