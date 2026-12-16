@@ -61,3 +61,9 @@ variable "admin_principal_arns" {
     "arn:aws:iam::264724983119:role/managed/AccountFullAccessRole"
   ]
 }
+
+variable "squad_principal_arns" {
+  description = "Map of squad name to IAM principal ARN; each gets the Kubernetes group <squad>-developers"
+  type        = map(string)
+  default     = {}
+}

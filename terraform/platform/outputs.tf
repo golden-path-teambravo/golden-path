@@ -47,3 +47,8 @@ output "eks_node_group_autoscaling_group_names" {
   description = "Names of the EKS worker Auto Scaling groups"
   value       = module.eks.node_group_autoscaling_group_names
 }
+
+output "worker_queue_url" {
+  description = "URL of the hello-worker queue"
+  value       = module.worker.queue_url
+}
