@@ -1,0 +1,14 @@
+# Locks Argo CD's built-in default project. Argo CD creates it with every
+# source and destination allowed; the bootstrap takes it over and removes them,
+# so no Application can fall back to an open project.
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: default
+  namespace: argocd
+spec:
+  description: Locked. No sources, destinations or resources are allowed.
+  sourceRepos: []
+  destinations: []
+  clusterResourceWhitelist: []
+  namespaceResourceWhitelist: []

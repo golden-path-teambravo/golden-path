@@ -66,3 +66,13 @@ output "plan_boundary_arn" {
   description = "ARN of the Terraform plan permissions boundary"
   value       = aws_iam_policy.plan_boundary.arn
 }
+
+# Worker Pod Identity role ARN
+output "worker_role_arn" {
+  description = "ARN of the hello-worker Pod Identity IAM role"
+  value       = aws_iam_role.worker.arn
+
+  depends_on = [
+    aws_iam_role_policy.worker_queue
+  ]
+}

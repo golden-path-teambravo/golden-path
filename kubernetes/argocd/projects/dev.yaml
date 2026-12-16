@@ -1,0 +1,26 @@
+# Squad services in dev, rendered from the shared chart in golden-path-gitops.
+# Only the six agreed <squad>-dev namespaces, only the kinds the shared chart
+# creates, and nothing cluster-scoped. Namespaces and RBAC are applied by the
+# platform bootstrap, never by Argo CD.
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: dev
+  namespace: argocd
+spec:
+  description: Squad services in the six <squad>-dev namespaces
+  sourceRepos:
+    - git@github.com:golden-path-teambravo/golden-path-gitops.git
+  destinations:
+    - { server: https://kubernetes.default.svc, namespace: links-dev }
+    - { server: https://kubernetes.default.svc, namespace: analytics-dev }
+    - { server: https://kubernetes.default.svc, namespace: accounts-dev }
+    - { server: https://kubernetes.default.svc, namespace: growth-dev }
+    - { server: https://kubernetes.default.svc, namespace: integrations-dev }
+    - { server: https://kubernetes.default.svc, namespace: mobile-dev }
+  clusterResourceWhitelist: []
+  namespaceResourceWhitelist:
+    - { group: apps, kind: Deployment }
+    - { group: "", kind: Service }
+    - { group: "", kind: ServiceAccount }
+    - { group: networking.k8s.io, kind: Ingress }

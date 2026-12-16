@@ -23,6 +23,7 @@ module "eks" {
   vpc_cni_role_arn     = data.aws_iam_role.vpc_cni.arn
 
   admin_principal_arns = var.admin_principal_arns
+  squad_principal_arns = var.squad_principal_arns
 
   instance_types = var.instance_types
   capacity_type  = "ON_DEMAND"
