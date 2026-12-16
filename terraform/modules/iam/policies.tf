@@ -41,22 +41,6 @@ data "aws_iam_policy_document" "terraform_plan_permissions" {
       values   = [var.aws_region]
     }
   }
-
-  # Allow Terraform to read worker queues
-  statement {
-    sid    = "ReadWorkerQueues"
-    effect = "Allow"
-
-    actions = [
-      "sqs:GetQueueAttributes",
-      "sqs:GetQueueUrl",
-      "sqs:ListQueueTags"
-    ]
-
-    resources = [
-      "arn:aws:sqs:${var.aws_region}:${data.aws_caller_identity.current.account_id}:${var.project_name}-*"
-    ]
-  }
 }
 
 resource "aws_iam_role_policy" "terraform_plan" {
@@ -215,24 +199,6 @@ data "aws_iam_policy_document" "terraform_apply_permissions" {
     }
   }
 
-  # Allow managing worker queues
-  statement {
-    sid    = "ManageWorkerQueues"
-    effect = "Allow"
-
-    actions = [
-      "sqs:CreateQueue",
-      "sqs:DeleteQueue",
-      "sqs:SetQueueAttributes",
-      "sqs:TagQueue",
-      "sqs:UntagQueue"
-    ]
-
-    resources = [
-      "arn:aws:sqs:${var.aws_region}:${data.aws_caller_identity.current.account_id}:${var.project_name}-*"
-    ]
-  }
-
   # Allow passing approved EKS roles
   statement {
     sid     = "PassApprovedRoles"
@@ -268,23 +234,6 @@ data "aws_iam_policy_document" "terraform_apply_permissions" {
         "eks.amazonaws.com",
         "pods.eks.amazonaws.com"
       ]
-    }
-  }
-
-  # Allow passing the worker role to Pod Identity only
-  statement {
-    sid     = "PassWorkerRole"
-    effect  = "Allow"
-    actions = ["iam:PassRole"]
-
-    resources = [
-      aws_iam_role.worker.arn
-    ]
-
-    condition {
-      test     = "StringEquals"
-      variable = "iam:PassedToService"
-      values   = ["pods.eks.amazonaws.com"]
     }
   }
 

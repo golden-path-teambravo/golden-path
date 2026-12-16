@@ -41,22 +41,6 @@ data "aws_iam_policy_document" "plan_boundary" {
       values   = [var.aws_region]
     }
   }
-
-  # Restrict worker queue reads to project queues
-  statement {
-    sid    = "ReadWorkerQueues"
-    effect = "Allow"
-
-    actions = [
-      "sqs:GetQueueAttributes",
-      "sqs:GetQueueUrl",
-      "sqs:ListQueueTags"
-    ]
-
-    resources = [
-      "arn:aws:sqs:${var.aws_region}:${data.aws_caller_identity.current.account_id}:${var.project_name}-*"
-    ]
-  }
 }
 
 resource "aws_iam_policy" "plan_boundary" {
@@ -218,24 +202,6 @@ data "aws_iam_policy_document" "foundation_boundary" {
     }
   }
 
-  # Restrict worker queue management to project queues
-  statement {
-    sid    = "ManageWorkerQueues"
-    effect = "Allow"
-
-    actions = [
-      "sqs:CreateQueue",
-      "sqs:DeleteQueue",
-      "sqs:SetQueueAttributes",
-      "sqs:TagQueue",
-      "sqs:UntagQueue"
-    ]
-
-    resources = [
-      "arn:aws:sqs:${var.aws_region}:${data.aws_caller_identity.current.account_id}:${var.project_name}-*"
-    ]
-  }
-
   statement {
     sid     = "PassApprovedRoles"
     effect  = "Allow"
@@ -270,23 +236,6 @@ data "aws_iam_policy_document" "foundation_boundary" {
         "eks.amazonaws.com",
         "pods.eks.amazonaws.com"
       ]
-    }
-  }
-
-  # Restrict worker role passing to Pod Identity only
-  statement {
-    sid     = "PassWorkerRole"
-    effect  = "Allow"
-    actions = ["iam:PassRole"]
-
-    resources = [
-      aws_iam_role.worker.arn
-    ]
-
-    condition {
-      test     = "StringEquals"
-      variable = "iam:PassedToService"
-      values   = ["pods.eks.amazonaws.com"]
     }
   }
 
@@ -348,8 +297,7 @@ data "aws_iam_policy_document" "foundation_boundary" {
     not_resources = [
       aws_iam_role.eks_cluster.arn,
       aws_iam_role.eks_node.arn,
-      aws_iam_role.vpc_cni.arn,
-      aws_iam_role.worker.arn
+      aws_iam_role.vpc_cni.arn
     ]
   }
 }
