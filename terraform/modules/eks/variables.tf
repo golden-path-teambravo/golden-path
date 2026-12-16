@@ -180,3 +180,9 @@ variable "admin_principal_arns" {
     error_message = "Administrator principals must be valid IAM role or user ARNs."
   }
 }
+
+variable "squad_principal_arns" {
+  description = "Map of squad name to IAM principal ARN; each gets the Kubernetes group <squad>-developers"
+  type        = map(string)
+  default     = {}
+}
