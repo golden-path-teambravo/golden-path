@@ -9,8 +9,12 @@ terraform/
 ├── README.md
 ├── bootstrap/       # S3 remote state backend
 ├── foundation/      # IAM roles, policies and GitHub OIDC
-├── platform/        # VPC and EKS infrastructure
-└── modules/iam/     # Reusable IAM module
+├── platform/        # VPC, EKS and ECR infrastructure
+└── modules/
+    ├── iam/         # Reusable IAM module
+    ├── vpc/         # Reusable VPC module
+    ├── eks/         # Reusable EKS module
+    └── ecr/         # Reusable ECR module
 ```
 
 Deployment order: **Bootstrap → Foundation → Platform**. Routine platform teardown preserves bootstrap and IAM.
@@ -237,6 +241,83 @@ terraform -chdir=terraform/foundation output
 ```
 
 The CI/CD owner uses the plan and apply role ARN outputs as `role-to-assume` in the respective workflows. The apply workflow must use the `foundation` environment. No additional plan/apply roles are needed.
+
+## ECR repositories
+
+The reusable module in `terraform/modules/ecr` creates private,
+per-service container image repositories.
+
+### Design decisions
+
+| Configuration | Reason |
+| :--- | :--- |
+| Private per-service repositories | Isolate service images and support repository-specific permissions. |
+| Immutable image tags | Prevent existing image tags from being overwritten. |
+| Lifecycle policy | Expire untagged images older than seven days while retaining tagged images. |
+| Resource tagging | Identify the owning team, service, environment and cost centre. |
+| `force_delete = false` by default | Prevent accidental deletion of repositories containing images. |
+
+Promoted images must retain an image tag, even when deployments reference
+them by digest. The same image is promoted between environments without
+rebuilding.
+
+### Module inputs and outputs
+
+| Input | Purpose |
+| :--- | :--- |
+| `name` | Service repository name using the `linkly/` prefix. |
+| `tags` | Required resource ownership and cost allocation tags. |
+| `force_delete` | Allow deletion of non-empty repositories when explicitly enabled. |
+
+| Output | Consumer |
+| :--- | :--- |
+| `repository_name` | Repository identification. |
+| `repository_url` | Container image publishing workflow. |
+| `repository_arn` | Repository-specific IAM permissions. |
+
+The platform uses `for_each` to create one ECR repository per service
+from the configuration in `locals.tf`, avoiding duplicate module blocks
+and supporting future self-service provisioning.
+
+### IAM permissions
+
+The Terraform Plan role has read-only ECR permissions. The Terraform
+Apply role can manage ECR repositories and lifecycle policies.
+
+Both the IAM policies and their permissions boundaries restrict ECR
+access to `linkly/*` repositories within the approved AWS account and
+region.
+
+
+### Deployment and cleanup
+
+This change updates both Foundation IAM and Platform infrastructure.
+The Foundation permissions must be deployed before the Platform
+Apply workflow runs.
+
+Deployment sequence:
+
+1. Obtain PR approval and squash merge into `main`.
+2. Hold the Platform Apply workflow.
+3. An authorised AWS administrator reviews and applies the Foundation
+   changes from `main` using temporary credentials.
+4. Generate and review a fresh Platform Final Plan.
+5. Manually trigger the Platform Apply workflow.
+6. Verify the ECR repository configuration and test normal platform cleanup.
+
+The temporary `linkly/test-service` repository uses `force_delete = true`
+so normal platform teardown can remove it and its temporary images.
+
+Forced deletion must only be enabled for disposable test repositories.
+Repositories containing required promoted images must not be force-deleted.
+
+### Acceptance testing
+
+- Review the Terraform plan and verify the required resource tags.
+- Deploy the test repository through the approved platform workflow.
+- Verify repository privacy, tag immutability and the lifecycle policy.
+- Verify normal platform teardown removes the temporary repository and images.
+- Record plan, deployment and cleanup evidence on TEAMBRAVO-51.
 
 ## CI and pull request governance
 
