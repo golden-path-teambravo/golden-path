@@ -1,8 +1,8 @@
-# Worker queue
-resource "aws_sqs_queue" "this" {
-  name                    = var.name
-  sqs_managed_sse_enabled = true
+# Worker queue and its dead-letter queue
+module "queue" {
+  source = "../queue"
 
+  name = var.name
   tags = var.tags
 }
 
