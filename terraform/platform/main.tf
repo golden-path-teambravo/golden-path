@@ -23,6 +23,7 @@ module "eks" {
   vpc_cni_role_arn     = data.aws_iam_role.vpc_cni.arn
 
   admin_principal_arns = var.admin_principal_arns
+  squad_principal_arns = var.squad_principal_arns
 
   instance_types = var.instance_types
   capacity_type  = "ON_DEMAND"
@@ -52,5 +53,19 @@ module "ecr" {
     team        = each.value.team
     service     = each.key
     cost-centre = each.value.cost_centre
+  })
+}
+
+module "worker" {
+  source = "../modules/worker"
+
+  name            = "${local.project_name}-hello-worker"
+  cluster_name    = module.eks.cluster_name
+  namespace       = "links-dev"
+  service_account = "hello-worker-service"
+  role_arn        = data.aws_iam_role.worker.arn
+
+  tags = merge(local.common_tags, {
+    service = "hello-worker"
   })
 }

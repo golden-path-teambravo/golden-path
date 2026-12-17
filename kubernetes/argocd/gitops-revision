@@ -1,0 +1,8 @@
+# Reviewed golden-path-gitops commit that the bootstrap applies (TEAMBRAVO-41).
+# One full 40-character lowercase commit SHA on main: the merge commit of an
+# approved pull request. Change it only through a reviewed golden-path PR,
+# together with gitops-admin-manifests. See kubernetes/argocd/README.md.
+#
+# First pin: the merge commit of golden-path-gitops PR #3 (dev ApplicationSet),
+# on top of PR #1 (shared chart) and PR #2 (namespaces and RBAC).
+245146048369454d9e0fb39436baa58a3691fbd5
