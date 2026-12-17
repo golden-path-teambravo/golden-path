@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+echo "aws $*" >>"$LOG"
+case "$1 $2" in
+  "sts get-caller-identity") printf '%s\r\n' "${FAKE_ACCOUNT:-111122223333}" ;;
+  "eks describe-cluster") echo ACTIVE ;;
+  "eks update-kubeconfig")
+    while [[ $# -gt 0 ]]; do [[ "$1" == --kubeconfig ]] && kc="$2"; shift; done
+    cat >"$kc" <<K
+apiVersion: v1
+kind: Config
+clusters: [{name: c, cluster: {server: "https://127.0.0.1:9"}}]
+users: [{name: u, user: {token: fake}}]
+contexts: [{name: linkly-eks, context: {cluster: c, user: u}}]
+current-context: linkly-eks
+K
+    ;;
+  *) exit 1 ;;
+esac
