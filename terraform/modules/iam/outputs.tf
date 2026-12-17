@@ -76,3 +76,18 @@ output "worker_role_arn" {
     aws_iam_role_policy.worker_queue
   ]
 }
+
+output "resources_plan_role_arn" {
+  description = "ARN of the resource request plan role"
+  value       = aws_iam_role.resources_plan.arn
+}
+
+output "resources_apply_role_arn" {
+  description = "ARN of the resource request apply role"
+  value       = aws_iam_role.resources_apply.arn
+}
+
+output "resources_boundary_arn" {
+  description = "ARN of the resource request permissions boundary"
+  value       = aws_iam_policy.resources_boundary.arn
+}
