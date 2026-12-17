@@ -42,12 +42,3 @@ module "ecr" {
   }
 }
 # Import existing ECR resources from the previous Platform deployment.
-import {
-  to = module.ecr["test-service"].aws_ecr_repository.this
-  id = "linkly/test-service"
-}
-
-import {
-  to = module.ecr["test-service"].aws_ecr_lifecycle_policy.this
-  id = "linkly/test-service"
-}
