@@ -4,8 +4,18 @@ variable "name" {
 }
 
 variable "tags" {
-  description = "Resource ownership and cost allocation tags"
+  description = "Mandatory resource tags"
   type        = map(string)
+  nullable    = false
+
+  validation {
+    condition = alltrue([
+      for key in ["team", "service", "environment", "cost-centre"] :
+      try(trimspace(var.tags[key]) != "", false)
+    ])
+
+    error_message = "Tags must contain non-empty team, service, environment and cost-centre values."
+  }
 }
 
 variable "force_delete" {
