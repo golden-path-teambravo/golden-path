@@ -289,19 +289,33 @@ region.
 
 ### Deployment and cleanup
 
-ECR repositories are managed within Foundation so that published container images remain available during routine Platform teardown.
+ECR repositories are managed by Foundation so that container images
+remain available when the Platform infrastructure is destroyed.
 
-Deployment sequence:
+#### Migrating existing repositories
 
 1. Obtain PR approval and squash merge into `main`.
-2. An authorised AWS administrator reviews and applies the Foundation changes using temporary credentials.
-3. Verify the ECR repository configuration.
-4. Generate and review a fresh Platform Final Plan when runtime infrastructure is required.
-5. Manually trigger the Platform Apply workflow.
+2. Coordinate with the team and pause deployments and teardown operations.
+3. Securely back up both Platform and Foundation Terraform states.
+4. Generate, review and apply a fresh Platform plan to remove ECR
+   from its state without destroying the repository.
+5. Generate, review and apply a fresh Foundation plan to import
+   the existing ECR repository and lifecycle policy.
+6. Verify that ECR is managed only by Foundation and that existing
+   images and their digests remain unchanged.
+7. Resume normal Platform deployments and teardown operations.
 
-Routine Platform teardown preserves ECR repositories and their images. The temporary `linkly/test-service` repository retains `force_delete = true` to support separately approved test repository cleanup.
+#### Temporary import blocks
 
-Existing ECR resources are transferred from Platform state to Foundation state without deleting or recreating the repository or its images. Both states must be backed up before migration, and concurrent deployments must be paused.
+The import blocks in `terraform/foundation/main.tf` are temporary
+and are required only for the existing repository migration.
+
+Once the migration has been successfully verified, remove the import
+blocks through a follow-up PR. Leaving them in place would cause fresh
+deployments to fail because they expect the repository to already exist.
+
+Routine Platform teardown preserves Foundation-managed ECR repositories
+and their stored images.
 
 ### Acceptance testing
 
