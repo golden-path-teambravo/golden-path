@@ -41,19 +41,13 @@ module "eks" {
   depends_on = [module.vpc]
 }
 
-# Create an individual ECR repository for each service.
-module "ecr" {
-  source   = "../modules/ecr"
-  for_each = local.ecr_repositories
+# Transfer ECR ownership to the Foundation state without destroying it.
+removed {
+  from = module.ecr
 
-  name         = "${local.project_name}/${each.key}"
-  force_delete = each.value.force_delete
-
-  tags = merge(local.common_tags, {
-    team        = each.value.team
-    service     = each.key
-    cost-centre = each.value.cost_centre
-  })
+  lifecycle {
+    destroy = false
+  }
 }
 
 module "worker" {

@@ -8,8 +8,8 @@ Terraform manages the Linkly AWS infrastructure using separate configurations an
 terraform/
 ├── README.md
 ├── bootstrap/       # S3 remote state backend
-├── foundation/      # IAM roles, policies and GitHub OIDC
-├── platform/        # VPC, EKS and ECR infrastructure
+├── foundation/      # IAM, OIDC and persistent ECR repositories
+├── platform/        # VPC, EKS and runtime infrastructure
 └── modules/
     ├── iam/         # Reusable IAM module
     ├── vpc/         # Reusable VPC module
@@ -275,9 +275,7 @@ rebuilding.
 | `repository_url` | Container image publishing workflow. |
 | `repository_arn` | Repository-specific IAM permissions. |
 
-The platform uses `for_each` to create one ECR repository per service
-from the configuration in `locals.tf`, avoiding duplicate module blocks
-and supporting future self-service provisioning.
+Foundation uses `for_each` to create one ECR repository per service from the repository configuration in `foundation/main.tf`, avoiding duplicate module blocks and supporting future self-service provisioning. ECR repositories remain available independently of the Platform infrastructure.
 
 ### IAM permissions
 
@@ -291,25 +289,33 @@ region.
 
 ### Deployment and cleanup
 
-This change updates both Foundation IAM and Platform infrastructure.
-The Foundation permissions must be deployed before the Platform
-Apply workflow runs.
+ECR repositories are managed by Foundation so that container images
+remain available when the Platform infrastructure is destroyed.
 
-Deployment sequence:
+#### Migrating existing repositories
 
 1. Obtain PR approval and squash merge into `main`.
-2. Hold the Platform Apply workflow.
-3. An authorised AWS administrator reviews and applies the Foundation
-   changes from `main` using temporary credentials.
-4. Generate and review a fresh Platform Final Plan.
-5. Manually trigger the Platform Apply workflow.
-6. Verify the ECR repository configuration and test normal platform cleanup.
+2. Coordinate with the team and pause deployments and teardown operations.
+3. Securely back up both Platform and Foundation Terraform states.
+4. Generate, review and apply a fresh Platform plan to remove ECR
+   from its state without destroying the repository.
+5. Generate, review and apply a fresh Foundation plan to import
+   the existing ECR repository and lifecycle policy.
+6. Verify that ECR is managed only by Foundation and that existing
+   images and their digests remain unchanged.
+7. Resume normal Platform deployments and teardown operations.
 
-The temporary `linkly/test-service` repository uses `force_delete = true`
-so normal platform teardown can remove it and its temporary images.
+#### Temporary import blocks
 
-Forced deletion must only be enabled for disposable test repositories.
-Repositories containing required promoted images must not be force-deleted.
+The import blocks in `terraform/foundation/main.tf` are temporary
+and are required only for the existing repository migration.
+
+Once the migration has been successfully verified, remove the import
+blocks through a follow-up PR. Leaving them in place would cause fresh
+deployments to fail because they expect the repository to already exist.
+
+Routine Platform teardown preserves Foundation-managed ECR repositories
+and their stored images.
 
 ### Acceptance testing
 
