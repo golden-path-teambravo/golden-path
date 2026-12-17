@@ -37,7 +37,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
         with:
           persist-credentials: false
 
@@ -58,7 +58,7 @@ jobs:
             "$(dirname "$DOCKERFILE")"
 
       - name: Install Trivy
-        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
         with:
           version: v0.77.0
 
@@ -72,6 +72,21 @@ jobs:
             --exit-code 1 \
             linkly-service:ci
 
+      - name: Generate SBOM
+        run: |
+          trivy image \
+            --image-src docker \
+            --format cyclonedx \
+            --output sbom.cdx.json \
+            linkly-service:ci
+
+      - name: Upload SBOM
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: image-sbom
+          path: sbom.cdx.json
+          if-no-files-found: error
+
       # Save the image only after successful scanning.
       - name: Save Accepted Image
         if: inputs.image_artifact != ''
@@ -80,7 +95,7 @@ jobs:
       - name: Upload Accepted Image
         if: inputs.image_artifact != ''
         id: upload
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.image_artifact }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/image.tar

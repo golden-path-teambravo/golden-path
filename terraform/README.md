@@ -9,8 +9,12 @@ terraform/
 ├── README.md
 ├── bootstrap/       # S3 remote state backend
 ├── foundation/      # IAM roles, policies and GitHub OIDC
-├── platform/        # VPC and EKS infrastructure
-└── modules/iam/     # Reusable IAM module
+├── platform/        # VPC, EKS and ECR infrastructure
+└── modules/
+    ├── iam/         # Reusable IAM module
+    ├── vpc/         # Reusable VPC module
+    ├── eks/         # Reusable EKS module
+    └── ecr/         # Reusable ECR module
 ```
 
 Deployment order: **Bootstrap → Foundation → Platform**. Routine platform teardown preserves bootstrap and IAM.
