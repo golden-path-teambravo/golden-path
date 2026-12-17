@@ -57,3 +57,18 @@ jobs:
             --ignore-unfixed=false \
             --exit-code 1 \
             linkly-service:ci
+
+      - name: Generate SBOM
+        run: |
+          trivy image \
+            --image-src docker \
+            --format cyclonedx \
+            --output sbom.cdx.json \
+            linkly-service:ci
+
+      - name: Upload SBOM
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: image-sbom
+          path: sbom.cdx.json
+          if-no-files-found: error
