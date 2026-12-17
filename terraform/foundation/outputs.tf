@@ -43,3 +43,7 @@ output "worker_role_arn" {
   description = "ARN of the hello-worker Pod Identity IAM role"
   value       = module.iam.worker_role_arn
 }
+output "ecr_publisher_role_arns" {
+  description = "IAM role ARNs for service-specific ECR publishing"
+  value       = module.iam.ecr_publisher_role_arns
+}

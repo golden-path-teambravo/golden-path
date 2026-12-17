@@ -13,4 +13,12 @@ module "iam" {
     environment = "shared"
     cost-centre = "platform"
   }
+
+  ecr_publishers = {
+    test-service = {
+      team        = "platform"
+      cost_centre = "platform"
+      environment = "ecr-test-service"
+    }
+  }
 }
