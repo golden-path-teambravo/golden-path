@@ -12,13 +12,4 @@ locals {
     environment = "shared"
     cost-centre = "platform"
   }
-
-  # Service ECR repository configurations
-  ecr_repositories = {
-    test-service = {
-      team         = "platform"
-      cost_centre  = "platform"
-      force_delete = true
-    }
-  }
 }

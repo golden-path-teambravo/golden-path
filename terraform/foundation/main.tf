@@ -14,3 +14,40 @@ module "iam" {
     cost-centre = "platform"
   }
 }
+
+# Service ECR repository configurations
+locals {
+  ecr_repositories = {
+    test-service = {
+      team         = "platform"
+      cost_centre  = "platform"
+      force_delete = true
+    }
+  }
+}
+
+# Create an individual ECR repository for each service.
+module "ecr" {
+  source   = "../modules/ecr"
+  for_each = local.ecr_repositories
+
+  name         = "linkly/${each.key}"
+  force_delete = each.value.force_delete
+
+  tags = {
+    team        = each.value.team
+    service     = each.key
+    environment = "shared"
+    cost-centre = each.value.cost_centre
+  }
+}
+# Import existing ECR resources from the previous Platform deployment.
+import {
+  to = module.ecr["test-service"].aws_ecr_repository.this
+  id = "linkly/test-service"
+}
+
+import {
+  to = module.ecr["test-service"].aws_ecr_lifecycle_policy.this
+  id = "linkly/test-service"
+}
