@@ -389,11 +389,24 @@ data "aws_iam_policy_document" "foundation_boundary" {
     ]
   }
 }
+locals {
+  foundation_boundary_document = jsondecode(
+    data.aws_iam_policy_document.foundation_boundary.json
+  )
+}
 
 resource "aws_iam_policy" "foundation_boundary" {
   name        = "${var.project_name}-foundation-boundary"
   description = "Security guardrails for foundation automation"
-  policy      = data.aws_iam_policy_document.foundation_boundary.json
+
+  # Remove optional statement identifiers to stay within the IAM policy limit.
+  policy = jsonencode(merge(local.foundation_boundary_document, {
+    Statement = [
+      for statement in local.foundation_boundary_document.Statement : {
+        for key, value in statement : key => value if key != "Sid"
+      }
+    ]
+  }))
 
   tags = var.tags
 }
