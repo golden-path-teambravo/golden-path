@@ -15,3 +15,8 @@ resource "aws_eks_pod_identity_association" "this" {
 
   tags = var.tags
 }
+
+moved {
+  from = aws_sqs_queue.this
+  to   = module.queue.aws_sqs_queue.this
+}
