@@ -49,3 +49,14 @@ variable "aws_region" {
   description = "Approved AWS deployment region"
   type        = string
 }
+variable "ecr_publishers" {
+  description = "Service-specific ECR publishing configurations"
+
+  type = map(object({
+    team        = string
+    cost_centre = string
+    environment = string
+  }))
+
+  default = {}
+}

@@ -76,3 +76,12 @@ output "worker_role_arn" {
     aws_iam_role_policy.worker_queue
   ]
 }
+# ECR publishing role outputs
+output "ecr_publisher_role_arns" {
+  description = "IAM role ARNs for service-specific ECR publishing"
+
+  value = {
+    for service, role in aws_iam_role.ecr_publisher :
+    service => role.arn
+  }
+}
