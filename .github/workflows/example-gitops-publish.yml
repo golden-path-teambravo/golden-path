@@ -23,10 +23,9 @@ jobs:
 
     permissions:
       contents: read
+      actions: read
 
     uses: ./.github/workflows/reusable-gitops-update.yml
-    secrets:
-      GITOPS_APP_PRIVATE_KEY: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}
     with:
       team: links
       service_name: test-service

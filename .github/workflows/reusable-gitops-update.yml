@@ -2,10 +2,6 @@ name: Reusable GitOps Update
 
 on:
   workflow_call:
-    secrets:
-      GITOPS_APP_PRIVATE_KEY:
-        required: true
-
     inputs:
       team:
         description: "Service owning team"
@@ -24,6 +20,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   update:
@@ -87,6 +84,11 @@ jobs:
           path: gitops
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Check Build Freshness
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/check-gitops-freshness.sh
 
       - name: Update Service Image and Pull Request
         working-directory: gitops
@@ -169,7 +171,12 @@ jobs:
             --json url \
             --jq '.[0].url // empty')
 
+          PR_BODY="Proposes dev image digest ${IMAGE_DIGEST} for ${TEAM}/${SERVICE_NAME}. Review before merging."
+
           if [[ -n "$PR_URL" ]]; then
+            gh pr edit "$PR_URL" \
+              --repo "$GITOPS_REPO" \
+              --body "$PR_BODY"
             echo "Updated existing PR: $PR_URL"
           else
             gh pr create \
@@ -177,5 +184,5 @@ jobs:
               --base main \
               --head "$BRANCH" \
               --title "chore(gitops): update ${SERVICE_NAME} dev image" \
-              --body "Proposes dev image digest ${IMAGE_DIGEST} for ${TEAM}/${SERVICE_NAME}. Review before merging."
+              --body "$PR_BODY"
           fi
