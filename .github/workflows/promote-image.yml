@@ -105,6 +105,28 @@ jobs:
           "$RUNNER_TEMP/promotion-venv/bin/python" \
             tools/service-validator/validate_services.py . --no-render
 
+      - name: Verify Required Approval Check
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+
+          PROTECTION=$(gh api "repos/${GITOPS_REPO}/branches/main")
+
+          if ! jq -e '
+            .protected == true and
+            (
+              [
+                .protection.required_status_checks.contexts[]?,
+                .protection.required_status_checks.checks[]?.context
+              ] |
+              index("Independent promotion approval") != null
+            )
+          ' <<< "$PROTECTION" >/dev/null; then
+            echo "::error::Independent promotion approval must be required on GitOps main"
+            exit 1
+          fi
+
       - name: Create Promotion Pull Request
         working-directory: gitops
         env:
@@ -122,14 +144,6 @@ jobs:
 
           [[ "$CHANGED" == "$VALUES_FILE" ]]
           git diff --check
-
-          PROTECTED=$(gh api "repos/${GITOPS_REPO}/branches/main" \
-            --jq '.protected')
-
-          [[ "$PROTECTED" == "true" ]] || {
-            echo "::error::Production promotion requires protected main"
-            exit 1
-          }
 
           BRANCH_PREFIX="ci/promote/${TEAM}/${SERVICE_NAME}/"
 
@@ -152,23 +166,61 @@ jobs:
           DEV_COMMIT=$(git rev-parse HEAD)
           RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
 
-          gh auth setup-git
+          [[ "$GITHUB_ACTOR_ID" =~ ^[1-9][0-9]*$ ]]
 
-          git config user.name "Linkly Promotion Automation"
-          git config user.email "linkly-promotion@users.noreply.github.com"
+          TITLE="chore(gitops): promote ${SERVICE_NAME} to prod"
 
-          git switch -c "$BRANCH"
+          MESSAGE=$(printf 'Promotion-Requester-ID: %s\nPromotion-Run-ID: %s\nPromotion-Digest: %s' \
+            "$GITHUB_ACTOR_ID" "$GITHUB_RUN_ID" "$VERIFIED_DIGEST")
 
-          git add -- "$VALUES_FILE"
-          git commit -m "chore(gitops): promote ${SERVICE_NAME} to prod"
-          git push --set-upstream origin "$BRANCH"
+          # Create the promotion branch without directly modifying main.
+          gh api --method POST \
+            "repos/${GITOPS_REPO}/git/refs" \
+            -f ref="refs/heads/${BRANCH}" \
+            -f sha="$DEV_COMMIT" >/dev/null
+
+          # Create a GitHub-signed commit containing requester provenance.
+          jq -n \
+            --arg repo "$GITOPS_REPO" \
+            --arg branch "$BRANCH" \
+            --arg base "$DEV_COMMIT" \
+            --arg title "$TITLE" \
+            --arg message "$MESSAGE" \
+            --arg path "$VALUES_FILE" \
+            --arg contents "$(base64 -w 0 "$VALUES_FILE")" \
+            '{
+              query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid signature { isValid wasSignedByGitHub } } } }",
+              variables: {
+                input: {
+                  branch: {
+                    repositoryNameWithOwner: $repo,
+                    branchName: $branch
+                  },
+                  expectedHeadOid: $base,
+                  message: {
+                    headline: $title,
+                    body: $message
+                  },
+                  fileChanges: {
+                    additions: [{path: $path, contents: $contents}]
+                  }
+                }
+              }
+            }' |
+            gh api graphql --input - \
+              > "$RUNNER_TEMP/promotion-commit.json"
+
+          jq -e '
+            .data.createCommitOnBranch.commit.signature |
+            .isValid == true and .wasSignedByGitHub == true
+          ' "$RUNNER_TEMP/promotion-commit.json" >/dev/null
 
           gh pr create \
             --repo "$GITOPS_REPO" \
             --base main \
             --head "$BRANCH" \
-            --title "chore(gitops): promote ${SERVICE_NAME} to prod" \
-            --body "$(printf 'Service: %s/%s\nVerified dev digest: %s\nGitOps source commit: %s\nDev health evidence: %s\nRequested by: @%s\nWorkflow run: %s\n\nIndependent reviewer: verify the dev evidence and digest before approving. The requester must not approve their own promotion. No image has been rebuilt.' \
+            --title "$TITLE" \
+            --body "$(printf 'Service: %s/%s\nVerified dev digest: %s\nGitOps source commit: %s\nDev health evidence: %s\nRequested by: @%s\nWorkflow run: %s\n\nIndependent approval is required before merging. No image has been rebuilt.' \
               "$TEAM" "$SERVICE_NAME" "$VERIFIED_DIGEST" \
               "$DEV_COMMIT" "$VERIFICATION_EVIDENCE" \
               "$GITHUB_ACTOR" "$RUN_URL")"
