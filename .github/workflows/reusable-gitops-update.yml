@@ -97,7 +97,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          BRANCH="ci/image/${TEAM}/${SERVICE_NAME}"
+          BRANCH="ci/image-${TEAM}-${SERVICE_NAME}"
           VALUES_FILE="services/${TEAM}/${SERVICE_NAME}/values-dev.yaml"
           PYTHON="$RUNNER_TEMP/gitops-venv/bin/python"
           UPDATER="$GITHUB_WORKSPACE/scripts/update-gitops-image.py"
