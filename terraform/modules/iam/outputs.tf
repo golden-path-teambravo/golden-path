@@ -102,3 +102,9 @@ output "ecr_publisher_role_arns" {
     service => role.arn
   }
 }
+
+# Service role permissions boundary, attached to every linkly-svc-* role
+output "service_boundary_arn" {
+  description = "ARN of the permissions boundary required on service roles"
+  value       = aws_iam_policy.service_boundary.arn
+}
