@@ -38,8 +38,27 @@ output "plan_boundary_arn" {
   value       = module.iam.plan_boundary_arn
 }
 
-# Worker Pod Identity role ARN, passed to the platform
 output "worker_role_arn" {
   description = "ARN of the hello-worker Pod Identity IAM role"
   value       = module.iam.worker_role_arn
+}
+
+output "resources_plan_role_arn" {
+  description = "ARN of the resource request plan role"
+  value       = module.iam.resources_plan_role_arn
+}
+
+output "resources_apply_role_arn" {
+  description = "ARN of the resource request apply role"
+  value       = module.iam.resources_apply_role_arn
+}
+
+output "resources_boundary_arn" {
+  description = "ARN of the resource request permissions boundary"
+  value       = module.iam.resources_boundary_arn
+}
+
+output "ecr_publisher_role_arns" {
+  description = "IAM role ARNs for service-specific ECR publishing"
+  value       = module.iam.ecr_publisher_role_arns
 }

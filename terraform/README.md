@@ -325,6 +325,57 @@ and their stored images.
 - Verify normal platform teardown removes the temporary repository and images.
 - Record plan, deployment and cleanup evidence on TEAMBRAVO-51.
 
+## Secure image publishing
+
+The reusable publishing workflow publishes accepted container images
+to private ECR repositories using temporary AWS credentials.
+
+### Design decisions
+
+- Reuse the existing GitHub OIDC provider.
+- Create service-specific IAM publishing roles using `for_each`.
+- Restrict image publishing permissions to the service's own ECR repository.
+- Separate build and publishing jobs to isolate AWS credentials.
+- Publish only after the Trivy vulnerability gate passes.
+- Transfer the accepted image without rebuilding it.
+- Use unique image tags to support ECR tag immutability.
+- Return the published image digest for downstream GitOps integration.
+- Pin third-party actions to full commit SHAs.
+
+### Workflows
+
+| Workflow | Purpose |
+| --- | --- |
+| `reusable-build.yml` | Test, build, scan and save the accepted image. |
+| `reusable-publish.yml` | Authenticate, publish and return the image digest. |
+| `example-publish.yml` | Manually trigger test image publishing. |
+
+### Deployment requirements
+
+- Deploy the ECR repository.
+- Configure the `ecr-test-service` GitHub environment to permit deployments from `main` only.
+- Verify the environment branch restriction before deploying the publishing role.
+- Review and apply the Foundation IAM changes from `main`.
+- Verify that services cannot assume another service's publishing role.
+
+The IAM module accepts service publishing configurations through
+`ecr_publishers` and exposes role ARNs through
+`ecr_publisher_role_arns`.
+
+Additional publishing permissions boundaries are deferred,
+subject to team approval.
+
+### Acceptance testing
+
+- Verify successful publishing using OIDC without permanent AWS keys.
+- Verify that publishing to another existing service repository is denied.
+- Verify that failed vulnerability scans prevent publishing.
+- Verify that the workflow returns a valid SHA-256 image digest.
+
+Publishing does not deploy an application to Kubernetes.
+The returned digest supports downstream GitOps deployment to dev
+and subsequent promotion to prod without rebuilding the image.
+
 ## CI and pull request governance
 
 The original `.github/workflows/terraform-ci.yml` validates PRs targeting `main`, checks conventional PR titles and Terraform formatting, and initialises/validates bootstrap and platform without AWS access. Include foundation validation in the review process.
