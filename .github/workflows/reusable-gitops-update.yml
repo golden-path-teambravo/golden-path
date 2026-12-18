@@ -1,0 +1,177 @@
+name: Reusable GitOps Update
+
+on:
+  workflow_call:
+    inputs:
+      team:
+        description: "Service owning team"
+        required: true
+        type: string
+
+      service_name:
+        description: "Service name"
+        required: true
+        type: string
+
+      image_digest:
+        description: "Published ECR image digest"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  update:
+    name: Propose Dev Image Update
+
+    if: >-
+      github.repository == 'golden-path-teambravo/golden-path' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+
+    runs-on: ubuntu-24.04
+
+    environment: gitops-update
+
+    concurrency:
+      group: gitops-dev-${{ inputs.team }}-${{ inputs.service_name }}
+      cancel-in-progress: false
+
+    env:
+      TEAM: ${{ inputs.team }}
+      SERVICE_NAME: ${{ inputs.service_name }}
+      IMAGE_DIGEST: ${{ inputs.image_digest }}
+      GITOPS_REPO: golden-path-teambravo/golden-path-gitops
+
+    steps:
+      - name: Checkout Platform Repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          persist-credentials: false
+
+      - name: Validate Inputs
+        run: |
+          set -euo pipefail
+          [[ "$TEAM" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]]
+          [[ "$SERVICE_NAME" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]]
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+
+      - name: Install YAML Dependency
+        run: |
+          python3 -m venv "$RUNNER_TEMP/gitops-venv"
+          "$RUNNER_TEMP/gitops-venv/bin/pip" install \
+            -r scripts/requirements-gitops.txt
+
+      - name: Generate GitHub App Token
+        id: app-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1
+        with:
+          client-id: ${{ vars.GITOPS_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}
+          owner: golden-path-teambravo
+          repositories: golden-path-gitops
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Checkout GitOps Repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          repository: golden-path-teambravo/golden-path-gitops
+          ref: main
+          token: ${{ steps.app-token.outputs.token }}
+          path: gitops
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Update Service Image and Pull Request
+        working-directory: gitops
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+
+          BRANCH="ci/image/${TEAM}/${SERVICE_NAME}"
+          VALUES_FILE="services/${TEAM}/${SERVICE_NAME}/values-dev.yaml"
+          PYTHON="$RUNNER_TEMP/gitops-venv/bin/python"
+          UPDATER="$GITHUB_WORKSPACE/scripts/update-gitops-image.py"
+
+          gh auth setup-git
+
+          git config user.name "Linkly GitOps Automation"
+          git config user.email "linkly-gitops@users.noreply.github.com"
+
+          git fetch origin --prune
+
+          # Prepare the expected file using the latest main as the baseline.
+          EXPECTED_DIR="$RUNNER_TEMP/expected-gitops"
+          mkdir -p "$EXPECTED_DIR/$(dirname "$VALUES_FILE")"
+
+          git show "origin/main:$VALUES_FILE" \
+            > "$EXPECTED_DIR/$VALUES_FILE"
+
+          "$PYTHON" "$UPDATER" \
+            --gitops-dir "$EXPECTED_DIR" \
+            --team "$TEAM" \
+            --service "$SERVICE_NAME" \
+            --digest "$IMAGE_DIGEST"
+
+          # Reuse the same service branch on subsequent runs.
+          if git show-ref --verify --quiet "refs/remotes/origin/$BRANCH"; then
+            git switch -c "$BRANCH" --track "origin/$BRANCH"
+            git merge --no-edit origin/main
+          else
+            git switch -c "$BRANCH" origin/main
+          fi
+
+          "$PYTHON" "$UPDATER" \
+            --gitops-dir . \
+            --team "$TEAM" \
+            --service "$SERVICE_NAME" \
+            --digest "$IMAGE_DIGEST"
+
+          # Ensure the proposed change matches the intended digest update.
+          cmp "$EXPECTED_DIR/$VALUES_FILE" "$VALUES_FILE"
+
+          CHANGED=$(git diff --name-only origin/main)
+
+          if [[ -n "$CHANGED" && "$CHANGED" != "$VALUES_FILE" ]]; then
+            echo "Unexpected files changed"
+            exit 1
+          fi
+
+          git diff --check origin/main
+
+          if ! git diff --quiet -- "$VALUES_FILE"; then
+            git add -- "$VALUES_FILE"
+            git commit -m "chore(gitops): update ${SERVICE_NAME} dev image"
+          fi
+
+          if git diff --quiet origin/main HEAD; then
+            if git show-ref --verify --quiet "refs/remotes/origin/$BRANCH"; then
+              git push origin "HEAD:refs/heads/$BRANCH"
+            fi
+            echo "No GitOps update required"
+            exit 0
+          fi
+
+          git push --set-upstream origin "$BRANCH"
+
+          PR_URL=$(gh pr list \
+            --repo "$GITOPS_REPO" \
+            --head "$BRANCH" \
+            --base main \
+            --state open \
+            --json url \
+            --jq '.[0].url // empty')
+
+          if [[ -n "$PR_URL" ]]; then
+            echo "Updated existing PR: $PR_URL"
+          else
+            gh pr create \
+              --repo "$GITOPS_REPO" \
+              --base main \
+              --head "$BRANCH" \
+              --title "chore(gitops): update ${SERVICE_NAME} dev image" \
+              --body "Proposes dev image digest ${IMAGE_DIGEST} for ${TEAM}/${SERVICE_NAME}. Review before merging."
+          fi
