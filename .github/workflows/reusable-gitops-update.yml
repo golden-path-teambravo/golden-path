@@ -2,6 +2,10 @@ name: Reusable GitOps Update
 
 on:
   workflow_call:
+    secrets:
+      GITOPS_APP_PRIVATE_KEY:
+        required: true
+
     inputs:
       team:
         description: "Service owning team"
@@ -67,7 +71,7 @@ jobs:
         id: app-token
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1
         with:
-          client-id: ${{ vars.GITOPS_APP_CLIENT_ID }}
+          app-id: ${{ vars.GITOPS_APP_ID }}
           private-key: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}
           owner: golden-path-teambravo
           repositories: golden-path-gitops
