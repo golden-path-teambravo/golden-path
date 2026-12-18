@@ -16,8 +16,21 @@ STATE_BUCKET="${PREFIX}-tfstate-${ACCOUNT}-eu-west-2"
 failures=0
 
 report() {
-  local expected="$1" description="$2" decision="$3" result="denied"
-  [[ "$decision" == "allowed" ]] && result="allowed"
+  local expected="$1" description="$2" decision="$3" result
+
+  case "$decision" in
+    allowed)
+      result="allowed"
+      ;;
+    implicitDeny | explicitDeny)
+      result="denied"
+      ;;
+    *)
+      echo "FAIL  $description: unexpected result from AWS: '${decision:-empty}'"
+      failures=$((failures + 1))
+      return
+      ;;
+  esac
 
   if [[ "$result" == "$expected" ]]; then
     echo "PASS  $description ($decision)"
@@ -27,7 +40,6 @@ report() {
   fi
 }
 
-# Ask: would the resource pipeline's apply role be allowed to do this?
 # check <allowed|denied> <description> <action> <resource> [context entries...]
 check_pipeline() {
   local expected="$1" description="$2" action="$3" resource="$4"
