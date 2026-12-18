@@ -1,0 +1,174 @@
+name: Promote Dev Image to Prod
+
+on:
+  workflow_dispatch:
+    inputs:
+      team:
+        description: "Service owning squad"
+        required: true
+        type: choice
+        options:
+          - accounts
+          - analytics
+          - growth
+          - integrations
+          - links
+          - mobile
+
+      service_name:
+        description: "Service name"
+        required: true
+        type: string
+
+      verified_digest:
+        description: "Image digest verified in dev"
+        required: true
+        type: string
+
+      verification_evidence:
+        description: "Link to healthy dev deployment evidence"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  promote:
+    name: Propose Production Promotion
+
+    if: >-
+      github.repository == 'golden-path-teambravo/golden-path' &&
+      github.ref == 'refs/heads/main'
+
+    runs-on: ubuntu-24.04
+
+    environment: gitops-update
+
+    concurrency:
+      group: promote-${{ inputs.team }}-${{ inputs.service_name }}
+      cancel-in-progress: false
+
+    env:
+      TEAM: ${{ inputs.team }}
+      SERVICE_NAME: ${{ inputs.service_name }}
+      VERIFIED_DIGEST: ${{ inputs.verified_digest }}
+      VERIFICATION_EVIDENCE: ${{ inputs.verification_evidence }}
+      GITOPS_REPO: golden-path-teambravo/golden-path-gitops
+
+    steps:
+      - name: Generate GitHub App Token
+        id: app-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1
+        with:
+          app-id: ${{ vars.GITOPS_APP_ID }}
+          private-key: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}
+          owner: golden-path-teambravo
+          repositories: golden-path-gitops
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Checkout GitOps Repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          repository: golden-path-teambravo/golden-path-gitops
+          ref: main
+          token: ${{ steps.app-token.outputs.token }}
+          path: gitops
+          persist-credentials: false
+
+      - name: Install Dependencies
+        working-directory: gitops
+        run: |
+          python3 -m venv "$RUNNER_TEMP/promotion-venv"
+          "$RUNNER_TEMP/promotion-venv/bin/pip" install \
+            -r tools/image-promotion/requirements.txt
+
+      - name: Verify and Copy Dev Digest
+        working-directory: gitops
+        run: |
+          set -euo pipefail
+
+          [[ "$VERIFICATION_EVIDENCE" == https://* ]]
+          [[ "$VERIFICATION_EVIDENCE" != *[[:space:]]* ]]
+
+          "$RUNNER_TEMP/promotion-venv/bin/python" \
+            tools/image-promotion/promote_image.py \
+            --gitops-dir . \
+            --team "$TEAM" \
+            --service "$SERVICE_NAME" \
+            --verified-digest "$VERIFIED_DIGEST"
+
+      - name: Validate Service Configuration
+        working-directory: gitops
+        run: |
+          "$RUNNER_TEMP/promotion-venv/bin/python" \
+            tools/service-validator/validate_services.py . --no-render
+
+      - name: Create Promotion Pull Request
+        working-directory: gitops
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+
+          VALUES_FILE="services/${TEAM}/${SERVICE_NAME}/values-prod.yaml"
+          CHANGED=$(git diff --name-only)
+
+          if [[ -z "$CHANGED" ]]; then
+            echo "No promotion required"
+            exit 0
+          fi
+
+          [[ "$CHANGED" == "$VALUES_FILE" ]]
+          git diff --check
+
+          PROTECTED=$(gh api "repos/${GITOPS_REPO}/branches/main" \
+            --jq '.protected')
+
+          [[ "$PROTECTED" == "true" ]] || {
+            echo "::error::Production promotion requires protected main"
+            exit 1
+          }
+
+          BRANCH_PREFIX="ci/promote/${TEAM}/${SERVICE_NAME}/"
+
+          EXISTING_PR=$(gh pr list \
+            --repo "$GITOPS_REPO" \
+            --base main \
+            --state open \
+            --limit 100 \
+            --json headRefName,url |
+            jq -r --arg prefix "$BRANCH_PREFIX" \
+              '.[] | select(.headRefName | startswith($prefix)) | .url')
+
+          if [[ -n "$EXISTING_PR" ]]; then
+            echo "::error::A promotion PR already exists for this service"
+            echo "$EXISTING_PR"
+            exit 1
+          fi
+
+          BRANCH="${BRANCH_PREFIX}${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          DEV_COMMIT=$(git rev-parse HEAD)
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+          gh auth setup-git
+
+          git config user.name "Linkly Promotion Automation"
+          git config user.email "linkly-promotion@users.noreply.github.com"
+
+          git switch -c "$BRANCH"
+
+          git add -- "$VALUES_FILE"
+          git commit -m "chore(gitops): promote ${SERVICE_NAME} to prod"
+          git push --set-upstream origin "$BRANCH"
+
+          gh pr create \
+            --repo "$GITOPS_REPO" \
+            --base main \
+            --head "$BRANCH" \
+            --title "chore(gitops): promote ${SERVICE_NAME} to prod" \
+            --body "$(printf 'Service: %s/%s\nVerified dev digest: %s\nGitOps source commit: %s\nDev health evidence: %s\nRequested by: @%s\nWorkflow run: %s\n\nIndependent reviewer: verify the dev evidence and digest before approving. The requester must not approve their own promotion. No image has been rebuilt.' \
+              "$TEAM" "$SERVICE_NAME" "$VERIFIED_DIGEST" \
+              "$DEV_COMMIT" "$VERIFICATION_EVIDENCE" \
+              "$GITHUB_ACTOR" "$RUN_URL")"
