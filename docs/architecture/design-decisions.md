@@ -205,6 +205,7 @@ These notes clarify the intended design. They do not mean the changes have been 
 - **Safety defaults:**
   - The `default` project is locked.
   - The `dev` project is limited to the six `<squad>-dev` namespaces and the chart's four namespaced kinds.
+  - The `prod` project (TEAMBRAVO-82) has the same limits for the six `<squad>-prod` namespaces. Each project has its own repository Secret for the same read-only deploy key; no unscoped Secret or credential template may cover the GitOps repository. No ApplicationSet creates `prod` Applications until TEAMBRAVO-81.
   - SCM and pull request generators are off.
   - ApplicationSets create and update Applications but never delete them, and workloads are kept if an Application is deleted.
   - Automatic sync and self-heal are on. Pruning stays off until the team reviews it.

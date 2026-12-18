@@ -1,2 +1,4 @@
 *.sh text eol=lf
 *.py text eol=lf
+tests/argocd/fakes/* text eol=lf
+tests/argocd/fixtures/* text eol=lf

@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+echo "helm $*" >>"$LOG"
+if [[ "$1" == pull ]]; then
+  while [[ $# -gt 0 ]]; do [[ "$1" == --destination ]] && d="$2"; shift; done
+  cp "$CHART_TGZ" "$d/"
+fi
