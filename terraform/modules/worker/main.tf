@@ -1,8 +1,8 @@
-# Worker queue
-resource "aws_sqs_queue" "this" {
-  name                    = var.name
-  sqs_managed_sse_enabled = true
+# Worker queue and its dead-letter queue
+module "queue" {
+  source = "../queue"
 
+  name = var.name
   tags = var.tags
 }
 
@@ -14,4 +14,9 @@ resource "aws_eks_pod_identity_association" "this" {
   role_arn        = var.role_arn
 
   tags = var.tags
+}
+
+moved {
+  from = aws_sqs_queue.this
+  to   = module.queue.aws_sqs_queue.this
 }

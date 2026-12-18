@@ -49,6 +49,7 @@ Every squad namespace is labelled `team: <squad>` and `environment: dev|prod`. T
 | Group `<squad>-developers` | `<squad>-prod`, other squads | None |
 | Platform team | Whole cluster | Cluster admin (PR #11), for setup and recovery |
 | Argo CD (`dev` project) | `<squad>-dev` | Deploys the shared chart's Deployments, Services, ServiceAccounts and Ingresses from Git. Cannot create Namespaces, RBAC or anything cluster-scoped |
+| Argo CD (`prod` project, TEAMBRAVO-82) | `<squad>-prod` | The same four kinds, from reviewed GitOps PRs only. Separate from `dev`, so neither project can deploy into the other's namespaces |
 | Platform bootstrap | Namespaces and RBAC | Applies `platform/namespaces/` from a reviewed, pinned GitOps commit (see [Argo CD](../../kubernetes/argocd/README.md)) |
 
 **Why not the built-in `edit` role:** it also lets developers read Secrets, run pods as any service account, create LoadBalancer and NodePort services, change Ingresses and change NetworkPolicies. Squads don't need any of that.

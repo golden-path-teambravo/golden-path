@@ -57,3 +57,8 @@ output "resources_boundary_arn" {
   description = "ARN of the resource request permissions boundary"
   value       = module.iam.resources_boundary_arn
 }
+
+output "ecr_publisher_role_arns" {
+  description = "IAM role ARNs for service-specific ECR publishing"
+  value       = module.iam.ecr_publisher_role_arns
+}

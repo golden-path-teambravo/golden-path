@@ -8,9 +8,13 @@ Terraform manages the Linkly AWS infrastructure using separate configurations an
 terraform/
 ├── README.md
 ├── bootstrap/       # S3 remote state backend
-├── foundation/      # IAM roles, policies and GitHub OIDC
-├── platform/        # VPC and EKS infrastructure
-└── modules/iam/     # Reusable IAM module
+├── foundation/      # IAM, OIDC and persistent ECR repositories
+├── platform/        # VPC, EKS and runtime infrastructure
+└── modules/
+    ├── iam/         # Reusable IAM module
+    ├── vpc/         # Reusable VPC module
+    ├── eks/         # Reusable EKS module
+    └── ecr/         # Reusable ECR module
 ```
 
 Deployment order: **Bootstrap → Foundation → Platform**. Routine platform teardown preserves bootstrap and IAM.
@@ -237,6 +241,140 @@ terraform -chdir=terraform/foundation output
 ```
 
 The CI/CD owner uses the plan and apply role ARN outputs as `role-to-assume` in the respective workflows. The apply workflow must use the `foundation` environment. No additional plan/apply roles are needed.
+
+## ECR repositories
+
+The reusable module in `terraform/modules/ecr` creates private,
+per-service container image repositories.
+
+### Design decisions
+
+| Configuration | Reason |
+| :--- | :--- |
+| Private per-service repositories | Isolate service images and support repository-specific permissions. |
+| Immutable image tags | Prevent existing image tags from being overwritten. |
+| Lifecycle policy | Expire untagged images older than seven days while retaining tagged images. |
+| Resource tagging | Identify the owning team, service, environment and cost centre. |
+| `force_delete = false` by default | Prevent accidental deletion of repositories containing images. |
+
+Promoted images must retain an image tag, even when deployments reference
+them by digest. The same image is promoted between environments without
+rebuilding.
+
+### Module inputs and outputs
+
+| Input | Purpose |
+| :--- | :--- |
+| `name` | Service repository name using the `linkly/` prefix. |
+| `tags` | Required resource ownership and cost allocation tags. |
+| `force_delete` | Allow deletion of non-empty repositories when explicitly enabled. |
+
+| Output | Consumer |
+| :--- | :--- |
+| `repository_name` | Repository identification. |
+| `repository_url` | Container image publishing workflow. |
+| `repository_arn` | Repository-specific IAM permissions. |
+
+Foundation uses `for_each` to create one ECR repository per service from the repository configuration in `foundation/main.tf`, avoiding duplicate module blocks and supporting future self-service provisioning. ECR repositories remain available independently of the Platform infrastructure.
+
+### IAM permissions
+
+The Terraform Plan role has read-only ECR permissions. The Terraform
+Apply role can manage ECR repositories and lifecycle policies.
+
+Both the IAM policies and their permissions boundaries restrict ECR
+access to `linkly/*` repositories within the approved AWS account and
+region.
+
+
+### Deployment and cleanup
+
+ECR repositories are managed by Foundation so that container images
+remain available when the Platform infrastructure is destroyed.
+
+#### Migrating existing repositories
+
+1. Obtain PR approval and squash merge into `main`.
+2. Coordinate with the team and pause deployments and teardown operations.
+3. Securely back up both Platform and Foundation Terraform states.
+4. Generate, review and apply a fresh Platform plan to remove ECR
+   from its state without destroying the repository.
+5. Generate, review and apply a fresh Foundation plan to import
+   the existing ECR repository and lifecycle policy.
+6. Verify that ECR is managed only by Foundation and that existing
+   images and their digests remain unchanged.
+7. Resume normal Platform deployments and teardown operations.
+
+#### Temporary import blocks
+
+The import blocks in `terraform/foundation/main.tf` are temporary
+and are required only for the existing repository migration.
+
+Once the migration has been successfully verified, remove the import
+blocks through a follow-up PR. Leaving them in place would cause fresh
+deployments to fail because they expect the repository to already exist.
+
+Routine Platform teardown preserves Foundation-managed ECR repositories
+and their stored images.
+
+### Acceptance testing
+
+- Review the Terraform plan and verify the required resource tags.
+- Deploy the test repository through the approved platform workflow.
+- Verify repository privacy, tag immutability and the lifecycle policy.
+- Verify normal platform teardown removes the temporary repository and images.
+- Record plan, deployment and cleanup evidence on TEAMBRAVO-51.
+
+## Secure image publishing
+
+The reusable publishing workflow publishes accepted container images
+to private ECR repositories using temporary AWS credentials.
+
+### Design decisions
+
+- Reuse the existing GitHub OIDC provider.
+- Create service-specific IAM publishing roles using `for_each`.
+- Restrict image publishing permissions to the service's own ECR repository.
+- Separate build and publishing jobs to isolate AWS credentials.
+- Publish only after the Trivy vulnerability gate passes.
+- Transfer the accepted image without rebuilding it.
+- Use unique image tags to support ECR tag immutability.
+- Return the published image digest for downstream GitOps integration.
+- Pin third-party actions to full commit SHAs.
+
+### Workflows
+
+| Workflow | Purpose |
+| --- | --- |
+| `reusable-build.yml` | Test, build, scan and save the accepted image. |
+| `reusable-publish.yml` | Authenticate, publish and return the image digest. |
+| `example-publish.yml` | Manually trigger test image publishing. |
+
+### Deployment requirements
+
+- Deploy the ECR repository.
+- Configure the `ecr-test-service` GitHub environment to permit deployments from `main` only.
+- Verify the environment branch restriction before deploying the publishing role.
+- Review and apply the Foundation IAM changes from `main`.
+- Verify that services cannot assume another service's publishing role.
+
+The IAM module accepts service publishing configurations through
+`ecr_publishers` and exposes role ARNs through
+`ecr_publisher_role_arns`.
+
+Additional publishing permissions boundaries are deferred,
+subject to team approval.
+
+### Acceptance testing
+
+- Verify successful publishing using OIDC without permanent AWS keys.
+- Verify that publishing to another existing service repository is denied.
+- Verify that failed vulnerability scans prevent publishing.
+- Verify that the workflow returns a valid SHA-256 image digest.
+
+Publishing does not deploy an application to Kubernetes.
+The returned digest supports downstream GitOps deployment to dev
+and subsequent promotion to prod without rebuilding the image.
 
 ## CI and pull request governance
 

@@ -42,6 +42,22 @@ data "aws_iam_policy_document" "plan_boundary" {
     }
   }
 
+  # Allow Terraform to read Linkly ECR repositories
+  statement {
+    sid    = "ReadECR"
+    effect = "Allow"
+
+    actions = [
+      "ecr:DescribeRepositories",
+      "ecr:ListTagsForResource",
+      "ecr:GetLifecyclePolicy"
+    ]
+
+    resources = [
+      "arn:aws:ecr:${var.aws_region}:${data.aws_caller_identity.current.account_id}:repository/${var.project_name}/*"
+    ]
+  }
+
   # Restrict worker queue reads to project queues
   statement {
     sid    = "ReadWorkerQueues"
@@ -314,6 +330,26 @@ data "aws_iam_policy_document" "foundation_boundary" {
     }
   }
 
+  # Allow Terraform to manage Linkly ECR repositories
+  statement {
+    sid    = "ManageECR"
+    effect = "Allow"
+
+    actions = [
+      "ecr:CreateRepository",
+      "ecr:DeleteRepository",
+      "ecr:PutImageTagMutability",
+      "ecr:PutLifecyclePolicy",
+      "ecr:DeleteLifecyclePolicy",
+      "ecr:TagResource",
+      "ecr:UntagResource"
+    ]
+
+    resources = [
+      "arn:aws:ecr:${var.aws_region}:${data.aws_caller_identity.current.account_id}:repository/${var.project_name}/*"
+    ]
+  }
+
   statement {
     sid    = "DenyIAMEscalation"
     effect = "Deny"
@@ -353,11 +389,24 @@ data "aws_iam_policy_document" "foundation_boundary" {
     ]
   }
 }
+locals {
+  foundation_boundary_document = jsondecode(
+    data.aws_iam_policy_document.foundation_boundary.json
+  )
+}
 
 resource "aws_iam_policy" "foundation_boundary" {
   name        = "${var.project_name}-foundation-boundary"
   description = "Security guardrails for foundation automation"
-  policy      = data.aws_iam_policy_document.foundation_boundary.json
+
+  # Remove optional statement identifiers to stay within the IAM policy limit.
+  policy = jsonencode(merge(local.foundation_boundary_document, {
+    Statement = [
+      for statement in local.foundation_boundary_document.Statement : {
+        for key, value in statement : key => value if key != "Sid"
+      }
+    ]
+  }))
 
   tags = var.tags
 }

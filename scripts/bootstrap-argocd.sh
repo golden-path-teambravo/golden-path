@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Installs Argo CD on the Linkly EKS cluster and applies the platform's
-# admin-approved configuration (TEAMBRAVO-41), in this order:
+# admin-approved configuration (TEAMBRAVO-41, TEAMBRAVO-82), in this order:
 #   1. squad namespaces and RBAC   golden-path-gitops: platform/namespaces/
-#   2. the default and dev AppProjects   this repo: kubernetes/argocd/projects/
-#   3. the GitOps repository credentials (read-only deploy key)
+#   2. the default, dev and prod AppProjects   this repo: kubernetes/argocd/projects/
+#   3. the GitOps repository credentials (read-only deploy key), one Secret
+#      scoped to each of the dev and prod projects
 #   4. ApplicationSets             golden-path-gitops: argocd/applicationsets/
 # Items 1 and 4 come from the reviewed GitOps commit pinned in
 # kubernetes/argocd/gitops-revision, never from a branch, and must match the
@@ -50,7 +51,7 @@ policy() { "$PYTHON" "$POLICY" "$@"; }
 for cmd in aws kubectl helm gh git "$PYTHON"; do
   command -v "$cmd" >/dev/null || fail "$cmd is not installed"
 done
-for f in "$VALUES_FILE" "$PIN_FILE" "$LOCK_FILE" "$POLICY" "${ARGOCD_DIR}"/projects/{default,dev}.yaml; do
+for f in "$VALUES_FILE" "$PIN_FILE" "$LOCK_FILE" "$POLICY" "${ARGOCD_DIR}"/projects/{default,dev,prod}.yaml; do
   [[ -r "$f" ]] || fail "cannot read $f"
 done
 # Check the key file looks like an OpenSSH private key without printing it.
@@ -150,7 +151,7 @@ verify_origin() { # PATH BLOB
 while read -r blob path <&4; do
   verify_origin "$path" "$blob" || fail "${path} at ${rev} is not the content of an approved pull request"
 done 4<"${WORK}/found.txt"
-to_json "${ARGOCD_DIR}"/projects/{default,dev}.yaml >"${WORK}/projects.raw.json"
+to_json "${ARGOCD_DIR}"/projects/{default,dev,prod}.yaml >"${WORK}/projects.raw.json"
 
 echo "==> Checking the admin manifests against the platform policy"
 policy check namespaces "$rev" "${WORK}/platform-namespaces.raw.json" "${WORK}/namespaces.json" ||
@@ -182,9 +183,28 @@ CONTEXT="$CLUSTER_NAME"
 kc() { kubectl --context "$CONTEXT" "$@"; }
 ssa() { kc apply --server-side --field-manager=bootstrap-argocd --request-timeout=60s "$@" >/dev/null; }
 
+# Checks the Argo CD repository Secrets and credential templates. kubectl's
+# JSON goes straight to the policy through a pipe, never to disk or the
+# screen; the policy reads only each Secret's name, labels, url and project.
+# (jsonpath is not used: when a template fails, kubectl prints the whole
+# object, key included.) The policy stops if any Secret would let a project
+# other than dev or prod, or no project at all, use the GitOps repository
+# credentials. Nothing is deleted.
+REPO_SECRET_TYPES="repository,repository-write,repo-creds,repo-write-creds"
+check_repo_secrets() { # before|after
+  kc -n "$NAMESPACE" get secrets --request-timeout=60s \
+    -l "argocd.argoproj.io/secret-type in (${REPO_SECRET_TYPES})" -o json |
+    policy check-repo-secrets "$1" - ||
+    fail "the repository credentials in ${NAMESPACE} are not as expected (see the message above)"
+}
+
 echo "==> Waiting for ${CLUSTER_NAME} nodes and DNS"
 kc wait --for=condition=Ready nodes --all --timeout=10m
 kc -n kube-system rollout status deployment/coredns --timeout=5m
+
+echo "==> Checking existing repository credentials"
+# Before anything is installed or applied, so a bad state changes nothing.
+check_repo_secrets before
 
 echo "==> Installing Argo CD chart ${CHART_VERSION}"
 helm upgrade --install argocd "$CHART" \
@@ -198,26 +218,35 @@ ssa -f "${WORK}/namespaces.json" || fail "could not apply platform/namespaces (s
 
 echo "==> Applying the AppProjects"
 # Argo CD creates the default project with everything allowed, so conflicts
-# are forced to take it over and lock it. Both projects belong to the
+# are forced to take it over and lock it. All three projects belong to the
 # bootstrap alone; any other change to them is reverted here.
 ssa --force-conflicts -f "${WORK}/projects.json" || fail "could not apply the AppProjects"
 
 echo "==> Connecting the GitOps repository (read-only deploy key)"
-# The Secret is built in memory and sent with server-side apply, so the key
-# is never written to disk, printed, or copied into a
-# last-applied-configuration annotation. It is scoped to the dev project:
-# the ApplicationSets use the fixed project name dev, and no other project
-# can use the key.
-if ! kc -n "$NAMESPACE" create secret generic gitops-repo \
-  --from-literal=type=git \
-  --from-literal=url="$GITOPS_REPO_URL" \
-  --from-literal=project=dev \
-  --from-file=sshPrivateKey="$GITOPS_SSH_KEY_FILE" \
-  --dry-run=client -o yaml |
-  kc label --local -f - argocd.argoproj.io/secret-type=repository "$MANAGED_LABEL" -o yaml |
-  kc apply --server-side --field-manager=bootstrap-argocd --request-timeout=60s -f - >/dev/null; then
-  fail "could not apply Secret ${NAMESPACE}/gitops-repo (see the message above)"
-fi
+# One Secret per project, both with the same read-only deploy key. Argo CD
+# only gives a project-scoped Secret to Applications and ApplicationSets of
+# that exact project, so dev cannot use prod's and the locked default project
+# can use neither. The key is not revoked separately per project: removing it
+# in GitHub disconnects both.
+# Each Secret is built in memory and sent with server-side apply, so the key
+# is never written to disk, printed, passed as an argument (only its file
+# path is), or copied into a last-applied-configuration annotation. The fixed
+# names make a repeated run update the same two Secrets.
+apply_repo_secret() { # NAME PROJECT
+  if ! kc -n "$NAMESPACE" create secret generic "$1" \
+    --from-literal=type=git \
+    --from-literal=url="$GITOPS_REPO_URL" \
+    --from-literal=project="$2" \
+    --from-file=sshPrivateKey="$GITOPS_SSH_KEY_FILE" \
+    --dry-run=client -o yaml |
+    kc label --local -f - argocd.argoproj.io/secret-type=repository "$MANAGED_LABEL" -o yaml |
+    kc apply --server-side --field-manager=bootstrap-argocd --request-timeout=60s -f - >/dev/null; then
+    fail "could not apply Secret ${NAMESPACE}/$1 (see the message above)"
+  fi
+}
+apply_repo_secret gitops-repo dev
+apply_repo_secret gitops-repo-prod prod
+check_repo_secrets after
 
 echo "==> Applying ApplicationSets from ${rev}"
 ssa -f "${WORK}/applicationsets.json" || fail "could not apply argocd/applicationsets (see the message above)"

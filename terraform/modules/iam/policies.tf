@@ -42,6 +42,22 @@ data "aws_iam_policy_document" "terraform_plan_permissions" {
     }
   }
 
+  # Allow Terraform to read Linkly ECR repositories
+  statement {
+    sid    = "ReadECR"
+    effect = "Allow"
+
+    actions = [
+      "ecr:DescribeRepositories",
+      "ecr:ListTagsForResource",
+      "ecr:GetLifecyclePolicy"
+    ]
+
+    resources = [
+      "arn:aws:ecr:${var.aws_region}:${data.aws_caller_identity.current.account_id}:repository/${var.project_name}/*"
+    ]
+  }
+
   # Allow Terraform to read worker queues
   statement {
     sid    = "ReadWorkerQueues"
@@ -157,6 +173,7 @@ data "aws_iam_policy_document" "terraform_apply_permissions" {
       ]
     }
   }
+
   # Allow Terraform to manage EKS Auto Scaling group tags
   statement {
     sid    = "ManageAutoScalingTags"
@@ -310,6 +327,26 @@ data "aws_iam_policy_document" "terraform_apply_permissions" {
         "ec2-nat-gateway.amazonaws.com"
       ]
     }
+  }
+
+  # Allow Terraform to manage Linkly ECR repositories
+  statement {
+    sid    = "ManageECR"
+    effect = "Allow"
+
+    actions = [
+      "ecr:CreateRepository",
+      "ecr:DeleteRepository",
+      "ecr:PutImageTagMutability",
+      "ecr:PutLifecyclePolicy",
+      "ecr:DeleteLifecyclePolicy",
+      "ecr:TagResource",
+      "ecr:UntagResource"
+    ]
+
+    resources = [
+      "arn:aws:ecr:${var.aws_region}:${data.aws_caller_identity.current.account_id}:repository/${var.project_name}/*"
+    ]
   }
 }
 

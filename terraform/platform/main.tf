@@ -41,6 +41,15 @@ module "eks" {
   depends_on = [module.vpc]
 }
 
+# Transfer ECR ownership to the Foundation state without destroying it.
+removed {
+  from = module.ecr
+
+  lifecycle {
+    destroy = false
+  }
+}
+
 module "worker" {
   source = "../modules/worker"
 
