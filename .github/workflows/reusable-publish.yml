@@ -65,10 +65,12 @@ jobs:
       - name: Validate Publishing Inputs
         env:
           ARTIFACT_ID: ${{ needs.build.outputs.image_artifact_id }}
+          SBOM_ARTIFACT_ID: ${{ needs.build.outputs.sbom_artifact_id }}
         run: |
           set -euo pipefail
           [[ "$SERVICE_NAME" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]]
           [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]]
+          [[ "$SBOM_ARTIFACT_ID" =~ ^[0-9]+$ ]]
 
       # Retrieve the exact image accepted by the build job.
       - name: Download Accepted Image
@@ -78,8 +80,32 @@ jobs:
           path: ${{ runner.temp }}/accepted-image
           digest-mismatch: error
 
+      - name: Download SBOM
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.build.outputs.sbom_artifact_id }}
+          path: ${{ runner.temp }}/sbom
+          digest-mismatch: error
+
       - name: Load Accepted Image
         run: docker load -i "$RUNNER_TEMP/accepted-image/image.tar"
+
+      - name: Verify SBOM Image Identity
+        run: |
+          set -euo pipefail
+
+          IMAGE_ID=$(docker image inspect linkly-service:ci --format '{{.Id}}')
+
+          SBOM_IMAGE_ID=$(jq -er '
+            .metadata.component.properties[]
+            | select(.name == "aquasecurity:trivy:ImageID")
+            | .value
+          ' "$RUNNER_TEMP/sbom/sbom.cdx.json")
+
+          if [[ "$IMAGE_ID" != "$SBOM_IMAGE_ID" ]]; then
+            echo "::error::SBOM image ID does not match the accepted image"
+            exit 1
+          fi
 
       # Obtain temporary service-specific AWS credentials.
       - name: Configure AWS Credentials
@@ -120,3 +146,28 @@ jobs:
           echo "image_digest=$DIGEST" >> "$GITHUB_OUTPUT"
           echo "image_repository=${REGISTRY}/${REPOSITORY}" >> "$GITHUB_OUTPUT"
           echo "Published image digest: $DIGEST"
+
+      - name: Associate SBOM with Published Image
+        env:
+          IMAGE_DIGEST: ${{ steps.publish.outputs.image_digest }}
+        run: |
+          set -euo pipefail
+
+          IMAGE_REF="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/linkly/${SERVICE_NAME}@${IMAGE_DIGEST}"
+
+          jq --arg ref "$IMAGE_REF" '
+            .metadata.component.properties += [
+              {
+                name: "linkly:ecr:RepoDigest",
+                value: $ref
+              }
+            ]
+          ' "$RUNNER_TEMP/sbom/sbom.cdx.json" \
+            > "$RUNNER_TEMP/sbom/published-sbom.cdx.json"
+
+      - name: Upload Published SBOM
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: published-sbom-${{ inputs.service_name }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sbom/published-sbom.cdx.json
+          if-no-files-found: error

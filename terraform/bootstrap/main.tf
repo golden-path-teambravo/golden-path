@@ -55,6 +55,14 @@ resource "aws_s3_bucket_public_access_block" "state" {
   restrict_public_buckets = true
 }
 
+# Block public access for every bucket in the account, whatever each bucket's own settings
+resource "aws_s3_account_public_access_block" "this" {
+  block_public_acls       = true
+  ignore_public_acls      = true
+  block_public_policy     = true
+  restrict_public_buckets = true
+}
+
 # Return the bucket name for backend configuration
 output "state_bucket_name" {
   value = aws_s3_bucket.terraform_state.id
