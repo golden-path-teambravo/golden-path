@@ -45,7 +45,23 @@ variable "platform_state_key" {
   type        = string
 }
 
+variable "resources_state_key" {
+  description = "S3 object key for service resource request Terraform state"
+  type        = string
+}
+
 variable "aws_region" {
   description = "Approved AWS deployment region"
   type        = string
+}
+variable "ecr_publishers" {
+  description = "Service-specific ECR publishing configurations"
+
+  type = map(object({
+    team        = string
+    cost_centre = string
+    environment = string
+  }))
+
+  default = {}
 }

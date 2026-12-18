@@ -1,0 +1,167 @@
+name: Reusable Publish
+
+on:
+  workflow_call:
+    inputs:
+      service_name:
+        description: "Name of the service"
+        required: true
+        type: string
+
+      test_command:
+        description: "Command to run service tests"
+        required: true
+        type: string
+
+      dockerfile_path:
+        description: "Path to the service Dockerfile"
+        required: true
+        type: string
+
+    outputs:
+      image_digest:
+        description: "Digest of the published image"
+        value: ${{ jobs.publish.outputs.image_digest }}
+
+permissions: {}
+
+jobs:
+  build:
+    name: Build and Scan
+    permissions:
+      contents: read
+
+    uses: ./.github/workflows/reusable-build.yml
+    with:
+      test_command: ${{ inputs.test_command }}
+      dockerfile_path: ${{ inputs.dockerfile_path }}
+      image_artifact: accepted-image-${{ inputs.service_name }}
+
+  publish:
+    name: Publish Accepted Image
+    needs: build
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+
+    environment: ecr-${{ inputs.service_name }}
+
+    permissions:
+      id-token: write
+
+    outputs:
+      image_digest: ${{ steps.publish.outputs.image_digest }}
+
+    env:
+      AWS_REGION: eu-west-2
+      AWS_ACCOUNT_ID: "264724983119"
+      SERVICE_NAME: ${{ inputs.service_name }}
+
+    steps:
+      - name: Validate Publishing Inputs
+        env:
+          ARTIFACT_ID: ${{ needs.build.outputs.image_artifact_id }}
+          SBOM_ARTIFACT_ID: ${{ needs.build.outputs.sbom_artifact_id }}
+        run: |
+          set -euo pipefail
+          [[ "$SERVICE_NAME" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]]
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]]
+          [[ "$SBOM_ARTIFACT_ID" =~ ^[0-9]+$ ]]
+
+      # Retrieve the exact image accepted by the build job.
+      - name: Download Accepted Image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.build.outputs.image_artifact_id }}
+          path: ${{ runner.temp }}/accepted-image
+          digest-mismatch: error
+
+      - name: Download SBOM
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.build.outputs.sbom_artifact_id }}
+          path: ${{ runner.temp }}/sbom
+          digest-mismatch: error
+
+      - name: Load Accepted Image
+        run: docker load -i "$RUNNER_TEMP/accepted-image/image.tar"
+
+      - name: Verify SBOM Image Identity
+        run: |
+          set -euo pipefail
+
+          IMAGE_ID=$(docker image inspect linkly-service:ci --format '{{.Id}}')
+
+          SBOM_IMAGE_ID=$(jq -er '
+            .metadata.component.properties[]
+            | select(.name == "aquasecurity:trivy:ImageID")
+            | .value
+          ' "$RUNNER_TEMP/sbom/sbom.cdx.json")
+
+          if [[ "$IMAGE_ID" != "$SBOM_IMAGE_ID" ]]; then
+            echo "::error::SBOM image ID does not match the accepted image"
+            exit 1
+          fi
+
+      # Obtain temporary service-specific AWS credentials.
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5
+        with:
+          role-to-assume: arn:aws:iam::264724983119:role/linkly-ecr-publish-${{ inputs.service_name }}
+          aws-region: eu-west-2
+          allowed-account-ids: "264724983119"
+          role-session-name: ${{ github.run_id }}
+
+      - name: Publish Image
+        id: publish
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          REGISTRY="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+          REPOSITORY="linkly/${SERVICE_NAME}"
+          TAG="${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          IMAGE="${REGISTRY}/${REPOSITORY}:${TAG}"
+
+          aws ecr get-login-password --region "$AWS_REGION" |
+            docker login --username AWS --password-stdin "$REGISTRY"
+
+          trap 'docker logout "$REGISTRY" >/dev/null 2>&1 || true' EXIT
+
+          docker tag linkly-service:ci "$IMAGE"
+          docker push "$IMAGE"
+
+          DIGEST=$(aws ecr describe-images \
+            --repository-name "$REPOSITORY" \
+            --image-ids imageTag="$TAG" \
+            --query 'imageDetails[0].imageDigest' \
+            --output text)
+
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+
+          echo "image_digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "Published image digest: $DIGEST"
+
+      - name: Associate SBOM with Published Image
+        env:
+          IMAGE_DIGEST: ${{ steps.publish.outputs.image_digest }}
+        run: |
+          set -euo pipefail
+
+          IMAGE_REF="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/linkly/${SERVICE_NAME}@${IMAGE_DIGEST}"
+
+          jq --arg ref "$IMAGE_REF" '
+            .metadata.component.properties += [
+              {
+                name: "linkly:ecr:RepoDigest",
+                value: $ref
+              }
+            ]
+          ' "$RUNNER_TEMP/sbom/sbom.cdx.json" \
+            > "$RUNNER_TEMP/sbom/published-sbom.cdx.json"
+
+      - name: Upload Published SBOM
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: published-sbom-${{ inputs.service_name }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sbom/published-sbom.cdx.json
+          if-no-files-found: error

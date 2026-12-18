@@ -10,7 +10,7 @@ every rebuild.
 | File | Purpose |
 |---|---|
 | `values.yaml` | Helm values for the pinned Argo CD chart |
-| `projects/default.yaml`, `projects/dev.yaml` | AppProjects: `default` (locked) and `dev` |
+| `projects/default.yaml`, `projects/dev.yaml`, `projects/prod.yaml` | AppProjects: `default` (locked), `dev` and `prod` |
 | `gitops-revision` | The reviewed `golden-path-gitops` commit the bootstrap applies (see "Pinned commit" below) |
 | `gitops-admin-manifests` | The approved list of admin manifest paths and Git blob hashes at that commit |
 | `../../scripts/bootstrap-argocd.sh` | Installs Argo CD and applies the admin-approved configuration |
@@ -81,19 +81,20 @@ The script never prompts and stops at the first error. Everything that comes fro
 
 1. Checks the tools, the files and that the key file is an OpenSSH private key (without printing it).
 2. Verifies the pinned GitOps commit and its review (section 5).
-3. Downloads `platform/namespaces/` and `argocd/applicationsets/` at exactly that commit, checks them against the approved list, checks where every file came from, and checks them and the two AppProjects against the platform policy (section 5).
+3. Downloads `platform/namespaces/` and `argocd/applicationsets/` at exactly that commit, checks them against the approved list, checks where every file came from, and checks them and the three AppProjects against the platform policy (section 5).
 4. Downloads chart 10.20.9 and checks its SHA-256.
 5. Checks that AWS credentials belong to `AWS_ACCOUNT_ID` and that the cluster is `ACTIVE`.
 6. Writes a temporary kubeconfig that contains only this cluster and deletes it on exit. Your own kubeconfig and other clusters are never used.
 7. Waits for the nodes (10 min) and CoreDNS (5 min).
-8. Runs `helm upgrade --install` with `--wait` (10 min). This installs the first time and updates on reruns.
-9. Applies, with server-side apply as field manager `bootstrap-argocd`:
+8. Checks the repository credentials already in `argocd` (section 3). It stops, before installing or changing anything, if another Secret or credential template could give the GitOps deploy key to a project other than the one it is scoped to.
+9. Runs `helm upgrade --install` with `--wait` (10 min). This installs the first time and updates on reruns.
+10. Applies, with server-side apply as field manager `bootstrap-argocd`:
    1. the squad Namespaces, the `squad-developer` ClusterRole and the squad RoleBindings;
-   2. the `default` and `dev` AppProjects;
-   3. the repository Secret `argocd/gitops-repo`;
+   2. the `default`, `dev` and `prod` AppProjects;
+   3. the repository Secrets `argocd/gitops-repo` (project `dev`) and `argocd/gitops-repo-prod` (project `prod`), then checks the credentials again;
    4. the ApplicationSets.
-10. Records what it applied in the ConfigMap `argocd/platform-bootstrap`: GitOps commit, PR number, chart version and `golden-path` commit.
-11. Warns about ApplicationSets or Namespaces it applied earlier that are no longer in the pinned commit. It never deletes them (section 11).
+11. Records what it applied in the ConfigMap `argocd/platform-bootstrap`: GitOps commit, PR number, chart version and `golden-path` commit.
+12. Warns about ApplicationSets or Namespaces it applied earlier that are no longer in the pinned commit. It never deletes them (section 11).
 
 Every applied object is labelled `platform.linkly.internal/managed-by: bootstrap-argocd`, and the GitOps objects are annotated with `platform.linkly.internal/gitops-revision`. Conflicts are not forced for Namespaces, RBAC or ApplicationSets: if someone changed one of their fields by hand, the script stops instead of overwriting it. The AppProjects are forced, because Argo CD creates `default` with everything allowed and the bootstrap must take it over.
 
@@ -103,10 +104,26 @@ Argo CD reads `golden-path-gitops` over SSH with a dedicated **read-only deploy 
 
 - ED25519, comment `linkly-argocd-readonly`, fingerprint `SHA256:/HWCsUCv9LJky9/Dflfq986r/A3p/c0bbwL+YmGlldc`.
 - Registered by a gitops repository admin with **Allow write access** unchecked.
-- No passphrase, because Argo CD signs in unattended. The private key is never committed and only enters the cluster as the `gitops-repo` Secret.
-- The Secret is built in memory and sent with server-side apply, so the key is not printed, not written to disk and not stored in a `last-applied-configuration` annotation.
-- The Secret is scoped to the `dev` project (`project: dev`). Only Applications in `dev` can use it, and the `dev-services` ApplicationSet must keep the fixed project name `dev` so its Git generator finds the same credentials.
+- No passphrase, because Argo CD signs in unattended. The private key is never committed and only enters the cluster as two repository Secrets, one per project (TEAMBRAVO-82):
+
+  | Secret | `project` | Used by |
+  |---|---|---|
+  | `gitops-repo` | `dev` | Applications and ApplicationSets in `dev` |
+  | `gitops-repo-prod` | `prod` | Applications in `prod` |
+
+- Argo CD gives a project-scoped Secret only to Applications and ApplicationSets of that exact project. `dev` cannot use the `prod` Secret, `prod` cannot use the `dev` one, and the locked `default` project can use neither. The `dev-services` ApplicationSet must keep the fixed project name `dev` so its Git generator finds the same credentials.
+- Each Secret is built in memory and sent with server-side apply, so the key is not printed, not written to disk, not passed as a command argument (only the file path is) and not stored in a `last-applied-configuration` annotation. The fixed names make a rerun update the same two Secrets.
+- **Shared key.** Both Secrets hold the same read-only deploy key. This separates dev and prod inside Argo CD, but not at GitHub: the two cannot be revoked separately, and removing the key disconnects both. Separate keys per environment would need a second deploy key registered by a GitOps repository admin.
 - If it is exposed: remove the deploy key in GitHub, delete the local files, create a new key and rerun the bootstrap.
+
+**Credential checks.** Argo CD also uses an **unscoped** repository Secret for the same URL as a fallback for any project, and a `repo-creds` credential template for every repository whose URL starts with the template's URL, again for any project. Either would let `default`, or any other project, use the deploy key. Before installing anything, and again after applying its Secrets, the bootstrap lists the Secrets in `argocd` labelled `argocd.argoproj.io/secret-type` `repository`, `repository-write`, `repo-creds` or `repo-write-creds`, and stops if:
+
+- another Secret of either repository type is for the GitOps repository (in any URL form), scoped or not;
+- a credential template's URL is a prefix of the GitOps repository URL;
+- `gitops-repo` or `gitops-repo-prod` exists but was not created by the bootstrap, is for another repository or is scoped to the wrong project;
+- after the apply, either Secret is missing.
+
+It never deletes anything: an admin removes the unexpected Secret after checking where it came from, then reruns the bootstrap. If a run stops part-way, for example after the dev Secret but before the prod one, rerun it: the check accepts the bootstrap's own Secrets, and the run applies the rest. Only each Secret's name, labels, URL and project are read; the listing goes through a pipe to the policy check and is never written to disk or printed.
 
 The bootstrap itself reads the GitOps repository through the GitHub API with your `gh` login, not with the deploy key.
 
@@ -125,8 +142,8 @@ Run with only the deploy key (`IdentitiesOnly=yes`) and strict host checking aga
 | What | Source | Applied by |
 |---|---|---|
 | 12 squad Namespaces, `squad-developer` ClusterRole, 6 dev RoleBindings | `golden-path-gitops` `platform/namespaces/` at the pinned commit (TEAMBRAVO-45) | Bootstrap |
-| AppProjects `default` and `dev` | This folder, `projects/` | Bootstrap |
-| Repository Secret | Deploy key file on the admin's machine | Bootstrap |
+| AppProjects `default`, `dev` and `prod` | This folder, `projects/` | Bootstrap |
+| Repository Secrets (one per project) | Deploy key file on the admin's machine | Bootstrap |
 | ApplicationSets | `golden-path-gitops` `argocd/applicationsets/` at the pinned commit | Bootstrap |
 | Applications | Generated by the ApplicationSets | ApplicationSet controller |
 | Deployments, Services, ServiceAccounts, Ingresses | `charts/service` with each service's `values-dev.yaml`, on `main` | Argo CD, through the `dev` project |
@@ -137,6 +154,9 @@ The AppProjects are kept in this repository, not in the GitOps repository, so a 
 |---|---|
 | `default` | Nothing: no sources, destinations or resource kinds. Any Application that falls back to it cannot sync. |
 | `dev` | `Deployment`, `Service`, `ServiceAccount` and `Ingress`, only in the six `<squad>-dev` namespaces, only from `golden-path-gitops`. No cluster-scoped resources. |
+| `prod` | The same four kinds, only in the six `<squad>-prod` namespaces, only from `golden-path-gitops`, in-cluster only. No cluster-scoped resources. |
+
+`dev` and `prod` are separate projects (TEAMBRAVO-82), so an Application in one cannot deploy into the other's namespaces, and each has its own repository Secret (section 3). No ApplicationSet creates `prod` Applications yet: the ApplicationSet policy still allows only project `dev` until production discovery is designed and approved (TEAMBRAVO-81). Prod changes go only through reviewed GitOps PRs.
 
 Namespaces and RBAC are never deployed by Argo CD: no project allows them. Only the bootstrap applies them, from the reviewed commit and after the policy check.
 
@@ -261,10 +281,10 @@ Restoring an earlier pin is safe: the bootstrap only creates and updates, the Ap
 
 - **Who can change what Argo CD may deploy:** only `golden-path` reviewers (AppProjects, values, pin and approved list) and a platform admin running the bootstrap. A GitOps PR alone can change service workloads in `<squad>-dev`, within the `dev` project's kinds, and nothing else.
 - **No reliance on GitOps branch protection or `CODEOWNERS`:** the bootstrap checks the review of every admin file itself (section 5).
-- **`default` project locked;** `dev` limited to six namespaces, four kinds, one repository and no cluster-scoped resources.
+- **`default` project locked;** `dev` and `prod` each limited to their own six namespaces, four kinds, one repository, the in-cluster destination and no cluster-scoped resources.
 - **No Namespaces or RBAC from Argo CD.** They come only from the reviewed pin, through the policy check.
 - **ApplicationSet controller:** no SCM provider or pull request generators, strict token references, and `create-update` enforced for every ApplicationSet.
-- **Deploy key:** read-only, scoped to `dev`, never printed.
+- **Deploy key:** read-only, never printed, in one Secret per project (`dev`, `prod`). No unscoped Secret or credential template may cover the GitOps repository; the bootstrap checks this before and after applying. The key is shared, so it cannot be revoked for one environment only.
 - **Argo CD access:** `ClusterIP` only, local admin through port-forward, no anonymous access, no web terminal.
 
 ### Why there is no root Application
@@ -282,6 +302,8 @@ With the bootstrap, a merged GitOps change to these folders does nothing until a
 - Sync impersonation (`application.sync.impersonation.enabled`, enforced) so the `dev` project deploys with a namespaced service account instead of the controller's cluster-wide one.
 - `CODEOWNERS` and branch protection on `golden-path-gitops` for `argocd/` and `platform/`, as defence in depth (the bootstrap does not depend on them).
 - Admission control for Service `externalIPs` (CVE-2020-8554) and quotas (TEAMBRAVO-46) before squad access entries exist.
+- Production Applications: discovery or promotion for the `prod` project (TEAMBRAVO-81). Until then the ApplicationSet policy allows only `dev`.
+- Separate deploy keys for dev and prod, if independent revocation is required.
 - Found in live testing:
   - The shared chart sets no `securityContext`, so hello-web runs as root. It is admitted under `baseline` but warned about under `restricted`. Safe defaults in `charts/service` also need an unprivileged image.
   - Squad namespaces have no NetworkPolicies, ResourceQuotas or LimitRanges.
@@ -398,7 +420,8 @@ The time to detect a change depends on polling: 120 s, plus up to 60 s of jitter
 | Item | Status |
 |---|---|
 | Read-only deploy key | Done; rechecked live |
-| Helm values, bootstrap and policy check | Done; 298 offline tests (policy 115, mocked bootstrap 130, render 53), `helm lint`, `bash -n`, ShellCheck |
+| Helm values, bootstrap and policy check | Done; 554 offline tests in [`tests/argocd/`](../../tests/argocd/README.md), `helm lint`, `bash -n`, ShellCheck |
+| `prod` AppProject and project-scoped prod repository Secret (TEAMBRAVO-82) | Implemented and tested offline; live acceptance tests pending |
 | GitOps PRs #1 (chart), #2 (namespaces and RBAC), #3 (dev ApplicationSet) | Merged |
 | `gitops-revision` and `gitops-admin-manifests` | Pinned to `2451460`, the merge commit of gitops PR #3 |
 | EKS cluster, Argo CD install, repository connection | Done (live validation above) |

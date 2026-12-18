@@ -1,0 +1,27 @@
+# Squad services in prod, rendered from the shared chart in golden-path-gitops.
+# Same shape as dev, but only the six agreed <squad>-prod namespaces. Dev and
+# prod are separate projects, so an Application in one cannot deploy into the
+# other. Only the kinds the shared chart creates, and nothing cluster-scoped.
+# Prod changes only through reviewed GitOps PRs (TEAMBRAVO-82).
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: prod
+  namespace: argocd
+spec:
+  description: Squad services in the six <squad>-prod namespaces
+  sourceRepos:
+    - git@github.com:golden-path-teambravo/golden-path-gitops.git
+  destinations:
+    - { server: https://kubernetes.default.svc, namespace: links-prod }
+    - { server: https://kubernetes.default.svc, namespace: analytics-prod }
+    - { server: https://kubernetes.default.svc, namespace: accounts-prod }
+    - { server: https://kubernetes.default.svc, namespace: growth-prod }
+    - { server: https://kubernetes.default.svc, namespace: integrations-prod }
+    - { server: https://kubernetes.default.svc, namespace: mobile-prod }
+  clusterResourceWhitelist: []
+  namespaceResourceWhitelist:
+    - { group: apps, kind: Deployment }
+    - { group: "", kind: Service }
+    - { group: "", kind: ServiceAccount }
+    - { group: networking.k8s.io, kind: Ingress }
