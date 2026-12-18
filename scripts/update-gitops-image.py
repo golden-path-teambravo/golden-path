@@ -24,7 +24,7 @@ def get_field(mapping, name):
     return matches[0]
 
 
-def update_image(gitops_dir, team, service, digest):
+def update_image(gitops_dir, team, service, digest, repository):
     for name in (team, service):
         if not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", name):
             raise ValueError("Invalid team or service name")
@@ -38,10 +38,11 @@ def update_image(gitops_dir, team, service, digest):
     if not path.is_file() or path.resolve() != path:
         raise ValueError("Expected service values file not found")
 
-    repository = (
-        "264724983119.dkr.ecr.eu-west-2.amazonaws.com/"
-        f"linkly/{service}"
-    )
+    if not re.fullmatch(
+        r"[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/[a-z0-9][a-z0-9._/-]*",
+        repository,
+    ) or repository.rsplit("/", 1)[-1] != service:
+        raise ValueError("Invalid published ECR repository")
 
     original = path.read_bytes().decode("utf-8")
     values = yaml.safe_load(original)
@@ -84,6 +85,7 @@ if __name__ == "__main__":
     parser.add_argument("--team", required=True)
     parser.add_argument("--service", required=True)
     parser.add_argument("--digest", required=True)
+    parser.add_argument("--repository", required=True)
     args = parser.parse_args()
 
     try:
@@ -92,6 +94,7 @@ if __name__ == "__main__":
             args.team,
             args.service,
             args.digest,
+            args.repository,
         )
     except (ValueError, OSError, yaml.YAMLError) as error:
         parser.exit(1, f"Error: {error}\n")

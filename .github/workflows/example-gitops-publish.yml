@@ -30,3 +30,4 @@ jobs:
       team: links
       service_name: test-service
       image_digest: ${{ needs.publish.outputs.image_digest }}
+      image_repository: ${{ needs.publish.outputs.image_repository }}

@@ -64,6 +64,7 @@ class TestGitOpsImageUpdater(unittest.TestCase):
                 "--team", team,
                 "--service", service,
                 "--digest", digest,
+                "--repository", REPOSITORY,
             ],
             capture_output=True,
             text=True,

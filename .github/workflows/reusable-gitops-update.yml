@@ -13,6 +13,11 @@ on:
         required: true
         type: string
 
+      image_repository:
+        description: "Published ECR repository URI"
+        required: true
+        type: string
+
       image_digest:
         description: "Published ECR image digest"
         required: true
@@ -43,6 +48,7 @@ jobs:
       TEAM: ${{ inputs.team }}
       SERVICE_NAME: ${{ inputs.service_name }}
       IMAGE_DIGEST: ${{ inputs.image_digest }}
+      IMAGE_REPOSITORY: ${{ inputs.image_repository }}
       GITOPS_REPO: golden-path-teambravo/golden-path-gitops
 
     steps:
@@ -120,6 +126,7 @@ jobs:
             --gitops-dir "$EXPECTED_DIR" \
             --team "$TEAM" \
             --service "$SERVICE_NAME" \
+            --repository "$IMAGE_REPOSITORY" \
             --digest "$IMAGE_DIGEST"
 
           # Reuse the same service branch on subsequent runs.
@@ -134,6 +141,7 @@ jobs:
             --gitops-dir . \
             --team "$TEAM" \
             --service "$SERVICE_NAME" \
+            --repository "$IMAGE_REPOSITORY" \
             --digest "$IMAGE_DIGEST"
 
           # Ensure the proposed change matches the intended digest update.
