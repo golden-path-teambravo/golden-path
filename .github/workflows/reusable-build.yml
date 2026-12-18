@@ -24,6 +24,10 @@ on:
         description: "Artifact ID of the accepted image"
         value: ${{ jobs.build.outputs.image_artifact_id }}
 
+      sbom_artifact_id:
+        description: "Artifact ID of the generated SBOM"
+        value: ${{ jobs.build.outputs.sbom_artifact_id }}
+
 permissions:
   contents: read
 
@@ -34,6 +38,7 @@ jobs:
 
     outputs:
       image_artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      sbom_artifact_id: ${{ steps.upload-sbom.outputs.artifact-id }}
 
     steps:
       - name: Checkout repository
@@ -81,9 +86,10 @@ jobs:
             linkly-service:ci
 
       - name: Upload SBOM
+        id: upload-sbom
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: image-sbom
+          name: image-sbom-${{ github.run_attempt }}
           path: sbom.cdx.json
           if-no-files-found: error
 
