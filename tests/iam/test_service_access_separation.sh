@@ -19,8 +19,21 @@ SVC_BOUNDARY="arn:aws:iam::${ACCOUNT}:policy/${PREFIX}-svc-boundary"
 failures=0
 
 report() {
-  local expected="$1" description="$2" decision="$3" result="denied"
-  [[ "$decision" == "allowed" ]] && result="allowed"
+  local expected="$1" description="$2" decision="$3" result
+
+  case "$decision" in
+    allowed)
+      result="allowed"
+      ;;
+    implicitDeny | explicitDeny)
+      result="denied"
+      ;;
+    *)
+      echo "FAIL  $description: unexpected result from AWS: '${decision:-empty}'"
+      failures=$((failures + 1))
+      return
+      ;;
+  esac
 
   if [[ "$result" == "$expected" ]]; then
     echo "PASS  $description ($decision)"
@@ -37,6 +50,7 @@ check() {
   local decision
   decision=$(aws iam simulate-principal-policy \
     --policy-source-arn "$role" --action-names "$action" --resource-arns "$resource" \
+    --context-entries "ContextKeyName=aws:RequestedRegion,ContextKeyValues=${REGION},ContextKeyType=string" \
     --query 'EvaluationResults[0].EvalDecision' --output text)
 
   report "$expected" "$description" "$decision"
