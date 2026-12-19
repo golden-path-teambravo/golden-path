@@ -67,7 +67,7 @@ jobs:
         with:
           version: v0.77.0
 
-      - name: Scan Docker Image
+      - name: Scan Docker Image for Critical Vulnerabilities
         run: |
           trivy image \
             --image-src docker \
