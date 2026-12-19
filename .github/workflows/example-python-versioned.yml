@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   build:
-    uses: golden-path-teambravo/golden-path/.github/workflows/reusable-build.yml@workflows-v0.1.1-rc.1
+    uses: golden-path-teambravo/golden-path/.github/workflows/reusable-build.yml@workflows-v0.1.0
     with:
       test_command: python3 -m unittest discover -s examples/python
       dockerfile_path: examples/python/Dockerfile
