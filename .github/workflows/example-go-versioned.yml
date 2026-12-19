@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   build:
-    uses: golden-path-teambravo/golden-path/.github/workflows/reusable-build.yml@workflows-v0.1.0
+    uses: golden-path-teambravo/golden-path/.github/workflows/reusable-build.yml@workflows-v0.1.1-rc.1
     with:
       test_command: cd examples/go && go test ./...
       dockerfile_path: examples/go/Dockerfile
