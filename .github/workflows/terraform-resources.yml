@@ -94,14 +94,15 @@ jobs:
       - name: Terraform Init
         run: terraform init -lockfile=readonly -input=false
 
-      # A failed plan stops the workflow; output stays out of the logs.
+        # A failed plan stops the workflow and shows only the error messages, never the plan itself.
       - name: Terraform Plan
         run: |
           if ! terraform plan -no-color -input=false \
             -lock-timeout=5m \
             -out="$RUNNER_TEMP/resources.tfplan" \
             > "$RUNNER_TEMP/plan.log" 2>&1; then
-            echo "::error::Terraform plan failed. Investigate securely."
+            echo "::error::Terraform plan failed. Error messages are below; the full plan stays out of the logs."
+            grep -A 10 '^Error:' "$RUNNER_TEMP/plan.log" || echo "No error message found in the plan output."
             exit 1
           fi
 
