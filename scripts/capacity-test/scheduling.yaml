@@ -1,0 +1,536 @@
+# Development application workloads
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: synthetic-dev-apps
+  namespace: capacity-test
+spec:
+  replicas: 8
+  selector:
+    matchLabels:
+      app: synthetic-dev-apps
+  template:
+    metadata:
+      labels:
+        app: synthetic-dev-apps
+        team: platform
+        service: eks-capacity-test
+        environment: dev
+        cost-centre: platform
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: pause
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+---
+# Production application workloads
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: synthetic-prod-apps
+  namespace: capacity-test
+spec:
+  replicas: 16
+  selector:
+    matchLabels:
+      app: synthetic-prod-apps
+  template:
+    metadata:
+      labels:
+        app: synthetic-prod-apps
+        team: platform
+        service: eks-capacity-test
+        environment: prod
+        cost-centre: platform
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: pause
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+---
+# Argo CD Application Controller
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: synthetic-argocd-controller
+  namespace: capacity-test
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: synthetic-argocd-controller
+  template:
+    metadata:
+      labels:
+        app: synthetic-argocd-controller
+        team: platform
+        service: eks-capacity-test
+        environment: shared
+        cost-centre: platform
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: pause
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 512Mi
+---
+# Argo CD Repository Server
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: synthetic-argocd-repo-server
+  namespace: capacity-test
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: synthetic-argocd-repo-server
+  template:
+    metadata:
+      labels:
+        app: synthetic-argocd-repo-server
+        team: platform
+        service: eks-capacity-test
+        environment: shared
+        cost-centre: platform
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: pause
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+---
+# Argo CD API Server
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: synthetic-argocd-server
+  namespace: capacity-test
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: synthetic-argocd-server
+  template:
+    metadata:
+      labels:
+        app: synthetic-argocd-server
+        team: platform
+        service: eks-capacity-test
+        environment: shared
+        cost-centre: platform
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: pause
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 256Mi
+---
+# Argo CD ApplicationSet Controller
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: synthetic-argocd-applicationset
+  namespace: capacity-test
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: synthetic-argocd-applicationset
+  template:
+    metadata:
+      labels:
+        app: synthetic-argocd-applicationset
+        team: platform
+        service: eks-capacity-test
+        environment: shared
+        cost-centre: platform
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: pause
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              memory: 128Mi
+---
+# Argo CD Redis
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: synthetic-argocd-redis
+  namespace: capacity-test
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: synthetic-argocd-redis
+  template:
+    metadata:
+      labels:
+        app: synthetic-argocd-redis
+        team: platform
+        service: eks-capacity-test
+        environment: shared
+        cost-centre: platform
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: pause
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              memory: 128Mi
+---
+# Traefik ingress controller
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: synthetic-traefik
+  namespace: capacity-test
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: synthetic-traefik
+  template:
+    metadata:
+      labels:
+        app: synthetic-traefik
+        team: platform
+        service: eks-capacity-test
+        environment: shared
+        cost-centre: platform
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: pause
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+---
+# cert-manager controller
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: synthetic-cert-manager
+  namespace: capacity-test
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: synthetic-cert-manager
+  template:
+    metadata:
+      labels:
+        app: synthetic-cert-manager
+        team: platform
+        service: eks-capacity-test
+        environment: shared
+        cost-centre: platform
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: pause
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+---
+# cert-manager CA injector
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: synthetic-cert-manager-cainjector
+  namespace: capacity-test
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: synthetic-cert-manager-cainjector
+  template:
+    metadata:
+      labels:
+        app: synthetic-cert-manager-cainjector
+        team: platform
+        service: eks-capacity-test
+        environment: shared
+        cost-centre: platform
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: pause
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+---
+# cert-manager webhook
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: synthetic-cert-manager-webhook
+  namespace: capacity-test
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: synthetic-cert-manager-webhook
+  template:
+    metadata:
+      labels:
+        app: synthetic-cert-manager-webhook
+        team: platform
+        service: eks-capacity-test
+        environment: shared
+        cost-centre: platform
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: pause
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+---
+# ExternalDNS controller
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: synthetic-external-dns
+  namespace: capacity-test
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: synthetic-external-dns
+  template:
+    metadata:
+      labels:
+        app: synthetic-external-dns
+        team: platform
+        service: eks-capacity-test
+        environment: shared
+        cost-centre: platform
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: pause
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+---
+# Prometheus
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: synthetic-prometheus
+  namespace: capacity-test
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: synthetic-prometheus
+  template:
+    metadata:
+      labels:
+        app: synthetic-prometheus
+        team: platform
+        service: eks-capacity-test
+        environment: shared
+        cost-centre: platform
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: pause
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests:
+              cpu: 300m
+              memory: 768Mi
+---
+# Alertmanager
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: synthetic-alertmanager
+  namespace: capacity-test
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: synthetic-alertmanager
+  template:
+    metadata:
+      labels:
+        app: synthetic-alertmanager
+        team: platform
+        service: eks-capacity-test
+        environment: shared
+        cost-centre: platform
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: pause
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+---
+# Grafana including sidecar resource allocation
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: synthetic-grafana
+  namespace: capacity-test
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: synthetic-grafana
+  template:
+    metadata:
+      labels:
+        app: synthetic-grafana
+        team: platform
+        service: eks-capacity-test
+        environment: shared
+        cost-centre: platform
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: pause
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests:
+              cpu: 150m
+              memory: 384Mi
+---
+# Prometheus Operator
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: synthetic-prometheus-operator
+  namespace: capacity-test
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: synthetic-prometheus-operator
+  template:
+    metadata:
+      labels:
+        app: synthetic-prometheus-operator
+        team: platform
+        service: eks-capacity-test
+        environment: shared
+        cost-centre: platform
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: pause
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+---
+# kube-state-metrics
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: synthetic-kube-state-metrics
+  namespace: capacity-test
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: synthetic-kube-state-metrics
+  template:
+    metadata:
+      labels:
+        app: synthetic-kube-state-metrics
+        team: platform
+        service: eks-capacity-test
+        environment: shared
+        cost-centre: platform
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: pause
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+---
+# Node Exporter
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: synthetic-node-exporter
+  namespace: capacity-test
+spec:
+  selector:
+    matchLabels:
+      app: synthetic-node-exporter
+  template:
+    metadata:
+      labels:
+        app: synthetic-node-exporter
+        team: platform
+        service: eks-capacity-test
+        environment: shared
+        cost-centre: platform
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: pause
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi

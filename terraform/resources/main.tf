@@ -1,3 +1,4 @@
+# Service resource requests, planned on the PR and applied after approval by terraform-resources.yml.
 
 data "aws_caller_identity" "current" {}
 

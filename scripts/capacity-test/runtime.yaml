@@ -1,0 +1,79 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: capacity-runtime
+  namespace: capacity-test
+spec:
+  parallelism: 3
+  completions: 3
+  backoffLimit: 0
+  activeDeadlineSeconds: 600
+  template:
+    metadata:
+      labels:
+        app: capacity-runtime
+        team: platform
+        service: eks-capacity-test
+        environment: shared
+        cost-centre: platform
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: capacity-runtime
+              topologyKey: kubernetes.io/hostname
+
+      containers:
+        - name: workload
+          image: python:3.13-slim
+
+          env:
+            - name: MEMORY_MIB
+              value: "512"
+            - name: DURATION_SECONDS
+              value: "300"
+
+          resources:
+            requests:
+              cpu: 200m
+              memory: 576Mi
+            limits:
+              cpu: 200m
+              memory: 640Mi
+
+          command:
+            - python
+            - -u
+            - -c
+
+          args:
+            - |
+              import os
+              import time
+
+              memory_mib = int(os.environ["MEMORY_MIB"])
+              duration = int(os.environ["DURATION_SECONDS"])
+              memory_bytes = memory_mib * 1024 * 1024
+
+              print(f"Allocating {memory_mib} MiB of memory")
+
+              data = bytearray(memory_bytes)
+
+              for offset in range(0, memory_bytes, 4096):
+                  data[offset] = 1
+
+              print(f"Starting CPU workload for {duration} seconds")
+
+              deadline = time.monotonic() + duration
+              counter = 0
+
+              while time.monotonic() < deadline:
+                  counter += 1
+
+              print(f"Completed {counter} iterations")
+              print("Runtime test completed")

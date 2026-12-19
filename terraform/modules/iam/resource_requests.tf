@@ -97,6 +97,37 @@ data "aws_iam_policy_document" "resources_plan_permissions" {
       "arn:aws:s3:::${var.project_name}-*"
     ]
   }
+
+  # Read service roles and Pod Identity associations so plans can see what exists
+  statement {
+    sid    = "ReadServiceRoles"
+    effect = "Allow"
+
+    actions = [
+      "iam:GetRole",
+      "iam:GetRolePolicy",
+      "iam:ListRolePolicies",
+      "iam:ListAttachedRolePolicies",
+      "iam:ListInstanceProfilesForRole"
+    ]
+
+    resources = ["arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/${var.project_name}-svc-*"]
+  }
+
+  statement {
+    sid    = "ReadPodIdentityAssociations"
+    effect = "Allow"
+
+    actions = [
+      "eks:DescribePodIdentityAssociation",
+      "eks:ListPodIdentityAssociations"
+    ]
+
+    resources = [
+      "arn:aws:eks:${var.aws_region}:${data.aws_caller_identity.current.account_id}:cluster/${var.project_name}-eks",
+      "arn:aws:eks:${var.aws_region}:${data.aws_caller_identity.current.account_id}:podidentityassociation/${var.project_name}-eks/*"
+    ]
+  }
 }
 
 # Resource request apply permissions: everything the plan key can do,
@@ -145,6 +176,70 @@ data "aws_iam_policy_document" "resources_apply_permissions" {
       "arn:aws:s3:::${var.project_name}-*"
     ]
   }
+
+  # Create service roles only named linkly-svc-* and only with the service boundary attached
+  statement {
+    sid       = "CreateServiceRoles"
+    effect    = "Allow"
+    actions   = ["iam:CreateRole"]
+    resources = ["arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/${var.project_name}-svc-*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "iam:PermissionsBoundary"
+      values   = [aws_iam_policy.service_boundary.arn]
+    }
+  }
+
+  # Manage existing service roles and their inline permissions
+  statement {
+    sid    = "ManageServiceRoles"
+    effect = "Allow"
+
+    actions = [
+      "iam:DeleteRole",
+      "iam:PutRolePolicy",
+      "iam:DeleteRolePolicy",
+      "iam:UpdateAssumeRolePolicy",
+      "iam:TagRole",
+      "iam:UntagRole"
+    ]
+
+    resources = ["arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/${var.project_name}-svc-*"]
+  }
+
+  # Hand service roles to EKS Pod Identity only
+  statement {
+    sid       = "PassServiceRoles"
+    effect    = "Allow"
+    actions   = ["iam:PassRole"]
+    resources = ["arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/${var.project_name}-svc-*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "iam:PassedToService"
+      values   = ["pods.eks.amazonaws.com"]
+    }
+  }
+
+  # Link service roles to service accounts in the project cluster
+  statement {
+    sid    = "ManagePodIdentityAssociations"
+    effect = "Allow"
+
+    actions = [
+      "eks:CreatePodIdentityAssociation",
+      "eks:UpdatePodIdentityAssociation",
+      "eks:DeletePodIdentityAssociation",
+      "eks:TagResource",
+      "eks:UntagResource"
+    ]
+
+    resources = [
+      "arn:aws:eks:${var.aws_region}:${data.aws_caller_identity.current.account_id}:cluster/${var.project_name}-eks",
+      "arn:aws:eks:${var.aws_region}:${data.aws_caller_identity.current.account_id}:podidentityassociation/${var.project_name}-eks/*"
+    ]
+  }
 }
 
 # Permissions boundary for both resource request roles: the most they can ever do
@@ -153,12 +248,55 @@ data "aws_iam_policy_document" "resources_boundary" {
     data.aws_iam_policy_document.resources_apply_permissions.json
   ]
 
-  # No IAM changes at all, so the roles can never give themselves more access
+  # No IAM at all except on service roles named linkly-svc-*
   statement {
-    sid       = "DenyIAM"
+    sid           = "DenyIAMOutsideServiceRoles"
+    effect        = "Deny"
+    actions       = ["iam:*"]
+    not_resources = ["arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/${var.project_name}-svc-*"]
+  }
+
+  # Every service role must be created with the service boundary attached
+  statement {
+    sid       = "DenyServiceRolesWithoutBoundary"
     effect    = "Deny"
-    actions   = ["iam:*"]
+    actions   = ["iam:CreateRole"]
     resources = ["*"]
+
+    condition {
+      test     = "StringNotEquals"
+      variable = "iam:PermissionsBoundary"
+      values   = [aws_iam_policy.service_boundary.arn]
+    }
+  }
+
+  # Never remove or replace a boundary, and never attach managed policies
+  statement {
+    sid    = "DenyBoundaryAndManagedPolicyChanges"
+    effect = "Deny"
+
+    actions = [
+      "iam:PutRolePermissionsBoundary",
+      "iam:DeleteRolePermissionsBoundary",
+      "iam:AttachRolePolicy",
+      "iam:DetachRolePolicy"
+    ]
+
+    resources = ["*"]
+  }
+
+  # Roles may only ever be handed to EKS Pod Identity
+  statement {
+    sid       = "DenyPassRoleOutsidePodIdentity"
+    effect    = "Deny"
+    actions   = ["iam:PassRole"]
+    resources = ["*"]
+
+    condition {
+      test     = "StringNotEquals"
+      variable = "iam:PassedToService"
+      values   = ["pods.eks.amazonaws.com"]
+    }
   }
 
   # The state bucket matches the project prefix: never change its settings or delete it
