@@ -1,0 +1,21 @@
+name: Go Example (Versioned)
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "examples/go/**"
+      - ".github/workflows/example-go-versioned.yml"
+
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: golden-path-teambravo/golden-path/.github/workflows/reusable-build.yml@workflows-v0.1.0
+    with:
+      test_command: cd examples/go && go test ./...
+      dockerfile_path: examples/go/Dockerfile
