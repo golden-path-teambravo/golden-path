@@ -154,6 +154,11 @@ commit_lock "wrong order"
 run
 expect "Traefik listed before the controller: refused" failed_with "must list aws-load-balancer-controller, then traefik"
 reset_lock
+sed -i 's/$/\r/' "${REPO}/kubernetes/platform/charts.lock"
+commit_lock "CRLF line endings, as in a Windows checkout"
+run
+expect "charts.lock with CRLF line endings still works" test "$RC" -eq 0
+reset_lock
 run
 expect "(control) fixture restored" test "$RC" -eq 0
 

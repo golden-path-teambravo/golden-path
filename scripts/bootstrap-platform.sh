@@ -63,6 +63,7 @@ export KUBECONFIG="${WORK}/kubeconfig"
 declare -a RELEASES=()
 declare -A NAMESPACE_OF CHART_OF VERSION_OF REPO_OF SHA_OF FILE_OF
 while read -r release namespace chart version repo sha; do
+  sha="${sha%$'\r'}" # a Windows checkout (core.autocrlf) has CRLF line endings
   [[ -z "$release" || "$release" == \#* ]] && continue
   [[ -n "$sha" && "$sha" =~ ^[0-9a-f]{64}$ ]] || fail "charts.lock: bad entry for ${release}"
   [[ "$repo" == https://* ]] || fail "charts.lock: ${release} repository must use https"
