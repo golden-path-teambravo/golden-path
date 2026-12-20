@@ -8,6 +8,7 @@ on:
       - "terraform/resources/**"
       - "terraform/modules/queue/**"
       - "terraform/modules/bucket/**"
+      - "terraform/modules/service-access/**"
       - ".github/workflows/terraform-resources.yml"
     types:
       - opened
@@ -22,6 +23,7 @@ on:
       - "terraform/resources/**"
       - "terraform/modules/queue/**"
       - "terraform/modules/bucket/**"
+      - "terraform/modules/service-access/**"
       - ".github/workflows/terraform-resources.yml"
 
   # Recovery: plan and apply the latest main if an apply stopped because main moved on.
