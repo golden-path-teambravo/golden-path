@@ -111,21 +111,39 @@ jobs:
         run: |
           set -euo pipefail
 
-          PROTECTION=$(gh api "repos/${GITOPS_REPO}/branches/main")
+          REQUIRED_CHECK="Independent promotion approval"
 
-          if ! jq -e '
-            .protected == true and
-            (
-              [
-                .protection.required_status_checks.contexts[]?,
-                .protection.required_status_checks.checks[]?.context
-              ] |
-              index("Independent promotion approval") != null
-            )
-          ' <<< "$PROTECTION" >/dev/null; then
-            echo "::error::Independent promotion approval must be required on GitOps main"
+          # Check classic branch protection.
+          if PROTECTION=$(gh api "repos/${GITOPS_REPO}/branches/main") &&
+            jq -e --arg check "$REQUIRED_CHECK" '
+              .protected == true and
+              (
+                [
+                  .protection.required_status_checks.contexts[]?,
+                  .protection.required_status_checks.checks[]?.context
+                ] |
+                index($check) != null
+              )
+            ' <<< "$PROTECTION" >/dev/null; then
+            echo "Required approval check verified using classic branch protection"
+            exit 0
+          fi
+
+          # Check active rulesets applicable to GitOps main.
+          if ! RULE_CONTEXTS=$(gh api --paginate \
+            "repos/${GITOPS_REPO}/rules/branches/main?per_page=100" \
+            --jq '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[]?.context'); then
+            echo "::error::Unable to verify GitOps branch rulesets"
             exit 1
           fi
+
+          if grep -Fxq -- "$REQUIRED_CHECK" <<< "$RULE_CONTEXTS"; then
+            echo "Required approval check verified using an active ruleset"
+            exit 0
+          fi
+
+          echo "::error::Independent promotion approval must be required on GitOps main"
+          exit 1
 
       - name: Create Promotion Pull Request
         working-directory: gitops
