@@ -1,0 +1,33 @@
+name: Example GitOps Publishing
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    permissions:
+      contents: read
+      id-token: write
+
+    uses: ./.github/workflows/reusable-publish.yml
+    with:
+      service_name: test-service
+      test_command: python3 -m unittest discover -s examples/python
+      dockerfile_path: examples/python/Dockerfile
+
+  gitops:
+    needs: publish
+
+    permissions:
+      contents: read
+      actions: read
+
+    uses: ./.github/workflows/reusable-gitops-update.yml
+    with:
+      team: links
+      service_name: test-service
+      image_digest: ${{ needs.publish.outputs.image_digest }}
+      image_repository: ${{ needs.publish.outputs.image_repository }}

@@ -23,6 +23,10 @@ on:
         description: "Digest of the published image"
         value: ${{ jobs.publish.outputs.image_digest }}
 
+      image_repository:
+        description: "Repository URI of the published image"
+        value: ${{ jobs.publish.outputs.image_repository }}
+
 permissions: {}
 
 jobs:
@@ -50,6 +54,7 @@ jobs:
 
     outputs:
       image_digest: ${{ steps.publish.outputs.image_digest }}
+      image_repository: ${{ steps.publish.outputs.image_repository }}
 
     env:
       AWS_REGION: eu-west-2
@@ -139,6 +144,7 @@ jobs:
           [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
 
           echo "image_digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "image_repository=${REGISTRY}/${REPOSITORY}" >> "$GITHUB_OUTPUT"
           echo "Published image digest: $DIGEST"
 
       - name: Associate SBOM with Published Image
