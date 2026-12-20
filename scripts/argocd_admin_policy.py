@@ -350,6 +350,73 @@ def check_source(src, where):
              f"{where}: value file {vf!r} must come from services/ in the GitOps repository")
 
 
+def check_prod_applicationset(o, where):
+    """Accept only the reviewed manual-sync production ApplicationSet."""
+    expected = {
+        "goTemplate": True,
+        "goTemplateOptions": ["missingkey=error"],
+        "generators": [{
+            "git": {
+                "repoURL": GITOPS_URL,
+                "revision": "main",
+                "files": [
+                    {"path": f"services/{squad}/*/values-prod.yaml"}
+                    for squad in (
+                        "links", "analytics", "accounts", "growth",
+                        "integrations", "mobile"
+                    )
+                ],
+            },
+        }],
+        "syncPolicy": {
+            "applicationsSync": "create-update",
+            "preserveResourcesOnDeletion": True,
+        },
+        "template": {
+            "metadata": {
+                "name": "{{ index .path.segments 1 }}-{{ .path.basename }}-prod",
+                "labels": {
+                    "team": "{{ index .path.segments 1 }}",
+                    "environment": "prod",
+                },
+            },
+            "spec": {
+                "project": "prod",
+                "sources": [
+                    {
+                        "repoURL": GITOPS_URL,
+                        "targetRevision": "main",
+                        "path": "charts/service",
+                        "helm": {
+                            "releaseName": "{{ .path.basename }}",
+                            "valueFiles": [
+                                "$values/{{ .path.path }}/values-prod.yaml"
+                            ],
+                        },
+                    },
+                    {
+                        "repoURL": GITOPS_URL,
+                        "targetRevision": "main",
+                        "ref": "values",
+                    },
+                ],
+                "destination": {
+                    "server": IN_CLUSTER,
+                    "namespace": "{{ index .path.segments 1 }}-prod",
+                },
+                "syncPolicy": {
+                    "syncOptions": [
+                        "CreateNamespace=false",
+                        "FailOnSharedResource=true",
+                    ],
+                },
+            },
+        },
+    }
+    need(o.get("spec") == expected,
+         f"{where}: production ApplicationSet differs from the approved manual-sync configuration")
+
+
 def check_applicationset(o, rev):
     md = o["metadata"]
     name = md.get("name")
@@ -358,6 +425,10 @@ def check_applicationset(o, rev):
     need(md.get("namespace") == "argocd", f"{where}: must be in namespace argocd")
     need(not md.get("finalizers"), f"{where}: finalizers are not allowed")
     only_keys(o, {"apiVersion", "kind", "metadata", "spec"}, where)
+    if name == "prod-services":
+        check_prod_applicationset(o, where)
+        stamp(o, rev)
+        return
     spec = o.get("spec") or {}
     only_keys(spec, {"goTemplate", "goTemplateOptions", "generators", "template", "syncPolicy"}, f"{where}.spec")
     need(spec.get("goTemplate") is True and "missingkey=error" in (spec.get("goTemplateOptions") or []),

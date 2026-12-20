@@ -78,6 +78,27 @@ expect("dev-services ApplicationSet", True, check("applicationsets", [APPSET]))
 out = json.load(open(os.path.join(TMP, "out.json")))
 expect("ApplicationSet output stamped", True,
        (0 if out["items"][0]["metadata"]["annotations"]["platform.linkly.internal/gitops-revision"] == REV else 1, ""))
+PROD_APPSET = load(os.path.join(GITOPS, "argocd/applicationsets/prod-services.yaml"))
+expect("dev and prod ApplicationSets", True,
+       check("applicationsets", [APPSET, PROD_APPSET]))
+
+for description, mutate in [
+    ("automatic prod sync", lambda s: s["template"]["spec"]["syncPolicy"].update(
+        {"automated": {"prune": False, "selfHeal": True}})),
+    ("wrong project", lambda s: s["template"]["spec"].update({"project": "dev"})),
+    ("wrong namespace", lambda s: s["template"]["spec"]["destination"].update(
+        {"namespace": "links-dev"})),
+    ("unapproved service path", lambda s: s["generators"][0]["git"]["files"].append(
+        {"path": "services/*/*/values-prod.yaml"})),
+    ("namespace creation", lambda s: s["template"]["spec"]["syncPolicy"]["syncOptions"].append(
+        "CreateNamespace=true")),
+    ("missing shared-resource protection", lambda s: s["template"]["spec"]["syncPolicy"]["syncOptions"].remove(
+        "FailOnSharedResource=true")),
+]:
+    modified = copy.deepcopy(PROD_APPSET)
+    mutate(modified[0]["spec"])
+    expect(f"prod: {description}", False, check("applicationsets", [modified]))
+
 expect("default, dev and prod AppProjects", True, check("projects", PROJ, "-"))
 proj_out = json.load(open(os.path.join(TMP, "out.json")))
 expect("projects output has exactly default, dev and prod", True,
