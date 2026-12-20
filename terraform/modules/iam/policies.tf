@@ -297,11 +297,12 @@ data "aws_iam_policy_document" "terraform_apply_permissions" {
     effect  = "Allow"
     actions = ["iam:PassRole"]
 
-    resources = [
+    # The ExternalDNS role exists only once the project zone does.
+    resources = concat([
       aws_iam_role.worker.arn,
       aws_iam_role.sqs_monitoring.arn,
       aws_iam_role.load_balancer_controller.arn
-    ]
+    ], aws_iam_role.external_dns[*].arn)
 
     condition {
       test     = "StringEquals"

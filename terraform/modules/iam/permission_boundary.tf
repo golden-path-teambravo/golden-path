@@ -298,11 +298,12 @@ data "aws_iam_policy_document" "foundation_boundary" {
     effect  = "Allow"
     actions = ["iam:PassRole"]
 
-    resources = [
+    # The ExternalDNS role exists only once the project zone does.
+    resources = concat([
       aws_iam_role.worker.arn,
       aws_iam_role.sqs_monitoring.arn,
       aws_iam_role.load_balancer_controller.arn
-    ]
+    ], aws_iam_role.external_dns[*].arn)
 
     condition {
       test     = "StringEquals"
@@ -386,14 +387,14 @@ data "aws_iam_policy_document" "foundation_boundary" {
     effect  = "Deny"
     actions = ["iam:PassRole"]
 
-    not_resources = [
+    not_resources = concat([
       aws_iam_role.eks_cluster.arn,
       aws_iam_role.eks_node.arn,
       aws_iam_role.vpc_cni.arn,
       aws_iam_role.worker.arn,
       aws_iam_role.sqs_monitoring.arn,
       aws_iam_role.load_balancer_controller.arn
-    ]
+    ], aws_iam_role.external_dns[*].arn)
   }
 }
 locals {
