@@ -23,8 +23,9 @@ The AWS Load Balancer Controller creates and deletes the NLB for the `traefik/tr
 |---|---|---|---|---|
 | `aws-load-balancer-controller` | `aws-load-balancer-controller` | `aws-load-balancer-controller` 3.7.1 (`https://aws.github.io/eks-charts`) | v3.7.1 | [values](aws-load-balancer-controller/values.yaml) |
 | `traefik` | `traefik` | `traefik` 43.3.1 (`https://traefik.github.io/charts`) | v3.8.2 | [values](traefik/values.yaml) |
+| `cert-manager` | `cert-manager` | `cert-manager` v1.21.4 (`https://charts.jetstack.io`) | v1.21.4 | [values](cert-manager/values.yaml) |
 
-[`namespaces.yaml`](namespaces.yaml) creates both namespaces with Pod Security `restricted` (enforce, audit and warn). Argo CD does not manage these releases and gets no extra permissions.
+[`namespaces.yaml`](namespaces.yaml) creates the three namespaces with Pod Security `restricted` (enforce, audit and warn). Argo CD does not manage these releases and gets no extra permissions.
 
 AWS side (Terraform):
 
@@ -57,7 +58,7 @@ AWS side (Terraform):
      "$(brew --prefix bash)/bin/bash" scripts/bootstrap-platform.sh
    ```
 
-   The script refuses to run if `kubernetes/platform/` or the script has uncommitted changes. It downloads both charts and checks their SHA-256 before contacting AWS. It then checks the account, that the cluster is `ACTIVE` and that the controller's Pod Identity association exists, and installs into a private kubeconfig. It installs in order: namespaces, the controller, then Traefik. Finally it waits for the NLB address. It deletes nothing and can be run again.
+   The script refuses to run if `kubernetes/platform/` or the script has uncommitted changes. It downloads every chart and checks its SHA-256 before contacting AWS. It then checks the account, that the cluster is `ACTIVE` and that the controller's Pod Identity association exists, and installs into a private kubeconfig. It installs in order: namespaces, the controller, Traefik, then cert-manager (controller, webhook, cainjector and CRDs; no issuer). Finally it waits for the NLB address. It deletes nothing and can be run again.
 4. **Argo CD bootstrap** (`scripts/bootstrap-argocd.sh`), so services with an Ingress are synced after Traefik exists.
 
 ## Testing before DNS records exist
@@ -101,6 +102,41 @@ Until TEAMBRAVO-86, port 443 reaches Traefik's `websecure` entry point, which se
 | `Describe*` calls are on `*`, and listener actions are not tag-scoped (they are limited to NLB listener ARNs) | AWS has no resource-level support for these | Every create, change and delete of load balancers, target groups and security groups requires the cluster tag |
 | Opening the health-check and traffic ports on the node security group relies on that group carrying the `kubernetes.io/cluster/linkly-eks` tag | Live check | If the controller logs `AccessDenied` for `AuthorizeSecurityGroupIngress`, stop and review: do not widen the policy without approval |
 
+## Certificates (cert-manager, TEAMBRAVO-86)
+
+cert-manager is installed with its CRDs (kept if the release is removed). Leader election runs in the `cert-manager` namespace, so nothing is created in `kube-system`. It has **no AWS permissions**: HTTP-01 needs no Route 53 access, so there is no IAM role or Pod Identity association.
+
+**Issuers are a separate step.** The bootstrap creates no ClusterIssuer, so no certificate can be requested. [`scripts/activate-cluster-issuers.sh`](../../scripts/activate-cluster-issuers.sh) adds them and refuses to run until [`cert-manager/issuer-config.env`](cert-manager/issuer-config.env) sets **both** `PROJECT_DOMAIN` (the TEAMBRAVO-84 domain) and `ACME_EMAIL` (a monitored team address, used by Let's Encrypt for expiry and policy notices). Both are committed empty.
+
+```bash
+# 1. In a reviewed PR, set PROJECT_DOMAIN and ACME_EMAIL in issuer-config.env.
+# 2. Check what would be applied (no AWS or cluster access):
+scripts/activate-cluster-issuers.sh staging --dry-run
+# 3. Staging first (untrusted test certificates, generous rate limits):
+AWS_ACCOUNT_ID=264724983119 CLUSTER_NAME=linkly-eks AWS_REGION=eu-west-2 \
+  scripts/activate-cluster-issuers.sh staging
+# 4. Only after a staging certificate has been issued end to end:
+AWS_ACCOUNT_ID=264724983119 CLUSTER_NAME=linkly-eks AWS_REGION=eu-west-2 \
+  scripts/activate-cluster-issuers.sh production     # refused until letsencrypt-staging is Ready
+```
+
+Both ClusterIssuers (`letsencrypt-staging`, `letsencrypt-production`, from [`cluster-issuer.yaml`](cert-manager/cluster-issuer.yaml)) use one HTTP-01 solver:
+
+- `ingressClassName: traefik`. Let's Encrypt calls `http://<host>/.well-known/acme-challenge/...` through public DNS, the NLB and Traefik, so DNS must point at the NLB and port 80 must stay open, with no redirect to HTTPS.
+- `serviceType: ClusterIP`. The default would be NodePort, which squad namespaces will not allow (TEAMBRAVO-46).
+- `selector.dnsZones: [PROJECT_DOMAIN]`. Only names in the project domain can be solved; any other name requested through these issuers fails.
+
+**How a service gets a certificate** (once issuers are active): in its GitOps values, set `ingress.annotations` to `cert-manager.io/cluster-issuer: letsencrypt-staging` (later `letsencrypt-production`) and add `ingress.tls` with the host and a Secret name. cert-manager's ingress-shim then creates the Certificate in the service's namespace, and Traefik serves the Secret. The temporary acceptance `.test` hostname can never get a certificate.
+
+**Renewal.** cert-manager renews a certificate automatically once two thirds of its lifetime have passed (for a 90-day certificate, about 30 days before expiry), and retries with back-off if a renewal fails. Check with `kubectl get certificates -A`: `READY` should be `True` and `RENEWAL TIME` in the future. To force a renewal (for example after changing issuers), use `cmctl renew <name> -n <namespace>`, or delete the certificate's Secret so it is issued again. A certificate stuck not Ready shows the reason in `kubectl describe certificate`, `order` and `challenge`.
+
+**Rate limits.** Let's Encrypt production limits certificates per registered domain and duplicate certificates per week. Always test with staging first. Never loop on a failing production issuance; fix the cause on staging.
+
+| Residual risk | Mitigation |
+|---|---|
+| Once issuers exist, any Ingress with the annotation in a squad namespace can request a certificate (ingress-shim), using up rate limits | The solver only serves the project domain. Ingresses come from reviewed GitOps PRs. The hostname-ownership policy limits each squad to its own names |
+| The ACME account key (`<issuer>-account-key` Secret in `cert-manager`) identifies the team to Let's Encrypt | Only the platform team can read `cert-manager` Secrets |
+
 ## Rollback and removal
 
 - **Bad upgrade:** `helm rollback <release> --kube-context linkly-eks -n <namespace>`, or check out the previous `charts.lock`/values commit and rerun the bootstrap.
@@ -109,14 +145,14 @@ Until TEAMBRAVO-86, port 443 reaches Traefik's `websecure` entry point, which se
 
 ## Upgrading a chart
 
-Change the version and SHA-256 in `charts.lock` (from the official repository `index.yaml`), check the upstream IAM policy for that version against `load_balancer_controller.tf`, then run the offline tests. Traefik's CRDs are never installed (`--skip-crds`).
+Change the version and SHA-256 in `charts.lock` (from the official repository `index.yaml`), check the upstream IAM policy for that version against `load_balancer_controller.tf`, then run the offline tests. Traefik's CRDs are never installed (`--skip-crds`); cert-manager's CRDs are upgraded with its chart, so read its upgrade notes first.
 
 ## Tests
 
 Offline (no AWS, no cluster):
 
 ```bash
-tests/platform/run.sh          # renders both charts and checks the settings above; bootstrap with fake aws/kubectl/helm
+tests/platform/run.sh          # renders the charts and checks the settings above; bootstrap and issuer activation with fake aws/kubectl/helm
 tests/teardown/test_teardown.sh .
 (cd terraform/modules/iam && terraform init -backend=false && terraform test)   # IAM role, boundary and PassRole
 ```
