@@ -99,6 +99,7 @@ check "Classic load balancers" aws elb describe-load-balancers --query 'LoadBala
 check "Elastic IP addresses" aws ec2 describe-addresses --query 'Addresses[].{IP:PublicIp,Allocation:AllocationId}' --output json
 check "VPC endpoints" aws ec2 describe-vpc-endpoints --query 'VpcEndpoints[].{ID:VpcEndpointId,Type:VpcEndpointType,State:State}' --output json
 check "VPCs" aws ec2 describe-vpcs --query 'Vpcs[].{ID:VpcId,Default:IsDefault}' --output json
+check "Route 53 hosted zones (retained)" aws route53 list-hosted-zones --query 'HostedZones[].{ID:Id,Name:Name,Private:Config.PrivateZone}' --output json
 
 # Check persistent storage, container repositories and logs.
 check "EBS volumes" aws ec2 describe-volumes --query 'Volumes[].{ID:VolumeId,State:State,SizeGiB:Size}' --output json

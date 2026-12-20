@@ -242,6 +242,10 @@ terraform -chdir=terraform/foundation output
 
 The CI/CD owner uses the plan and apply role ARN outputs as `role-to-assume` in the respective workflows. The apply workflow must use the `foundation` environment. No additional plan/apply roles are needed.
 
+### Project DNS zone
+
+Foundation also holds the project's public Route 53 hosted zone (`modules/dns_zone`). It is created only when `project_domain` is set; the default, `null`, creates nothing. Its outputs are `project_zone_id`, `project_zone_arn`, `project_zone_name` and `project_zone_name_servers`. Ownership, delegation and adopting an existing zone are described in [DNS](../docs/architecture/dns.md).
+
 ## ECR repositories
 
 The reusable module in `terraform/modules/ecr` creates private,
