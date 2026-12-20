@@ -37,8 +37,8 @@ Each phase needs its own approval to run. Phases D and E also need the project d
 - [ ] The domain is chosen and approved; Terraform foundation creates the public hosted zone; `prevent_destroy` is set.
 - [ ] Delegation: `dig NS <domain>` from a public resolver returns the four Route 53 name servers in the Terraform output.
 - [ ] **Hostname-ownership policy enforced:** the policy and its binding are active, deny mode is set, and they cover every squad namespace. An Ingress in `links-dev` for a host outside `*.links.dev.<domain>` is rejected.
-- [ ] Only then: ExternalDNS enabled with the zone ID filter and domain filter. It creates an A/alias record and a TXT ownership record for `hello-web.links.dev.<domain>`.
-- [ ] Policy simulator: ExternalDNS can change records only in the project zone; changes to any other zone are denied.
+- [ ] Only then: platform applied with `enable_external_dns = true`, `external-dns/config.env` set in a reviewed PR, and `scripts/enable-external-dns.sh` exits 0. Record its dry-run gate output (denied and admitted in every squad namespace). It creates alias A and AAAA records and TXT ownership records for `hello-web.links.dev.<domain>`.
+- [ ] Policy simulator on `linkly-external-dns-role`: `ChangeResourceRecordSets` allowed on the project zone ARN, denied on any other zone ARN; no `route53:CreateHostedZone`, `DeleteHostedZone` or `ListTagsForResources`. Try a CNAME and a name outside the domain in a real change: both are denied (AccessDenied).
 - [ ] Removing the Ingress removes the record (policy `sync`), and a record without the owner TXT is left untouched.
 - [ ] No `.test` host remains in any values file, and any record added by hand for testing was deleted before ExternalDNS was enabled.
 

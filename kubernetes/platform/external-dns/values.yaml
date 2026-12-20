@@ -1,0 +1,41 @@
+# ExternalDNS 0.24.0 (chart 1.24.0) for the Linkly platform (TEAMBRAVO-85).
+# Installed only by scripts/enable-external-dns.sh, never by the platform
+# bootstrap. The script adds the project domain (domainFilters) and the hosted
+# zone ID (extraArgs.zone-id-filter) from config.env.
+
+provider:
+  name: aws
+
+# Only Ingresses of class traefik become records; Services and other sources are ignored.
+sources:
+  - ingress
+extraArgs:
+  aws-zone-type: public
+  ingress-class: traefik
+
+# sync deletes records it owns when their Ingress goes. Ownership is the TXT
+# registry: a record without this owner's TXT record is never changed.
+policy: sync
+registry: txt
+txtOwnerId: linkly-eks
+# Alias A and AAAA to the NLB; matches the record types the IAM policy allows
+# (TXT ownership records are always managed).
+managedRecordTypes:
+  - A
+  - AAAA
+interval: 1m
+
+env:
+  - name: AWS_DEFAULT_REGION
+    value: eu-west-2
+
+serviceAccount:
+  create: true
+  name: external-dns
+
+resources:
+  requests:
+    cpu: 10m
+    memory: 64Mi
+  limits:
+    memory: 128Mi
