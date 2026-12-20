@@ -42,3 +42,7 @@ terraform.rc
 # Vim temporary files
 *.swp
 *.swo
+
+# Python bytecode
+__pycache__/
+*.py[cod]
