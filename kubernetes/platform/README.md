@@ -1,0 +1,115 @@
+# Platform ingress: Traefik and one shared NLB
+
+TEAMBRAVO-83. All public HTTP(S) traffic to Linkly services enters through **one** internet-facing Network Load Balancer in front of Traefik. Squads publish a service with an Ingress (class `traefik`) from the shared Helm chart, through a GitOps PR. Squads never create load balancers.
+
+```
+Internet ── TCP 80/443 ──> NLB (internet-facing, IP targets)
+                              │  health check: HTTP /ping on pod port 8080
+                              ▼
+                     Traefik pods (traefik namespace, 2 replicas)
+                     web :8000   websecure :8443
+                              │  Ingress rules, class traefik
+                              ▼
+                     Service in <squad>-dev / <squad>-prod
+```
+
+The AWS Load Balancer Controller creates and deletes the NLB for the `traefik/traefik` Service. It is not used for Ingresses: Traefik handles those.
+
+## What is installed
+
+`scripts/bootstrap-platform.sh` installs these from charts pinned in [`charts.lock`](charts.lock). Each chart's SHA-256 matches the official Helm repository index.
+
+| Release | Namespace | Chart | App version | Values |
+|---|---|---|---|---|
+| `aws-load-balancer-controller` | `aws-load-balancer-controller` | `aws-load-balancer-controller` 3.7.1 (`https://aws.github.io/eks-charts`) | v3.7.1 | [values](aws-load-balancer-controller/values.yaml) |
+| `traefik` | `traefik` | `traefik` 43.3.1 (`https://traefik.github.io/charts`) | v3.8.2 | [values](traefik/values.yaml) |
+
+[`namespaces.yaml`](namespaces.yaml) creates both namespaces with Pod Security `restricted` (enforce, audit and warn). Argo CD does not manage these releases and gets no extra permissions.
+
+AWS side (Terraform):
+
+| Resource | Where | What it is |
+|---|---|---|
+| `linkly-aws-load-balancer-controller-role` | `terraform/modules/iam/load_balancer_controller.tf` (foundation) | Pod Identity role. Trusted only for `aws-load-balancer-controller/aws-load-balancer-controller` on `linkly-eks`. The policy is a reduced version of the upstream v3.7.1 policy: NLBs only (no ALB, WAF or Shield), and every create, change and delete is limited to resources tagged `elbv2.k8s.aws/cluster = linkly-eks` |
+| PassRole allow lists | `policies.tf`, `permission_boundary.tf` | The apply role may pass this role only to `pods.eks.amazonaws.com`, as with the worker role. The boundary is 5,829 of 6,144 characters |
+| Pod Identity association | `terraform/platform/main.tf` | Links the role to the controller's service account |
+
+## Deployment order
+
+1. **Foundation apply from `main`** (creates the IAM role). The platform plan reads the role, so it fails until this is done. This is why the IAM change and the platform association can be merged as two steps, as with the worker role (#27, then #25).
+2. **Platform apply** (EKS and the Pod Identity association).
+3. **Platform bootstrap:**
+
+   ```bash
+   export AWS_PROFILE=linkly
+   aws login --profile linkly
+   AWS_ACCOUNT_ID=264724983119 CLUSTER_NAME=linkly-eks AWS_REGION=eu-west-2 \
+     ./scripts/bootstrap-platform.sh
+   ```
+
+   The script refuses to run if `kubernetes/platform/` or the script has uncommitted changes. It downloads both charts and checks their SHA-256 before contacting AWS. It then checks the account, that the cluster is `ACTIVE` and that the controller's Pod Identity association exists, and installs into a private kubeconfig. It installs in order: namespaces, the controller, then Traefik. Finally it waits for the NLB address. It deletes nothing and can be run again.
+4. **Argo CD bootstrap** (`scripts/bootstrap-argocd.sh`), so services with an Ingress are synced after Traefik exists.
+
+## Testing without a domain
+
+Until the project domain exists, test hostnames use the reserved `.test` top-level domain (RFC 6761). It never resolves on the public internet, so the test does not depend on DNS or a registrar:
+
+```bash
+NLB=$(kubectl -n traefik get service traefik -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+curl -sS -H 'Host: hello-web.links.dev.linkly.test' "http://${NLB}/"
+```
+
+The linked GitOps change enables the hello-web dev Ingress with `hello-web.links.dev.linkly.test`. **This hostname is temporary acceptance-test configuration.** It must be replaced when the real domain is available:
+
+1. The Route 53 zone exists and is delegated (TEAMBRAVO-84).
+2. A GitOps PR changes the host to `hello-web.links.dev.<domain>` (dev: `service.squad.dev.domain`; prod: `service.squad.domain`).
+3. ExternalDNS (TEAMBRAVO-85) creates the record, once the hostname-ownership policy is enforced.
+4. cert-manager (TEAMBRAVO-86) adds TLS.
+
+No `.test` hostname may stay in a values file after step 2.
+
+Until TEAMBRAVO-86, port 443 reaches Traefik's `websecure` entry point, which serves Traefik's built-in self-signed certificate. There is no HTTP-to-HTTPS redirect, so that HTTP-01 challenges on port 80 keep working.
+
+## Security controls
+
+- **One public entry point.** Only the `traefik/traefik` Service carries the internet-facing scheme annotation. The controller watches only the `traefik` namespace (`--watch-namespace=traefik`). Its Service mutator webhook is off, so it never claims other `LoadBalancer` Services. Services without annotations default to `internal`.
+- **No dashboard or API.** `--api.dashboard=false`, no dashboard IngressRoute, the CRD and Gateway providers are off, metrics (9100) and the `traefik` entry point (8080, `/ping`) are not on the NLB.
+- **No ExternalName Services**, so an Ingress cannot route traffic to arbitrary outside hosts.
+- **The IngressClass `traefik` is not the default.** The controller creates no IngressClass and ignores the old `kubernetes.io/ingress.class` annotation.
+- **Ingress changes never depend on the controller.** Its Ingress validation webhook (`failurePolicy: Fail` on every Ingress) is disabled.
+- **Restricted pods** in both namespaces: non-root, read-only root filesystem, no privilege escalation, all capabilities dropped, `RuntimeDefault` seccomp.
+- **Mandatory tags** (`team`, `service`, `environment`, `cost-centre`) on everything the controller creates.
+- **Supply chain.** Charts are pinned by version and SHA-256. The values and the script must be committed. The controller authenticates with Pod Identity (no IRSA annotation, no long-lived keys).
+
+## Residual risks
+
+| Risk | Until | Mitigation now |
+|---|---|---|
+| A squad Service of type `LoadBalancer` (for example `service.type` in the shared chart) gets a Classic Load Balancer from EKS. Nothing in the cluster blocks it yet | TEAMBRAVO-46 quotas (`services.loadbalancers: 0`, `services.nodeports: 0`) are applied | GitOps review rejects `service.type` other than `ClusterIP`. **TEAMBRAVO-46 must be in place before squads get cluster access.** The shared chart is not changed here; any chart restriction is agreed separately with its owner |
+| Any Ingress can claim any hostname | The Ingress hostname policy ticket | Ingresses only come from reviewed GitOps PRs. ExternalDNS stays disabled until the policy is enforced |
+| Traefik also serves Ingresses with no `ingressClassName` | — | Shared chart sets `className: traefik`. Reviewers reject class-less Ingresses |
+| The upstream controller ClusterRole is cluster-wide (patch Services and Ingresses, create ConfigMaps) | Upstream chart | It watches one namespace. Only the platform team can change its release |
+| `Describe*` calls are on `*`, and listener actions are not tag-scoped (they are limited to NLB listener ARNs) | AWS has no resource-level support for these | Every create, change and delete of load balancers, target groups and security groups requires the cluster tag |
+| Opening the health-check and traffic ports on the node security group relies on that group carrying the `kubernetes.io/cluster/linkly-eks` tag | Live check | If the controller logs `AccessDenied` for `AuthorizeSecurityGroupIngress`, stop and review: do not widen the policy without approval |
+
+## Rollback and removal
+
+- **Bad upgrade:** `helm rollback <release> --kube-context linkly-eks -n <namespace>`, or check out the previous `charts.lock`/values commit and rerun the bootstrap.
+- **Remove ingress only:** uninstall `traefik` first, wait until the NLB, its target groups and its security groups are gone, then uninstall the controller. If the controller is removed first, the Service's finalizer blocks its deletion and the NLB is left behind.
+- **Whole platform:** `scripts/teardown.sh` pauses Argo CD, deletes Ingresses and `LoadBalancer` Services while the controller is still running, and waits for the AWS resources to go before destroying EKS (see [teardown](../../scripts/teardown.md)).
+
+## Upgrading a chart
+
+Change the version and SHA-256 in `charts.lock` (from the official repository `index.yaml`), check the upstream IAM policy for that version against `load_balancer_controller.tf`, then run the offline tests. Traefik's CRDs are never installed (`--skip-crds`).
+
+## Tests
+
+Offline (no AWS, no cluster):
+
+```bash
+tests/platform/run.sh          # renders both charts and checks the settings above; bootstrap with fake aws/kubectl/helm
+tests/teardown/test_teardown.sh .
+(cd terraform/modules/iam && terraform init -backend=false && terraform test)   # IAM role, boundary and PassRole
+```
+
+After the foundation apply, `tests/iam/test_platform_controller_roles.sh` checks the live role with the IAM policy simulator. The live acceptance steps are in the [platform integration checklist](../../docs/testing/platform-integration-checklist.md).
