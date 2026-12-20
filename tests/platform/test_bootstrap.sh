@@ -53,7 +53,10 @@ if [[ "$1" == pull ]]; then
   cp "${FAKE_CHART_SOURCE}/$2-$6.tgz" "$8/"
 fi
 EOF
-printf '#!/usr/bin/env bash\necho "sleep $*" >>"$CALLS"\n' >"${BIN}/sleep"
+cat >"${BIN}/sleep" <<'EOF'
+#!/usr/bin/env bash
+echo "sleep $*" >>"$CALLS"
+EOF
 chmod +x "${BIN}"/*
 
 # --- a repository with the committed bootstrap files ---------------------

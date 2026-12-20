@@ -45,16 +45,47 @@ export TF_WORKSPACE=default
 export KUBECONFIG="$TEMP_DIR/kubeconfig"
 PLAN_FILE="$TEMP_DIR/destroy.tfplan"
 
+# Terraform reads its credentials through the AWS CLI (credential_process), so
+# the CLI is the only program that refreshes the aws login session. Terraform
+# then never holds credentials that expire mid-run without being refreshed.
+# The profile lives in a private copy of the AWS config; the user's own file is
+# not changed.
+TF_AWS_CONFIG="$TEMP_DIR/aws-config"
+TF_PROFILE="teardown-terraform"
+SOURCE_AWS_CONFIG="${AWS_CONFIG_FILE:-$HOME/.aws/config}"
+[ -r "$SOURCE_AWS_CONFIG" ] || fail "Cannot read the AWS config file $SOURCE_AWS_CONFIG."
+! grep -q "^\[profile $TF_PROFILE\]" "$SOURCE_AWS_CONFIG" || fail "Remove the [profile $TF_PROFILE] section from $SOURCE_AWS_CONFIG."
+cp "$SOURCE_AWS_CONFIG" "$TF_AWS_CONFIG"
+printf '\n[profile %s]\ncredential_process = aws configure export-credentials --profile %s --format process\nregion = %s\n' \
+    "$TF_PROFILE" "$AWS_PROFILE" "$AWS_REGION" >> "$TF_AWS_CONFIG"
+tf() { AWS_CONFIG_FILE="$TF_AWS_CONFIG" AWS_PROFILE="$TF_PROFILE" terraform "$@"; }
+# Preflight: Terraform's credential path must reach the expected account.
+TF_ACCOUNT=$(AWS_CONFIG_FILE="$TF_AWS_CONFIG" AWS_PROFILE="$TF_PROFILE" \
+    aws sts get-caller-identity --query Account --output text) ||
+    fail "Terraform cannot get credentials through the AWS CLI. Run: aws login --profile $AWS_PROFILE"
+[ "$TF_ACCOUNT" = "$EXPECTED_ACCOUNT" ] || fail "Terraform credentials belong to the wrong account."
+# If Terraform stops part-way, the state lock and state must be checked before retrying.
+recovery_help() {
+    cat >&2 <<EOF
+ERROR: terraform $1 did not finish.
+1. If AWS credentials expired, sign in again: aws login --profile $AWS_PROFILE
+2. Do not force-unlock, push errored.tfstate or use -auto-approve. Check the
+   state and lock with docs/runbooks/terraform-state-recovery.md.
+3. Rerun scripts/teardown.sh. It plans again from the current state.
+EOF
+    exit 1
+}
+
 # Check the actual initialized backend, not just the presence of the bucket.
 aws s3api head-bucket --bucket "$STATE_BUCKET" --expected-bucket-owner "$EXPECTED_ACCOUNT" --region "$AWS_REGION"
 cd "$PLATFORM_DIR"
-terraform init -input=false -reconfigure -lockfile=readonly
+tf init -input=false -reconfigure -lockfile=readonly
 jq -e --arg bucket "$STATE_BUCKET" --arg key "$PLATFORM_KEY" --arg region "$AWS_REGION" '
     .backend.type == "s3" and .backend.config.bucket == $bucket and
     .backend.config.key == $key and .backend.config.region == $region and
     .backend.config.use_lockfile == true
 ' "$TF_DATA_DIR/terraform.tfstate" >/dev/null || fail "Unexpected platform backend or missing S3 locking."
-[ "$(terraform workspace show)" = default ] || fail "Unexpected workspace."
+[ "$(tf workspace show)" = default ] || fail "Unexpected workspace."
 
 # Return metadata for an existing state object, or absent only after a successful listing.
 state_fingerprint() {
@@ -85,7 +116,7 @@ fi
 
 # Read state successfully before deciding whether Kubernetes is required.
 STATE_FILE="$TEMP_DIR/platform-state.json"
-terraform state pull > "$STATE_FILE"
+tf state pull > "$STATE_FILE"
 jq -e '.version == 4 and (.resources | type == "array") and (.lineage | type == "string") and all(.resources[]; (.instances | type == "array"))' "$STATE_FILE" >/dev/null || fail "Invalid or missing platform state."
 # Reject ambiguous replacement instances instead of skipping cleanup.
 jq -e '[.resources[] | select(.mode == "managed" and .type == "aws_eks_cluster") | .instances[] | select(.deposed != null)] | length == 0' "$STATE_FILE" >/dev/null || fail "Deposed EKS cluster in state; investigate first."
@@ -110,7 +141,7 @@ esac
 
 # Allow only destroy/no-op/read actions and reject changes to protected resources.
 check_plan() {
-    terraform show -json "$PLAN_FILE" | jq -e --arg bucket "$STATE_BUCKET" '
+    tf show -json "$PLAN_FILE" | jq -e --arg bucket "$STATE_BUCKET" '
         type == "object" and (.format_version | type == "string") and
         ((.resource_changes // []) | type == "array") and
         all((.resource_changes // [])[];
@@ -122,7 +153,7 @@ check_plan() {
     ' >/dev/null || fail "Unexpected destroy plan or protected IAM/state bucket change."
 }
 make_plan() {
-    terraform plan -destroy -input=false -lock-timeout=5m -out="$PLAN_FILE"
+    tf plan -destroy -input=false -lock-timeout=5m -out="$PLAN_FILE" || recovery_help plan
     check_plan
 }
 
@@ -207,6 +238,29 @@ cleanup_storage() {
     fail "Storage cleanup timed out; investigate remaining volumes before destroying EKS."
 }
 
+# Stop Argo CD from recreating Ingresses or Services while they are deleted.
+# The load balancer and storage controllers keep running until cleanup ends.
+ARGOCD_CONTROLLERS='app.kubernetes.io/part-of=argocd,app.kubernetes.io/component in (application-controller,applicationset-controller)'
+stop_reconciliation() {
+    local attempt
+    if [ -z "$(kubectl get namespace argocd --ignore-not-found -o name)" ]; then
+        echo "No argocd namespace. Nothing to pause."
+        return
+    fi
+    kubectl get statefulsets,deployments -n argocd -l "$ARGOCD_CONTROLLERS" -o json |
+        jq -e '.items | type == "array" and length >= 2' >/dev/null ||
+        fail "Argo CD application and ApplicationSet controllers not found; investigate first."
+    kubectl scale statefulsets,deployments -n argocd -l "$ARGOCD_CONTROLLERS" --replicas=0
+    for attempt in $(seq 1 30); do
+        if kubectl get pods -n argocd -l "$ARGOCD_CONTROLLERS" -o json | jq -e '.items | type == "array" and length == 0' >/dev/null; then
+            echo "Argo CD reconciliation paused."
+            return
+        fi
+        if [ "$attempt" -lt 30 ]; then sleep 10; fi
+    done
+    fail "Argo CD controllers are still running; investigate before deleting load balancers."
+}
+
 # Inspect the cluster and proposed destroy plan before any destructive action.
 if [ "$CLUSTER_COUNT" -eq 1 ]; then
     aws eks update-kubeconfig --name "$CLUSTER_NAME" --region "$AWS_REGION" --kubeconfig "$KUBECONFIG"
@@ -219,9 +273,10 @@ printf '\nIdentity: %s\nAccount: %s\nRegion: %s\nCluster: %s\nPlatform state: %s
     "$CALLER" "$ACCOUNT" "$AWS_REGION" "${CLUSTER_NAME:-none}" "$PLATFORM_KEY" "$FOUNDATION_KEY"
 echo "Confirm the team has approved teardown, paused deployment/reconciliation and reviewed application data."
 if [ "$CLUSTER_COUNT" -eq 1 ]; then
-    echo "WARNING: Kubernetes ingress and LoadBalancer services will be deleted."
+    echo "WARNING: Argo CD reconciliation will be paused and Kubernetes ingress and LoadBalancer services deleted."
     read -r -p "Type DESTROY-LINKLY to continue: " CONFIRMATION
     [ "$CONFIRMATION" = DESTROY-LINKLY ] || { echo "Teardown cancelled."; exit 0; }
+    stop_reconciliation
     if [ "$STORAGE_COUNT" -gt 0 ]; then
         read -r -p "Type DELETE-STORAGE to permanently delete the listed PVCs and EBS data: " APPROVAL
         [ "$APPROVAL" = DELETE-STORAGE ] || { echo "Teardown cancelled."; exit 0; }
@@ -246,21 +301,25 @@ if [ "$CLUSTER_COUNT" -eq 1 ]; then
     # Generate a fresh plan after Kubernetes cleanup.
     make_plan
 fi
-# Check for load balancers in every state-managed VPC, including VPC-only deployments.
+# Check every state-managed VPC, including VPC-only deployments, for load balancers,
+# target groups and AWS Load Balancer Controller security groups. Nothing is
+# deleted here: the controller is still running and removes its own resources.
 while IFS= read -r VPC_ID; do
     [ -n "$VPC_ID" ] || continue
     for attempt in $(seq 1 60); do
         echo "Checking load balancers in $VPC_ID (attempt $attempt/60)..."
         REMAINING_LBS=$(aws elbv2 describe-load-balancers --query "LoadBalancers[?VpcId=='$VPC_ID'].LoadBalancerArn" --output json)
         REMAINING_CLASSIC_LBS=$(aws elb describe-load-balancers --query "LoadBalancerDescriptions[?VPCId=='$VPC_ID'].LoadBalancerName" --output json)
-        LB_COUNT=$(jq -er 'if type == "array" then length else error("Invalid response") end' <<< "$REMAINING_LBS")
-        CLASSIC_LB_COUNT=$(jq -er 'if type == "array" then length else error("Invalid response") end' <<< "$REMAINING_CLASSIC_LBS")
-        if [ "$LB_COUNT" -eq 0 ] && [ "$CLASSIC_LB_COUNT" -eq 0 ]; then
-            echo "No load balancers remain in $VPC_ID."
+        REMAINING_TGS=$(aws elbv2 describe-target-groups --query "TargetGroups[?VpcId=='$VPC_ID'].TargetGroupArn" --output json)
+        REMAINING_LBC_SGS=$(aws ec2 describe-security-groups --filters "Name=vpc-id,Values=$VPC_ID" "Name=tag-key,Values=elbv2.k8s.aws/cluster" --query 'SecurityGroups[].GroupId' --output json)
+        REMAINING=$(jq -ers 'if all(.[]; type == "array") then map(length) | add else error("Invalid response") end' \
+            <<< "$REMAINING_LBS $REMAINING_CLASSIC_LBS $REMAINING_TGS $REMAINING_LBC_SGS")
+        if [ "$REMAINING" -eq 0 ]; then
+            echo "No load balancers, target groups or controller security groups remain in $VPC_ID."
             break
         fi
         if [ "$attempt" -eq 60 ]; then
-            printf '%s\n%s\n' "$REMAINING_LBS" "$REMAINING_CLASSIC_LBS"
+            printf '%s\n' "$REMAINING_LBS" "$REMAINING_CLASSIC_LBS" "$REMAINING_TGS" "$REMAINING_LBC_SGS"
             fail "Load balancer cleanup timed out. Check ownership and controller cleanup."
         fi
         sleep 10
@@ -276,10 +335,13 @@ check_foundation
 read -r -p "Type CONFIRM-DESTROY to apply the reviewed plan: " APPROVAL
 if [ "$APPROVAL" != CONFIRM-DESTROY ]; then
     echo "Terraform destruction cancelled. Any completed Kubernetes cleanup is not reversed."
+    if [ "$CLUSTER_COUNT" -eq 1 ]; then
+        echo "Argo CD controllers stay scaled to 0; scale them back up if the platform is kept."
+    fi
     exit 0
 fi
 check_foundation
-terraform apply -input=false -lock-timeout=5m "$PLAN_FILE"
+tf apply -input=false -lock-timeout=5m "$PLAN_FILE" || recovery_help apply
 
 # Verify the backend is preserved and foundation state remains unchanged.
 aws s3api head-bucket --bucket "$STATE_BUCKET" --expected-bucket-owner "$EXPECTED_ACCOUNT" --region "$AWS_REGION"

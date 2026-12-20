@@ -30,7 +30,7 @@ See the [Terraform README](../terraform/README.md) for backend configuration, st
 - Use the approved configuration from `main` and repository-pinned Terraform and provider versions.
 - Install Bash, AWS CLI v2, Terraform, jq and kubectl (only needed when EKS exists).
 - Use authorised temporary AWS credentials and, for EKS, Kubernetes access permitting the required cleanup.
-- Obtain team approval, stop concurrent Terraform operations and pause deployment pipelines and workload reconciliation. Keep storage and load balancer controllers running until cleanup completes.
+- Obtain team approval, stop concurrent Terraform operations and pause deployment pipelines. After `DESTROY-LINKLY` the script scales the Argo CD application and ApplicationSet controllers to 0, so nothing recreates Ingresses, Services or claims while they are deleted. Storage and load balancer controllers keep running until cleanup completes.
 - Back up required application data and make the same required platform input variables available as during deployment. Never commit credentials, sensitive variables or state.
 
 ## Run teardown
@@ -44,6 +44,17 @@ aws login --profile linkly
 ```
 
 Review the inventory before proceeding. The teardown script also authenticates and verifies the target account.
+
+### AWS credentials during teardown
+
+`aws login` credentials last 15 minutes; the AWS CLI refreshes them from the login session until the session itself ends (its length is set by the account's sign-in settings). During the authentication-expiry incident, Terraform's credentials expired part-way through a run. Teardown therefore no longer lets Terraform read the `linkly` profile directly:
+
+- It writes a private copy of your AWS config with a `teardown-terraform` profile whose `credential_process` is `aws configure export-credentials --profile linkly --format process`. Terraform asks the CLI for credentials whenever its current ones are about to expire, so the CLI is the only program that refreshes the session. Your own config file is not changed.
+- Before `terraform init`, it checks that this path returns credentials for account `264724983119`. If not, it stops and asks you to run `aws login --profile linkly`.
+- There is no fixed time limit: a run can take as long as the login session lasts. Start teardown with a fresh `aws login` (the script runs it).
+- If `terraform plan` or `apply` stops part-way, the script prints recovery steps: sign in again, check the state and lock with the [state recovery runbook](../docs/runbooks/terraform-state-recovery.md) (never force-unlock or push `errored.tfstate` without following it), then rerun teardown, which plans again from the current state.
+
+A live run longer than 15 minutes is still needed to confirm the refresh works end to end (see the platform integration checklist).
 
 ### Standard teardown
 
@@ -70,10 +81,10 @@ Use only after the team approves permanent deletion of application data, includi
 
 1. Review the initial Terraform plan. When EKS exists, enter `DESTROY-LINKLY` to approve Kubernetes cleanup.
 2. If storage exists and `--delete-storage` was supplied, review the listed PVCs and EBS volumes, then enter `DELETE-STORAGE`. The script verifies storage has not changed, deletes approved PVCs and waits for their PVs and recorded EBS volumes to disappear.
-3. Ingress and LoadBalancer services are removed, and a fresh destroy plan is generated when EKS cleanup has occurred. The script checks both AWS load balancer types in each state-managed VPC every 10 seconds, for up to 60 attempts per VPC. It stops if cleanup does not complete.
+3. Argo CD reconciliation is paused (step 1), then Ingress and LoadBalancer services are removed while the AWS Load Balancer Controller is still running, so it deletes the shared Traefik NLB, its target groups and its security groups. A fresh destroy plan is generated when EKS cleanup has occurred. The script checks each state-managed VPC every 10 seconds, for up to 60 attempts, until no load balancers (both types), target groups or security groups tagged `elbv2.k8s.aws/cluster` remain. It only reads AWS here and stops if cleanup does not complete; leftover controller security groups would otherwise block the VPC deletion.
 4. Review the final destroy plan and enter `CONFIRM-DESTROY` to apply it. For VPC-only deployments this is the only destruction prompt. The saved plan executes without another Terraform confirmation.
 
-Cancelling the final plan does not reverse earlier Kubernetes cleanup. If a check fails, investigate before retrying; do not blindly delete remaining resources.
+Cancelling the final plan does not reverse earlier Kubernetes cleanup, and the Argo CD controllers stay scaled to 0. If a check fails, investigate before retrying; do not blindly delete remaining resources.
 
 ## Verify remaining resources and costs
 
@@ -111,6 +122,7 @@ Before merging changes, run:
 bash -n scripts/teardown.sh
 bash -n scripts/check-resources.sh
 shellcheck scripts/teardown.sh scripts/check-resources.sh
+tests/teardown/test_teardown.sh .   # needs jq; fake aws, terraform and kubectl
 git diff --check
 ```
 
