@@ -26,6 +26,9 @@ jobs:
       actions: read
 
     uses: ./.github/workflows/reusable-gitops-update.yml
+    secrets:
+      # Resolved from the protected environment in the called workflow.
+      GITOPS_APP_PRIVATE_KEY: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}
     with:
       team: links
       service_name: test-service

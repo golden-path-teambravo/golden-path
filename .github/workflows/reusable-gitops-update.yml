@@ -2,6 +2,11 @@ name: Reusable GitOps Update
 
 on:
   workflow_call:
+    secrets:
+      GITOPS_APP_PRIVATE_KEY:
+        description: "GitHub App key stored exclusively in gitops-update"
+        required: true
+
     inputs:
       team:
         description: "Service owning team"
