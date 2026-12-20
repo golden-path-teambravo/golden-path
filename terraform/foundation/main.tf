@@ -51,3 +51,17 @@ module "ecr" {
     cost-centre = each.value.cost_centre
   }
 }
+# Public hosted zone for the project domain. Created only once project_domain
+# is set; kept through platform teardown.
+module "dns_zone" {
+  source = "../modules/dns_zone"
+
+  domain = var.project_domain
+
+  tags = {
+    team        = "platform"
+    service     = "dns"
+    environment = "shared"
+    cost-centre = "platform"
+  }
+}

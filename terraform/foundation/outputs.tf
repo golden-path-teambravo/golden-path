@@ -67,3 +67,22 @@ output "service_boundary_arn" {
   description = "ARN of the permissions boundary required on service roles"
   value       = module.iam.service_boundary_arn
 }
+output "project_zone_id" {
+  description = "Route 53 hosted zone ID for the project domain, or null when no domain is set"
+  value       = module.dns_zone.zone_id
+}
+
+output "project_zone_arn" {
+  description = "Route 53 hosted zone ARN for the project domain, or null when no domain is set"
+  value       = module.dns_zone.zone_arn
+}
+
+output "project_zone_name" {
+  description = "Project domain of the hosted zone, or null when no domain is set"
+  value       = module.dns_zone.zone_name
+}
+
+output "project_zone_name_servers" {
+  description = "Name servers to set at the domain registrar, or an empty list when no domain is set"
+  value       = module.dns_zone.name_servers
+}
