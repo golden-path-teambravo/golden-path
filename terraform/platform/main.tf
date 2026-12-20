@@ -63,3 +63,17 @@ module "worker" {
     service = "hello-worker"
   })
 }
+
+# Link the AWS Load Balancer Controller service account to its IAM role
+# (TEAMBRAVO-83). The controller itself is installed by
+# scripts/bootstrap-platform.sh.
+resource "aws_eks_pod_identity_association" "load_balancer_controller" {
+  cluster_name    = module.eks.cluster_name
+  namespace       = "aws-load-balancer-controller"
+  service_account = "aws-load-balancer-controller"
+  role_arn        = data.aws_iam_role.load_balancer_controller.arn
+
+  tags = merge(local.common_tags, {
+    service = "aws-load-balancer-controller"
+  })
+}
