@@ -52,8 +52,9 @@ Each phase needs its own approval to run. Phases D and E also need the project d
 
 ## F. Teardown and rebuild
 
-- [ ] `scripts/teardown.sh`: Argo CD controllers are scaled to 0 before any deletion.
-- [ ] Ingresses and `LoadBalancer` Services are deleted while the controller is running. The script reports no load balancers, target groups or controller security groups left in the VPC before `CONFIRM-DESTROY`.
+- [ ] `scripts/teardown.sh` asks for `DESTROY-LINKLY` (and `DELETE-STORAGE` if storage exists) and `CONFIRM-DESTROY` before pausing or deleting anything. Answering anything else at the last prompt leaves Argo CD running and nothing deleted.
+- [ ] After all confirmations, the script prints the recorded Argo CD controller replica counts and scales the controllers to 0 before any deletion.
+- [ ] Ingresses and `LoadBalancer` Services are deleted while the controller is running. The script reports no load balancers, target groups or controller security groups left in the VPC before applying, and the fresh plan matches the approved one.
 - [ ] Nothing was recreated during teardown: no new load balancer appeared between the Service deletion and the destroy.
 - [ ] After destroy: `scripts/check-resources.sh` shows no NLB, target groups or `elbv2.k8s.aws/cluster` security groups. The hosted zone (once it exists), foundation IAM and the state bucket are still there, and foundation state is unchanged.
 - [ ] Rebuild: platform apply, `bootstrap-platform.sh`, `bootstrap-argocd.sh`; section C passes again.

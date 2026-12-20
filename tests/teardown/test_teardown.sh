@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Tests scripts/teardown.sh offline. aws, terraform, kubectl and sleep are
 # fakes that record every call; jq is real. Nothing reaches AWS or a cluster.
-# Covers the load balancer cleanup order (TEAMBRAVO-83) and the Terraform
-# credential path added after the authentication-expiry incident.
+# Covers the load balancer cleanup order (TEAMBRAVO-83), confirmation before
+# any pause or deletion, restoring Argo CD only when nothing was deleted, and
+# the Terraform credential path added after the authentication-expiry incident.
 # Usage: test_teardown.sh REPO_ROOT
 set -uo pipefail
 
@@ -55,6 +56,7 @@ case "$*" in
   "eks describe-cluster --name linkly-eks --query cluster"*)
     echo '{"arn":"arn:aws:eks:eu-west-2:264724983119:cluster/linkly-eks","resourcesVpcConfig":{"vpcId":"vpc-0abc"}}' ;;
   "eks update-kubeconfig"*) ;;
+  "ec2 describe-volumes --filters Name=volume-id,Values=vol-0abc"*) echo '{"Volumes":[]}' ;;
   "elbv2 describe-load-balancers"*|"elb describe-load-balancers"*|"elbv2 describe-target-groups"*) echo '[]' ;;
   "ec2 describe-security-groups --filters Name=vpc-id,Values=vpc-0abc Name=tag-key,Values=elbv2.k8s.aws/cluster"*)
     echo "${FAKE_LBC_SGS}" ;;
@@ -72,8 +74,13 @@ case "$1" in
   state) echo '{"version":4,"lineage":"l","resources":[
     {"mode":"managed","type":"aws_eks_cluster","instances":[{"attributes":{"name":"linkly-eks","arn":"arn:aws:eks:eu-west-2:264724983119:cluster/linkly-eks"}}]},
     {"mode":"managed","type":"aws_vpc","instances":[{"attributes":{"id":"vpc-0abc"}}]}]}' ;;
-  plan) args="$*"; touch "${args##*-out=}" ;;
-  show) echo '{"format_version":"1.2","resource_changes":[{"type":"aws_eks_cluster","change":{"actions":["delete"],"before":{}}}]}' ;;
+  plan) args="$*"; touch "${args##*-out=}"; echo x >>"${CALLS}.plans" ;;
+  show)
+    extra=""
+    if [[ "$FAKE_PLAN_DRIFT" == yes && "$(wc -l <"${CALLS}.plans")" -ge 2 ]]; then
+      extra=',{"address":"aws_vpc.main","type":"aws_vpc","change":{"actions":["delete"],"before":{}}}'
+    fi
+    echo '{"format_version":"1.2","resource_changes":[{"address":"aws_eks_cluster.main","type":"aws_eks_cluster","change":{"actions":["delete"],"before":{}}}'"${extra}"']}' ;;
   apply) exit "${FAKE_APPLY_RC}" ;;
 esac
 EOF
@@ -81,11 +88,22 @@ cat >"${BIN}/kubectl" <<'EOF'
 #!/usr/bin/env bash
 echo "kubectl $*" >>"$CALLS"
 case "$*" in
-  "get pv -o json"|"get pvc --all-namespaces -o json") echo '{"items":[]}' ;;
+  "get pv -o json")
+    if [[ "$FAKE_STORAGE" == one && ! -e "${CALLS}.pvc-deleted" ]]; then
+      echo '{"items":[{"metadata":{"name":"pv-1"},"status":{"phase":"Bound"},"spec":{"persistentVolumeReclaimPolicy":"Delete","csi":{"driver":"ebs.csi.aws.com","volumeHandle":"vol-0abc"},"claimRef":{"uid":"u1","namespace":"links-dev","name":"data"}}}]}'
+    else echo '{"items":[]}'; fi ;;
+  "get pvc --all-namespaces -o json")
+    if [[ "$FAKE_STORAGE" == one && ! -e "${CALLS}.pvc-deleted" ]]; then
+      echo '{"items":[{"metadata":{"name":"data","namespace":"links-dev","uid":"u1"},"status":{"phase":"Bound"},"spec":{"volumeName":"pv-1"}}]}'
+    else echo '{"items":[]}'; fi ;;
+  "get pods --all-namespaces -o json") echo '{"items":[]}' ;;
+  "delete pvc data --namespace links-dev"*) touch "${CALLS}.pvc-deleted" ;;
   "get namespace argocd --ignore-not-found -o name") [[ "$FAKE_ARGOCD" == absent ]] || echo namespace/argocd ;;
   "get statefulsets,deployments -n argocd"*)
-    if [[ "$FAKE_ARGOCD" == no-controllers ]]; then echo '{"items":[]}'; else echo '{"items":[{},{}]}'; fi ;;
-  "get pods -n argocd"*) echo '{"items":[]}' ;;
+    if [[ "$FAKE_ARGOCD" == no-controllers ]]; then echo '{"items":[]}'
+    else echo '{"items":[{"kind":"StatefulSet","metadata":{"name":"argocd-application-controller"},"spec":{"replicas":1}},{"kind":"Deployment","metadata":{"name":"argocd-applicationset-controller"},"spec":{"replicas":2}}]}'; fi ;;
+  "get pods -n argocd"*)
+    if [[ "$FAKE_ARGO_PODS" == stuck ]]; then echo '{"items":[{}]}'; else echo '{"items":[]}'; fi ;;
   "delete service traefik --namespace traefik"*) touch "${CALLS}.service-deleted" ;;
   "get services --all-namespaces -o json")
     if [[ -e "${CALLS}.service-deleted" ]]; then echo '{"items":[]}'
@@ -110,10 +128,11 @@ cp "${TMP}/home/.aws/config" "${TMP}/config.orig"
 run() { # ANSWERS [VAR=value...]
   local answers="$1"; shift
   CALLS="${TMP}/calls"; OUT="${TMP}/out"
-  : >"$CALLS"; rm -f "${CALLS}.service-deleted"
+  : >"$CALLS"; : >"${CALLS}.plans"; rm -f "${CALLS}.service-deleted" "${CALLS}.pvc-deleted"
   printf '%b' "$answers" | env -u AWS_CONFIG_FILE -u AWS_PROFILE PATH="${BIN}:${PATH}" HOME="${TMP}/home" \
-    CALLS="$CALLS" FAKE_TF_CREDENTIALS=ok FAKE_ARGOCD=present FAKE_LBC_SGS='[]' FAKE_APPLY_RC=0 "$@" \
-    bash "${REPO}/scripts/teardown.sh" >"$OUT" 2>&1
+    CALLS="$CALLS" FAKE_TF_CREDENTIALS=ok FAKE_ARGOCD=present FAKE_ARGO_PODS=gone FAKE_LBC_SGS='[]' \
+    FAKE_APPLY_RC=0 FAKE_PLAN_DRIFT=no FAKE_STORAGE=none "$@" \
+    bash "${REPO}/scripts/teardown.sh" ${RUN_ARGS:+"$RUN_ARGS"} >"$OUT" 2>&1
   RC=$?
 }
 APPROVE='DESTROY-LINKLY\nCONFIRM-DESTROY\n'
@@ -128,7 +147,9 @@ expect "the user's AWS config is unchanged" cmp -s "${TMP}/home/.aws/config" "${
 expect "Argo CD paused before anything is deleted" \
   in_order "scale statefulsets,deployments -n argocd -l app.kubernetes.io/part-of=argocd,app.kubernetes.io/component in (application-controller,applicationset-controller) --replicas=0" \
   "get pods -n argocd" "delete ingress --all" "delete service traefik --namespace traefik"
-expect "only the Argo CD controllers are scaled" test "$(grep -c '^kubectl scale' "$CALLS")" -eq 1
+expect "only the Argo CD controllers are scaled, once" test "$(grep -c '^kubectl scale' "$CALLS")" -eq 1
+expect "original replica counts recorded" output_has "statefulset/argocd-application-controller	1"
+expect "a fresh plan is made after cleanup" test "$(grep -c 'terraform .* plan -destroy' "$CALLS")" -eq 2
 expect "controllers and their namespaces are not touched" bash -c "! grep -Eq 'aws-load-balancer-controller|delete (deployment|namespace|pod)|uninstall' '$CALLS'"
 expect "load balancers, target groups and controller SGs checked before apply" \
   in_order "delete service traefik" "elbv2 describe-load-balancers" "elbv2 describe-target-groups" \
@@ -141,6 +162,8 @@ run "$APPROVE" FAKE_LBC_SGS='["sg-0123"]'
 expect "fails after 60 checks" test "$RC" -ne 0 -a "$(grep -c 'describe-security-groups' "$CALLS")" -eq 60
 expect "lists what remains" output_has "sg-0123"
 expect "Terraform apply not run" not_logged "terraform .* apply"
+expect "deletion had started: reconciliation not restarted" test "$(grep -c '^kubectl scale' "$CALLS")" -eq 1
+expect "deletion had started: recorded counts printed" output_has "kubectl scale deployment/argocd-applicationset-controller -n argocd --replicas=2"
 
 echo "== Argo CD"
 run "$APPROVE" FAKE_ARGOCD=no-controllers
@@ -149,8 +172,41 @@ expect "namespace without controllers: nothing deleted" not_logged "kubectl dele
 run "$APPROVE" FAKE_ARGOCD=absent
 expect "no argocd namespace: continues" test "$RC" -eq 0
 expect "no argocd namespace: nothing scaled" not_logged "kubectl scale"
+
+echo "== confirmations come before anything is paused or deleted"
 run 'no\n'
 expect "cancelled at DESTROY-LINKLY: Argo CD not paused" not_logged "kubectl scale"
+expect "cancelled at DESTROY-LINKLY: nothing deleted" not_logged "kubectl delete"
+run 'DESTROY-LINKLY\nno\n'
+expect "cancelled at CONFIRM-DESTROY: exits 0" test "$RC" -eq 0
+expect "cancelled at CONFIRM-DESTROY: Argo CD not paused" not_logged "kubectl scale"
+expect "cancelled at CONFIRM-DESTROY: nothing deleted" not_logged "kubectl delete"
+expect "cancelled at CONFIRM-DESTROY: no apply" not_logged "terraform .* apply"
+expect "cancelled at CONFIRM-DESTROY: says nothing changed" output_has "Nothing was paused or deleted"
+RUN_ARGS=--delete-storage run 'DESTROY-LINKLY\nno\n' FAKE_STORAGE=one
+expect "cancelled at DELETE-STORAGE: Argo CD not paused" not_logged "kubectl scale"
+expect "cancelled at DELETE-STORAGE: no PVC deleted" not_logged "kubectl delete"
+RUN_ARGS=--delete-storage run 'DESTROY-LINKLY\nDELETE-STORAGE\nno\n' FAKE_STORAGE=one
+expect "storage approved, cancelled at CONFIRM-DESTROY: nothing paused or deleted" \
+  bash -c "! grep -Eq '^kubectl (scale|delete)' '$CALLS'"
+RUN_ARGS=--delete-storage run 'DESTROY-LINKLY\nDELETE-STORAGE\nCONFIRM-DESTROY\n' FAKE_STORAGE=one
+expect "all approved with storage: exits 0" test "$RC" -eq 0
+expect "all approved with storage: pause, then PVC, then ingress, then apply" \
+  in_order "kubectl scale statefulsets,deployments" "delete pvc data --namespace links-dev" "delete ingress --all" "terraform \[teardown-terraform\] apply"
+
+echo "== restoring Argo CD"
+run "$APPROVE" FAKE_ARGO_PODS=stuck
+expect "controllers never stop: fails" test "$RC" -ne 0
+expect "controllers never stop: nothing deleted" not_logged "kubectl delete"
+expect "controllers never stop: application controller restored to 1" logged "scale statefulset/argocd-application-controller -n argocd --replicas=1"
+expect "controllers never stop: ApplicationSet controller restored to 2" logged "scale deployment/argocd-applicationset-controller -n argocd --replicas=2"
+expect "controllers never stop: restore happens after the pause" \
+  in_order "--replicas=0" "scale statefulset/argocd-application-controller -n argocd --replicas=1"
+run "$APPROVE" FAKE_PLAN_DRIFT=yes
+expect "fresh plan differs: refused" output_has "fresh destroy plan differs from the approved plan"
+expect "fresh plan differs: no apply" not_logged "terraform .* apply"
+expect "fresh plan differs after cleanup: reconciliation stays paused" test "$(grep -c '^kubectl scale' "$CALLS")" -eq 1
+expect "fresh plan differs: explains why it stays paused" output_has "Cleanup had already started"
 
 echo "== credentials"
 run "$APPROVE" FAKE_TF_CREDENTIALS=expired

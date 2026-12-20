@@ -39,7 +39,27 @@ CALLER=$(aws sts get-caller-identity --query Arn --output text)
 # Isolate Terraform backend metadata, plan and Kubernetes context.
 umask 077
 TEMP_DIR=$(mktemp -d)
-trap 'rm -rf "$TEMP_DIR"' EXIT
+# If the script stops after pausing Argo CD but before anything was deleted,
+# put the controllers back to their recorded replica counts. Once deletion has
+# started, leave reconciliation paused and print the recorded counts instead.
+RECONCILIATION_PAUSED=false
+DESTRUCTIVE_STARTED=false
+on_exit() {
+    local rc=$?
+    trap - EXIT INT TERM
+    if [ "$RECONCILIATION_PAUSED" = true ] && [ "$rc" -ne 0 ]; then
+        if [ "$DESTRUCTIVE_STARTED" = false ]; then
+            restore_reconciliation || reconciliation_help "Restoring Argo CD failed."
+        else
+            reconciliation_help "Cleanup had already started, so Argo CD reconciliation stays paused."
+        fi
+    fi
+    rm -rf "$TEMP_DIR"
+    exit "$rc"
+}
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 export TF_DATA_DIR="$TEMP_DIR/terraform-data"
 export TF_WORKSPACE=default
 export KUBECONFIG="$TEMP_DIR/kubeconfig"
@@ -156,6 +176,10 @@ make_plan() {
     tf plan -destroy -input=false -lock-timeout=5m -out="$PLAN_FILE" || recovery_help plan
     check_plan
 }
+# The sorted addresses the current plan deletes, to compare a fresh plan with the approved one.
+plan_deletions() {
+    tf show -json "$PLAN_FILE" | jq -ce '[(.resource_changes // [])[] | select(.change.actions == ["delete"]) | .address] | sort'
+}
 
 # Storage cleanup is opt-in and only supports bound EBS CSI volumes with Delete policy.
 inspect_storage() {
@@ -217,6 +241,7 @@ cleanup_storage() {
     prepare_storage
     current=$(storage_snapshot)
     [ "$approved" = "$current" ] || fail "Storage changed after approval. Rerun teardown."
+    DESTRUCTIVE_STARTED=true
     while IFS=$'\t' read -r namespace claim; do
         kubectl delete pvc "$claim" --namespace "$namespace" --wait=true --timeout=10m
     done < "$TEMP_DIR/claims.tsv"
@@ -241,15 +266,27 @@ cleanup_storage() {
 # Stop Argo CD from recreating Ingresses or Services while they are deleted.
 # The load balancer and storage controllers keep running until cleanup ends.
 ARGOCD_CONTROLLERS='app.kubernetes.io/part-of=argocd,app.kubernetes.io/component in (application-controller,applicationset-controller)'
+REPLICAS_FILE="$TEMP_DIR/argocd-replicas.tsv"
 stop_reconciliation() {
     local attempt
     if [ -z "$(kubectl get namespace argocd --ignore-not-found -o name)" ]; then
         echo "No argocd namespace. Nothing to pause."
         return
     fi
+    # Record each controller's replica count so it can be restored exactly.
     kubectl get statefulsets,deployments -n argocd -l "$ARGOCD_CONTROLLERS" -o json |
-        jq -e '.items | type == "array" and length >= 2' >/dev/null ||
+        jq -er '
+            if (.items | type == "array" and length >= 2) and
+               all(.items[]; (.kind == "StatefulSet" or .kind == "Deployment") and
+                   (.metadata.name | type == "string" and test("^[a-z0-9.-]+$")) and
+                   (.spec.replicas | type == "number" and . >= 0 and floor == .))
+            then .items[] | "\(.kind | ascii_downcase)/\(.metadata.name)\t\(.spec.replicas)"
+            else error("unexpected controllers") end
+        ' > "$REPLICAS_FILE" ||
         fail "Argo CD application and ApplicationSet controllers not found; investigate first."
+    echo "Recorded Argo CD controller replicas:"
+    sed 's/^/  /' "$REPLICAS_FILE"
+    RECONCILIATION_PAUSED=true
     kubectl scale statefulsets,deployments -n argocd -l "$ARGOCD_CONTROLLERS" --replicas=0
     for attempt in $(seq 1 30); do
         if kubectl get pods -n argocd -l "$ARGOCD_CONTROLLERS" -o json | jq -e '.items | type == "array" and length == 0' >/dev/null; then
@@ -260,6 +297,25 @@ stop_reconciliation() {
     done
     fail "Argo CD controllers are still running; investigate before deleting load balancers."
 }
+# Used only when nothing has been deleted yet.
+restore_reconciliation() {
+    local resource replicas
+    echo "Nothing has been deleted. Restoring the recorded Argo CD controller replicas." >&2
+    while IFS=$'\t' read -r resource replicas; do
+        kubectl scale "$resource" -n argocd --replicas="$replicas" || return 1
+    done < "$REPLICAS_FILE"
+    RECONCILIATION_PAUSED=false
+}
+reconciliation_help() {
+    local resource replicas
+    echo "WARNING: $1" >&2
+    echo "Do not restart reconciliation until the team decides whether to finish or abandon the teardown." >&2
+    echo "Recorded replica counts, to restore them deliberately:" >&2
+    while IFS=$'\t' read -r resource replicas; do
+        echo "  kubectl scale $resource -n argocd --replicas=$replicas" >&2
+    done < "$REPLICAS_FILE"
+}
+cancel() { echo "Teardown cancelled. Nothing was paused or deleted."; exit 0; }
 
 # Inspect the cluster and proposed destroy plan before any destructive action.
 if [ "$CLUSTER_COUNT" -eq 1 ]; then
@@ -269,21 +325,33 @@ if [ "$CLUSTER_COUNT" -eq 1 ]; then
     prepare_storage
 fi
 make_plan
+APPROVED_DELETIONS=$(plan_deletions) || fail "Unable to read the destroy plan."
 printf '\nIdentity: %s\nAccount: %s\nRegion: %s\nCluster: %s\nPlatform state: %s\nRetained IAM state: %s\n' \
     "$CALLER" "$ACCOUNT" "$AWS_REGION" "${CLUSTER_NAME:-none}" "$PLATFORM_KEY" "$FOUNDATION_KEY"
-echo "Confirm the team has approved teardown, paused deployment/reconciliation and reviewed application data."
+echo "Confirm the team has approved teardown, paused deployment and reviewed application data."
+# Every confirmation is collected here, before anything is paused or deleted,
+# so cancelling never leaves the running platform degraded.
 if [ "$CLUSTER_COUNT" -eq 1 ]; then
     echo "WARNING: Argo CD reconciliation will be paused and Kubernetes ingress and LoadBalancer services deleted."
     read -r -p "Type DESTROY-LINKLY to continue: " CONFIRMATION
-    [ "$CONFIRMATION" = DESTROY-LINKLY ] || { echo "Teardown cancelled."; exit 0; }
-    stop_reconciliation
-    if [ "$STORAGE_COUNT" -gt 0 ]; then
+    [ "$CONFIRMATION" = DESTROY-LINKLY ] || cancel
+    if [ "${STORAGE_COUNT:-0}" -gt 0 ]; then
         read -r -p "Type DELETE-STORAGE to permanently delete the listed PVCs and EBS data: " APPROVAL
-        [ "$APPROVAL" = DELETE-STORAGE ] || { echo "Teardown cancelled."; exit 0; }
+        [ "$APPROVAL" = DELETE-STORAGE ] || cancel
+    fi
+    echo "After cleanup, Terraform plans again and applies only if that plan deletes exactly the resources above."
+fi
+read -r -p "Type CONFIRM-DESTROY to apply the reviewed plan: " APPROVAL
+[ "$APPROVAL" = CONFIRM-DESTROY ] || cancel
+
+if [ "$CLUSTER_COUNT" -eq 1 ]; then
+    stop_reconciliation
+    if [ "${STORAGE_COUNT:-0}" -gt 0 ]; then
         cleanup_storage
     fi
     check_storage_empty
     # Keep controllers running until their AWS resources have been removed.
+    DESTRUCTIVE_STARTED=true
     kubectl delete ingress --all --all-namespaces --wait=true --timeout=10m
     LOAD_BALANCERS=$(kubectl get services --all-namespaces -o json | jq -r '
         if (.items | type) != "array" then error("Invalid services response") else
@@ -298,8 +366,10 @@ if [ "$CLUSTER_COUNT" -eq 1 ]; then
     kubectl get ingress --all-namespaces -o json | jq -e '.items | type == "array" and length == 0' >/dev/null || fail "Ingress resources remain."
     kubectl get services --all-namespaces -o json | jq -e '.items | type == "array" and all(.[]; .spec.type != "LoadBalancer")' >/dev/null || fail "LoadBalancer services remain."
     check_storage_empty
-    # Generate a fresh plan after Kubernetes cleanup.
+    # Plan again after Kubernetes cleanup; apply only what was approved.
     make_plan
+    [ "$(plan_deletions)" = "$APPROVED_DELETIONS" ] ||
+        fail "The fresh destroy plan differs from the approved plan. Review it and rerun teardown."
 fi
 # Check every state-managed VPC, including VPC-only deployments, for load balancers,
 # target groups and AWS Load Balancer Controller security groups. Nothing is
@@ -331,15 +401,6 @@ check_foundation() {
     current=$(state_fingerprint "$FOUNDATION_KEY") || fail "Unable to verify foundation state."
     [ "$current" = "$FOUNDATION_BEFORE" ] || fail "Foundation state changed; investigate before continuing."
 }
-check_foundation
-read -r -p "Type CONFIRM-DESTROY to apply the reviewed plan: " APPROVAL
-if [ "$APPROVAL" != CONFIRM-DESTROY ]; then
-    echo "Terraform destruction cancelled. Any completed Kubernetes cleanup is not reversed."
-    if [ "$CLUSTER_COUNT" -eq 1 ]; then
-        echo "Argo CD controllers stay scaled to 0; scale them back up if the platform is kept."
-    fi
-    exit 0
-fi
 check_foundation
 tf apply -input=false -lock-timeout=5m "$PLAN_FILE" || recovery_help apply
 
