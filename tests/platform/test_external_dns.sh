@@ -127,7 +127,7 @@ expect "other environment tried from prod" logged 'dry-run links-prod {"h":\["ga
 expect "wildcards tried" logged 'dry-run links-dev {"h":\["\*.links.dev.linkly-project.co.uk"\]'
 expect "target annotation tried" logged '"a":\["external-dns.alpha.kubernetes.io/target"\]'
 expect "legacy class annotation tried" logged '"a":\["kubernetes.io/ingress.class"\],"c":null'
-expect "own host with TLS admitted" logged 'dry-run links-dev {"h":\["gate-check.links.dev.linkly-project.co.uk","gate-check.links.dev.linkly-project.co.uk"\]' 
+expect "own host with TLS admitted" logged 'dry-run links-dev {"h":\["gate-check.links.dev.linkly-project.co.uk","gate-check.links.dev.linkly-project.co.uk"\]'
 expect "only dry runs before the install (nothing stored)" bash -c "
   first=\$(grep -n 'apply --server-side' '$CALLS' | head -1 | cut -d: -f1)
   last=\$(grep -n 'apply --dry-run=server' '$CALLS' | tail -1 | cut -d: -f1)
