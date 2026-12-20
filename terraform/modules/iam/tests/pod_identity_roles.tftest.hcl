@@ -1,0 +1,304 @@
+# Offline checks for the Pod Identity roles and the PassRole guardrails.
+# The real AWS provider renders the policy documents; no AWS API is called:
+# credentials are fake, account lookups are skipped and every managed resource
+# is overridden, so `apply` only evaluates the documents. Data sources that
+# refer to roles are read at apply time, which is why the runs use apply. Run from terraform/modules/iam:
+#   terraform init -backend=false && terraform test
+
+provider "aws" {
+  region                      = "eu-west-2"
+  access_key                  = "offline-test"
+  secret_key                  = "offline-test"
+  skip_credentials_validation = true
+  skip_requesting_account_id  = true
+  skip_metadata_api_check     = true
+  skip_region_validation      = true
+}
+
+variables {
+  project_name        = "linkly"
+  github_repository   = "golden-path-teambravo@363236741/golden-path@1477074510"
+  aws_region          = "eu-west-2"
+  state_bucket_name   = "linkly-tfstate-111122223333-eu-west-2"
+  platform_state_key  = "platform/terraform.tfstate"
+  resources_state_key = "resources/terraform.tfstate"
+
+  tags = {
+    team        = "platform"
+    service     = "iam"
+    environment = "shared"
+    cost-centre = "platform"
+  }
+
+  # Pod Identity roles that may be passed to EKS Pod Identity
+  expected_pod_identity_roles = [
+    "arn:aws:iam::111122223333:role/linkly-hello-worker-role",
+    "arn:aws:iam::111122223333:role/linkly-aws-load-balancer-controller-role",
+  ]
+
+  # Every role the apply role may pass, to any service
+  expected_passable_roles = [
+    "arn:aws:iam::111122223333:role/linkly-eks-cluster-role",
+    "arn:aws:iam::111122223333:role/linkly-eks-node-role",
+    "arn:aws:iam::111122223333:role/linkly-vpc-cni-role",
+    "arn:aws:iam::111122223333:role/linkly-hello-worker-role",
+    "arn:aws:iam::111122223333:role/linkly-aws-load-balancer-controller-role",
+  ]
+}
+
+override_data {
+  target = data.aws_caller_identity.current
+  values = { account_id = "111122223333" }
+}
+
+override_resource {
+  target = aws_iam_openid_connect_provider.github
+  values = { arn = "arn:aws:iam::111122223333:oidc-provider/token.actions.githubusercontent.com" }
+}
+
+override_resource {
+  target = aws_iam_role.eks_cluster
+  values = { arn = "arn:aws:iam::111122223333:role/linkly-eks-cluster-role" }
+}
+
+override_resource {
+  target = aws_iam_role.eks_node
+  values = { arn = "arn:aws:iam::111122223333:role/linkly-eks-node-role" }
+}
+
+override_resource {
+  target = aws_iam_role.vpc_cni
+  values = { arn = "arn:aws:iam::111122223333:role/linkly-vpc-cni-role" }
+}
+
+override_resource {
+  target = aws_iam_role.worker
+  values = { arn = "arn:aws:iam::111122223333:role/linkly-hello-worker-role" }
+}
+
+override_resource {
+  target = aws_iam_role.load_balancer_controller
+  values = { arn = "arn:aws:iam::111122223333:role/linkly-aws-load-balancer-controller-role" }
+}
+
+override_resource {
+  target = aws_iam_role.terraform_plan
+  values = { arn = "arn:aws:iam::111122223333:role/linkly-terraform-plan-role" }
+}
+
+override_resource {
+  target = aws_iam_role.terraform_apply
+  values = { arn = "arn:aws:iam::111122223333:role/linkly-terraform-apply-role" }
+}
+
+override_resource {
+  target = aws_iam_role.resources_plan
+  values = { arn = "arn:aws:iam::111122223333:role/linkly-resources-plan-role" }
+}
+
+override_resource {
+  target = aws_iam_role.resources_apply
+  values = { arn = "arn:aws:iam::111122223333:role/linkly-resources-apply-role" }
+}
+
+override_resource {
+  target = aws_iam_policy.foundation_boundary
+  values = { arn = "arn:aws:iam::111122223333:policy/linkly-foundation-boundary" }
+}
+
+override_resource {
+  target = aws_iam_policy.plan_boundary
+  values = { arn = "arn:aws:iam::111122223333:policy/linkly-plan-boundary" }
+}
+
+override_resource {
+  target = aws_iam_policy.resources_boundary
+  values = { arn = "arn:aws:iam::111122223333:policy/linkly-resources-boundary" }
+}
+
+override_resource {
+  target = aws_iam_policy.service_boundary
+  values = { arn = "arn:aws:iam::111122223333:policy/linkly-svc-boundary" }
+}
+
+# Resources without computed values the checks need: overridden so that
+# nothing is sent to AWS when the run block applies
+override_resource {
+  target = aws_iam_role_policy.terraform_plan
+}
+
+override_resource {
+  target = aws_iam_role_policy.terraform_apply
+}
+
+override_resource {
+  target = aws_iam_role_policy.resources_plan
+}
+
+override_resource {
+  target = aws_iam_role_policy.resources_apply
+}
+
+override_resource {
+  target = aws_iam_role_policy.worker_queue
+}
+
+override_resource {
+  target = aws_iam_role_policy.load_balancer_controller
+}
+
+override_resource {
+  target = aws_iam_role_policy_attachment.eks_cluster
+}
+
+override_resource {
+  target = aws_iam_role_policy_attachment.eks_worker_node
+}
+
+override_resource {
+  target = aws_iam_role_policy_attachment.eks_node_ecr
+}
+
+override_resource {
+  target = aws_iam_role_policy_attachment.vpc_cni
+}
+
+run "foundation_boundary" {
+  command = apply
+
+  # IAM limit for a customer managed policy, whitespace excluded
+  assert {
+    condition     = length(aws_iam_policy.foundation_boundary.policy) <= 6144
+    error_message = "The foundation boundary is ${length(aws_iam_policy.foundation_boundary.policy)} characters, over the 6,144 IAM limit."
+  }
+
+  assert {
+    condition = toset(flatten([
+      for s in jsondecode(aws_iam_policy.foundation_boundary.policy).Statement : flatten([s.Resource])
+      if s.Effect == "Allow" && contains(flatten([s.Action]), "iam:PassRole")
+    ])) == toset(var.expected_passable_roles)
+    error_message = "The boundary allows PassRole on roles other than the approved list."
+  }
+
+  assert {
+    condition = alltrue([
+      for s in jsondecode(aws_iam_policy.foundation_boundary.policy).Statement :
+      can(s.Condition.StringEquals["iam:PassedToService"])
+      if s.Effect == "Allow" && contains(flatten([s.Action]), "iam:PassRole")
+    ])
+    error_message = "Every PassRole allowance in the boundary must name the receiving service."
+  }
+
+  # Pod Identity roles may be passed to pods.eks.amazonaws.com and nothing else
+  assert {
+    condition = toset(flatten([
+      for s in jsondecode(aws_iam_policy.foundation_boundary.policy).Statement : flatten([s.Resource])
+      if s.Effect == "Allow" && contains(flatten([s.Action]), "iam:PassRole") &&
+      toset(flatten([try(s.Condition.StringEquals["iam:PassedToService"], [])])) == toset(["pods.eks.amazonaws.com"])
+    ])) == toset(var.expected_pod_identity_roles)
+    error_message = "Only the approved Pod Identity roles may be passed to pods.eks.amazonaws.com alone."
+  }
+
+  assert {
+    condition = anytrue([
+      for s in jsondecode(aws_iam_policy.foundation_boundary.policy).Statement :
+      s.Effect == "Deny" && contains(flatten([s.Action]), "iam:PassRole") &&
+      toset(flatten([try(s.NotResource, [])])) == toset(var.expected_passable_roles)
+    ])
+    error_message = "The boundary must deny PassRole on every role outside the approved list."
+  }
+
+  assert {
+    condition = length(setintersection(toset(var.expected_pod_identity_roles), toset(flatten([
+      for s in jsondecode(aws_iam_policy.foundation_boundary.policy).Statement : flatten([s.Resource])
+      if s.Effect == "Allow" && contains(flatten([s.Action]), "iam:PassRole") &&
+      toset(flatten([try(s.Condition.StringEquals["iam:PassedToService"], [])])) != toset(["pods.eks.amazonaws.com"])
+    ])))) == 0
+    error_message = "The boundary must not let Pod Identity roles be passed to any other service."
+  }
+}
+
+run "terraform_apply_policy" {
+  command = apply
+
+  assert {
+    condition = toset(flatten([
+      for s in jsondecode(aws_iam_role_policy.terraform_apply.policy).Statement : flatten([s.Resource])
+      if s.Effect == "Allow" && contains(flatten([s.Action]), "iam:PassRole")
+    ])) == toset(var.expected_passable_roles)
+    error_message = "The apply policy allows PassRole on roles other than the approved list."
+  }
+
+  assert {
+    condition = toset(flatten([
+      for s in jsondecode(aws_iam_role_policy.terraform_apply.policy).Statement : flatten([s.Resource])
+      if s.Effect == "Allow" && contains(flatten([s.Action]), "iam:PassRole") &&
+      toset(flatten([try(s.Condition.StringEquals["iam:PassedToService"], [])])) == toset(["pods.eks.amazonaws.com"])
+    ])) == toset(var.expected_pod_identity_roles)
+    error_message = "The apply policy must pass Pod Identity roles to pods.eks.amazonaws.com only."
+  }
+
+  assert {
+    condition = length(setintersection(toset(var.expected_pod_identity_roles), toset(flatten([
+      for s in jsondecode(aws_iam_role_policy.terraform_apply.policy).Statement : flatten([s.Resource])
+      if s.Effect == "Allow" && contains(flatten([s.Action]), "iam:PassRole") &&
+      toset(flatten([try(s.Condition.StringEquals["iam:PassedToService"], [])])) != toset(["pods.eks.amazonaws.com"])
+    ])))) == 0
+    error_message = "The apply policy must not let Pod Identity roles be passed to any other service."
+  }
+}
+
+run "load_balancer_controller_role" {
+  command = apply
+
+  assert {
+    condition = (
+      jsondecode(aws_iam_role.load_balancer_controller.assume_role_policy).Statement[0].Principal.Service == "pods.eks.amazonaws.com" &&
+      jsondecode(aws_iam_role.load_balancer_controller.assume_role_policy).Statement[0].Condition.StringEquals["aws:RequestTag/kubernetes-namespace"] == "aws-load-balancer-controller" &&
+      jsondecode(aws_iam_role.load_balancer_controller.assume_role_policy).Statement[0].Condition.StringEquals["aws:RequestTag/kubernetes-service-account"] == "aws-load-balancer-controller" &&
+      jsondecode(aws_iam_role.load_balancer_controller.assume_role_policy).Statement[0].Condition.StringEquals["aws:RequestTag/eks-cluster-name"] == "linkly-eks"
+    )
+    error_message = "The controller role must trust only Pod Identity for its own service account in linkly-eks."
+  }
+
+  # Inline role policy limit
+  assert {
+    condition     = length(aws_iam_role_policy.load_balancer_controller.policy) <= 10240
+    error_message = "The controller policy is over the 10,240-character inline policy limit."
+  }
+
+  # No wildcard actions and no ALB-only services
+  assert {
+    condition = alltrue(flatten([
+      for s in jsondecode(aws_iam_role_policy.load_balancer_controller.policy).Statement : [
+        for a in flatten([s.Action]) :
+        !strcontains(a, "*") && !contains(["wafv2", "waf-regional", "shield", "acm", "cognito-idp"], split(":", a)[0])
+      ]
+    ]))
+    error_message = "The controller policy must not use wildcard actions or ALB-only services."
+  }
+
+  # Only read-only actions may apply to every resource
+  assert {
+    condition = alltrue([
+      for s in jsondecode(aws_iam_role_policy.load_balancer_controller.policy).Statement :
+      alltrue([for a in flatten([s.Action]) : can(regex(":(Describe|Get|Validate)", a))])
+      if contains(flatten([s.Resource]), "*")
+    ])
+    error_message = "Only Describe, Get and Validate actions may use Resource \"*\"."
+  }
+
+  # Deleting load balancers, target groups and security groups needs this cluster's tag
+  assert {
+    condition = alltrue([
+      for s in jsondecode(aws_iam_role_policy.load_balancer_controller.policy).Statement :
+      try(s.Condition.StringEquals["aws:ResourceTag/elbv2.k8s.aws/cluster"], "") == "linkly-eks"
+      if length(setintersection(toset(flatten([s.Action])), toset([
+        "elasticloadbalancing:DeleteLoadBalancer",
+        "elasticloadbalancing:DeleteTargetGroup",
+        "ec2:DeleteSecurityGroup",
+      ]))) > 0
+    ])
+    error_message = "Delete actions must be limited to resources tagged for linkly-eks."
+  }
+}

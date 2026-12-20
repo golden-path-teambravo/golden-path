@@ -289,14 +289,15 @@ data "aws_iam_policy_document" "foundation_boundary" {
     }
   }
 
-  # Restrict worker role passing to Pod Identity only
+  # Restrict Pod Identity roles to being passed to EKS Pod Identity only
   statement {
-    sid     = "PassWorkerRole"
+    sid     = "PassPodIdentityRoles"
     effect  = "Allow"
     actions = ["iam:PassRole"]
 
     resources = [
-      aws_iam_role.worker.arn
+      aws_iam_role.worker.arn,
+      aws_iam_role.load_balancer_controller.arn
     ]
 
     condition {
@@ -385,7 +386,8 @@ data "aws_iam_policy_document" "foundation_boundary" {
       aws_iam_role.eks_cluster.arn,
       aws_iam_role.eks_node.arn,
       aws_iam_role.vpc_cni.arn,
-      aws_iam_role.worker.arn
+      aws_iam_role.worker.arn,
+      aws_iam_role.load_balancer_controller.arn
     ]
   }
 }
