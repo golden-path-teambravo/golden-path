@@ -67,3 +67,8 @@ variable "squad_principal_arns" {
   type        = map(string)
   default     = {}
 }
+variable "enable_external_dns" {
+  description = "Associate the ExternalDNS role with its service account (TEAMBRAVO-85). Keep false until the project zone exists and the Ingress hostname policy is enforced; see kubernetes/platform/README.md."
+  type        = bool
+  default     = false
+}
