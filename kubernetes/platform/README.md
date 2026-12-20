@@ -121,7 +121,7 @@ Then `scripts/enable-external-dns.sh` (with `AWS_ACCOUNT_ID`, `CLUSTER_NAME`, `A
   - there is at least one squad namespace (labels `team` and `environment`), and in **every** one of them server-side dry runs are denied by that policy through that binding for each of:
     - a host outside the project domain;
     - another squad's host (a real squad when there is one) and the squad's own host in the other environment;
-    - a lookalike squad name (`gate-check.x<squad>.…`), which catches a suffix check without a label boundary;
+    - a lookalike squad name (`gate-check.x<squad>.dev.<domain>`), which catches a suffix check without a label boundary;
     - wildcard hosts, both above the squad (`*.dev.<domain>`) and inside it (`*.<squad>.dev.<domain>`);
     - the namespace's own host with an `external-dns.alpha.kubernetes.io/hostname` or `external-dns.alpha.kubernetes.io/target` annotation;
     - the namespace's own host with a `spec.tls` host it does not own;
