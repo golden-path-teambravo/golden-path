@@ -191,7 +191,7 @@ with tarfile.open(os.path.join(CHARTS, "external-dns-1.24.0.tgz")) as t:
 expect("chart file is external-dns 1.24.0 (app 0.24.0)", meta["version"] == "1.24.0" and meta["appVersion"] == "0.24.0")
 edns = [d for d in yaml.safe_load_all(subprocess.run(
     ["helm", "template", "external-dns", os.path.join(CHARTS, "external-dns-1.24.0.tgz"), "--namespace", "external-dns",
-     "--values", os.path.join(EDNS_DIR, "values.yaml"), "--set-string", "domainFilters[0]=linkly-project.co.uk",
+     "--values", os.path.join(EDNS_DIR, "values.yaml"), "--set-string", "domainFilters[0]=linkly.test",
      "--set-string", "extraArgs.zone-id-filter=Z0123456789ABCDEFGHIJ"],
     check=True, capture_output=True, text=True).stdout) if d]
 epod = one(edns, "Deployment")["spec"]["template"]["spec"]
@@ -199,12 +199,17 @@ eargs = epod["containers"][0]["args"]
 expect("only the Ingress source, Ingresses of class traefik only",
        [a for a in eargs if a.startswith("--source=")] == ["--source=ingress"] and "--ingress-class=traefik" in eargs)
 expect("limited to the project zone ID and domain, public zones",
-       {"--zone-id-filter=Z0123456789ABCDEFGHIJ", "--domain-filter=linkly-project.co.uk", "--aws-zone-type=public"} <= set(eargs)
+       {"--zone-id-filter=Z0123456789ABCDEFGHIJ", "--domain-filter=linkly.test", "--aws-zone-type=public"} <= set(eargs)
        and len([a for a in eargs if a.startswith(("--zone-id-filter", "--domain-filter"))]) == 2)
 expect("TXT registry with a stable owner ID, sync policy",
        {"--registry=txt", "--txt-owner-id=linkly-eks", "--policy=sync", "--provider=aws"} <= set(eargs))
 expect("manages only A and AAAA (plus its TXT records), matching the IAM policy",
        [a for a in eargs if a.startswith("--managed-record-types")] == ["--managed-record-types=A", "--managed-record-types=AAAA"])
+expect("hosts from spec.rules only: spec.tls hosts ignored",
+       "--ignore-ingress-tls-spec" in eargs and not any(a.startswith("--ignore-ingress-rules-spec") for a in eargs))
+expect("no --ignore-hostname-annotation or --fqdn-template (0.24.0 refuses the first without the second;"
+       " the hostname policy denies external-dns annotations instead)",
+       not any(a.startswith(("--ignore-hostname-annotation", "--fqdn-template")) for a in eargs))
 expect("no zone tag filter (the IAM policy has no ListTagsForResources)",
        not any(a.startswith("--aws-zone-tags") for a in eargs))
 erules = [r for d in edns if d["kind"] == "ClusterRole" for r in d["rules"]]

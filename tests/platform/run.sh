@@ -46,7 +46,7 @@ if command -v kubeconform >/dev/null; then
       --set-string clusterName=linkly-eks,region=eu-west-2,vpcId=vpc-0123456789abcdef0; echo "---"
     helm template external-dns "${CHART_DIR}"/external-dns-*.tgz -n external-dns \
       -f "${REPO}/kubernetes/platform/external-dns/values.yaml" \
-      --set-string 'domainFilters[0]=linkly-project.co.uk,extraArgs.zone-id-filter=Z0123456789ABCDEFGHIJ'
+      --set-string 'domainFilters[0]=linkly.test,extraArgs.zone-id-filter=Z0123456789ABCDEFGHIJ'
   } >"${WORK}/all.yaml"
   kubeconform -strict -summary -kubernetes-version "${KUBE_VERSION:-1.36.0}" "${WORK}/all.yaml" || rc=1
 else

@@ -9,10 +9,13 @@
 #   - the zone exists, is public and is for PROJECT_DOMAIN, and the ExternalDNS
 #     Pod Identity association exists (terraform/platform enable_external_dns);
 #   - the Ingress hostname-ownership policy is in force: the binding denies, the
-#     policy fails closed, and in EVERY squad namespace a server-side dry run of
-#     an Ingress for a host outside the project domain is denied by that policy,
-#     while one for the namespace's own name (service.squad.dev.domain in dev,
-#     service.squad.domain in prod) is admitted. Dry runs store nothing.
+#     policy fails closed, and in EVERY squad namespace server-side dry runs show
+#     that policy denying hosts outside the namespace's own names (outside the
+#     domain, another squad, the other environment, lookalike names, wildcards),
+#     external-dns annotations, TLS hosts it does not own and Ingresses selected
+#     by the legacy class annotation, while admitting the namespace's own name
+#     (service.squad.dev.domain in dev, service.squad.domain in prod), with or
+#     without TLS for it. Dry runs store nothing.
 #
 # Environment: AWS_ACCOUNT_ID, CLUSTER_NAME, AWS_REGION; optional CHART_DIR.
 set -euo pipefail
@@ -106,45 +109,68 @@ jq -e --arg p "$HOSTNAME_POLICY" '.spec.policyName == $p and ((.spec.validationA
 squads="$(kc get namespaces -l team,environment -o json |
   jq -r '.items[] | [.metadata.name, .metadata.labels.team, .metadata.labels.environment] | @tsv')"
 [[ -n "$squads" ]] || fail "no squad namespaces (labels team and environment) found"
-dry_run_ingress() { # NAMESPACE HOST
-  kc apply --dry-run=server -o name -f - <<EOF
-apiVersion: networking.k8s.io/v1
-kind: Ingress
-metadata:
-  name: external-dns-gate-check
-  namespace: $1
-spec:
-  ingressClassName: traefik
-  rules:
-    - host: $2
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: gate-check
-                port:
-                  number: 80
-EOF
+teams="$(cut -f2 <<<"$squads" | sort -u)"
+
+# An Ingress for HOST in NAMESPACE, as JSON. Each check below changes one thing.
+ingress() { # NAMESPACE HOST
+  jq -n --arg ns "$1" --arg host "$2" '{
+    apiVersion: "networking.k8s.io/v1", kind: "Ingress",
+    metadata: {name: "external-dns-gate-check", namespace: $ns},
+    spec: {ingressClassName: "traefik", rules: [{host: $host, http: {paths: [{
+      path: "/", pathType: "Prefix",
+      backend: {service: {name: "gate-check", port: {number: 80}}}}]}}]}}'
 }
+DENIED_BY="ValidatingAdmissionPolicy '${HOSTNAME_POLICY}' with binding '${HOSTNAME_POLICY_BINDING}' denied request"
+expect_denied() { # NAMESPACE WHAT INGRESS_JSON
+  if kc apply --dry-run=server -o name -f - <<<"$3" >"${WORK}/out" 2>&1; then
+    fail "$1: $2 was admitted; the hostname policy must deny it before ExternalDNS is enabled"
+  fi
+  grep -qF "$DENIED_BY" "${WORK}/out" ||
+    fail "$1: $2 was rejected, but not by ${HOSTNAME_POLICY} through ${HOSTNAME_POLICY_BINDING}: $(cat "${WORK}/out")"
+}
+expect_admitted() { # NAMESPACE WHAT INGRESS_JSON
+  kc apply --dry-run=server -o name -f - <<<"$3" >"${WORK}/out" 2>&1 ||
+    fail "$1: $2 was rejected: $(cat "${WORK}/out")"
+}
+
+# ExternalDNS publishes every host in spec.rules and spec.tls, every host in
+# the external-dns.alpha.kubernetes.io/hostname annotation, and uses the target
+# annotation instead of the NLB. It also selects Ingresses that name the class
+# in the legacy kubernetes.io/ingress.class annotation. ExternalDNS 0.24.0
+# cannot ignore the hostname annotation without --fqdn-template, so the policy
+# itself must deny each of these. Wildcard hosts are denied outright.
 checked=0
 while IFS=$'\t' read -r ns team env; do
   case "$env" in
-    dev) own="gate-check.${team}.dev.${PROJECT_DOMAIN}" ;;
-    prod) own="gate-check.${team}.${PROJECT_DOMAIN}" ;;
+    dev) suffix="dev.${PROJECT_DOMAIN}"; other_env_suffix="${PROJECT_DOMAIN}" ;;
+    prod) suffix="${PROJECT_DOMAIN}"; other_env_suffix="dev.${PROJECT_DOMAIN}" ;;
     *) fail "namespace ${ns} has unexpected environment ${env}" ;;
   esac
-  if dry_run_ingress "$ns" "gate-check.outside-project.invalid" >"${WORK}/out" 2>&1; then
-    fail "${ns}: an Ingress for a host outside ${PROJECT_DOMAIN} was admitted; the hostname policy does not cover this namespace"
-  fi
-  grep -q "$HOSTNAME_POLICY" "${WORK}/out" ||
-    fail "${ns}: the outside host was rejected, but not by ${HOSTNAME_POLICY}: $(cat "${WORK}/out")"
-  dry_run_ingress "$ns" "$own" >"${WORK}/out" 2>&1 ||
-    fail "${ns}: an Ingress for its own name ${own} was rejected: $(cat "${WORK}/out")"
+  own="gate-check.${team}.${suffix}"
+  other_team="$(grep -vxF "$team" <<<"$teams" | head -1 || true)"
+  other_team="${other_team:-${team}-other}"
+  other_squad="gate-check.${other_team}.${suffix}"
+
+  expect_denied "$ns" "a host outside ${PROJECT_DOMAIN}" "$(ingress "$ns" gate-check.outside-project.invalid)"
+  expect_denied "$ns" "another squad's host (${other_squad})" "$(ingress "$ns" "$other_squad")"
+  expect_denied "$ns" "its own squad's host in the other environment" "$(ingress "$ns" "gate-check.${team}.${other_env_suffix}")"
+  expect_denied "$ns" "a lookalike squad host (gate-check.x${team}.${suffix})" "$(ingress "$ns" "gate-check.x${team}.${suffix}")"
+  expect_denied "$ns" "a wildcard host above its squad (*.${suffix})" "$(ingress "$ns" "*.${suffix}")"
+  expect_denied "$ns" "a wildcard host inside its squad (*.${team}.${suffix})" "$(ingress "$ns" "*.${team}.${suffix}")"
+  expect_denied "$ns" "an external-dns hostname annotation" "$(ingress "$ns" "$own" |
+    jq --arg h "$other_squad" '.metadata.annotations["external-dns.alpha.kubernetes.io/hostname"] = $h')"
+  expect_denied "$ns" "an external-dns target annotation" "$(ingress "$ns" "$own" |
+    jq '.metadata.annotations["external-dns.alpha.kubernetes.io/target"] = "192.0.2.10"')"
+  expect_denied "$ns" "a TLS host it does not own" "$(ingress "$ns" "$own" |
+    jq --arg h "$other_squad" '.spec.tls = [{hosts: [$h], secretName: "gate-check-tls"}]')"
+  expect_denied "$ns" "another squad's host selected by the legacy class annotation" "$(ingress "$ns" "$other_squad" |
+    jq 'del(.spec.ingressClassName) | .metadata.annotations["kubernetes.io/ingress.class"] = "traefik"')"
+  expect_admitted "$ns" "an Ingress for its own name ${own}" "$(ingress "$ns" "$own")"
+  expect_admitted "$ns" "an Ingress for its own name with TLS for the same name" "$(ingress "$ns" "$own" |
+    jq --arg h "$own" '.spec.tls = [{hosts: [$h], secretName: "gate-check-tls"}]')"
   checked=$((checked + 1))
 done <<<"$squads"
-echo "    denied outside hosts and admitted own hosts in ${checked} squad namespaces (dry run)"
+echo "    hostname policy denied 10 bypass attempts and admitted own hosts in ${checked} squad namespaces (dry run)"
 
 # --- install -----------------------------------------------------------------
 echo "==> Installing ExternalDNS ${version} for zone ${ZONE_ID} (${PROJECT_DOMAIN})"

@@ -43,19 +43,36 @@ case "$*" in
     [[ "$FAKE_POLICY" == missing ]] && { echo 'Error from server (NotFound)' >&2; exit 1; }
     printf '{"spec":{"failurePolicy":"%s"}}\n' "$FAKE_FAILURE_POLICY" ;;
   *"get validatingadmissionpolicybinding ingress-hostnames-binding -o json")
-    printf '{"spec":{"policyName":"ingress-hostnames","validationActions":%s}}\n' "$FAKE_ACTIONS" ;;
+    printf '{"spec":{"policyName":"%s","validationActions":%s}}\n' "$FAKE_BINDING_POLICY" "$FAKE_ACTIONS" ;;
   *"get namespaces -l team,environment -o json")
+    [[ "$FAKE_NO_SQUADS" == yes ]] && { echo '{"items":[]}'; exit 0; }
     echo '{"items":[{"metadata":{"name":"links-dev","labels":{"team":"links","environment":"dev"}}},
-                    {"metadata":{"name":"links-prod","labels":{"team":"links","environment":"prod"}}}]}' ;;
+                    {"metadata":{"name":"links-prod","labels":{"team":"links","environment":"prod"}}},
+                    {"metadata":{"name":"payments-dev","labels":{"team":"payments","environment":"dev"}}}]}' ;;
   *"apply --dry-run=server"*)
-    body="$(cat)"; ns="$(sed -n 's/^  namespace: //p' <<<"$body")"; host="$(sed -n 's/^    - host: //p' <<<"$body")"
-    echo "dry-run ${ns} ${host}" >>"$CALLS"
-    allowed="*.links.dev.linkly-project.co.uk"; [[ "$ns" == links-prod ]] && allowed="*.links.linkly-project.co.uk"
-    # FAKE_GAP: a namespace the policy does not cover; FAKE_OTHER: rejected by something else
-    if [[ "$ns" == "$FAKE_GAP" ]]; then echo "ingress.networking.k8s.io/external-dns-gate-check created (server dry run)"; exit 0; fi
-    if [[ "$host" == $allowed && "$FAKE_REJECT_OWN" != yes ]]; then echo "ingress.networking.k8s.io/external-dns-gate-check created (server dry run)"; exit 0; fi
+    body="$(cat)"; ns="$(jq -r .metadata.namespace <<<"$body")"
+    echo "dry-run ${ns} $(jq -c '{h: ([.spec.rules[]?.host] + [.spec.tls[]?.hosts[]?]), a: ((.metadata.annotations // {}) | keys), c: .spec.ingressClassName}' <<<"$body")" >>"$CALLS"
+    admitted() { echo "ingress.networking.k8s.io/external-dns-gate-check created (server dry run)"; exit 0; }
+    # FAKE_GAP: a namespace the policy does not cover
+    [[ "$ns" == "$FAKE_GAP" ]] && admitted
+    # The policy: every host is one label under the namespace's own squad and
+    # environment, no external-dns annotations. FAKE_WEAK gives it one hole.
+    if [[ "$FAKE_REJECT_OWN" != yes ]] && jq -e --arg ns "$ns" --arg weak "$FAKE_WEAK" '
+      ($ns | split("-")) as [$team, $env] |
+      (if $env == "dev" then "dev.linkly-project.co.uk" else "linkly-project.co.uk" end) as $sfx |
+      ("\\.\($team)\\.\($sfx | gsub("\\."; "\\."))$") as $own |
+      ([.spec.rules[]?.host] + (if $weak == "rules-only" then [] else [.spec.tls[]?.hosts[]?] end)) as $hosts |
+      if $weak == "class-name-only" and .spec.ingressClassName == null then true else
+        all($hosts[];
+          if $weak == "domain-only" then endswith(".linkly-project.co.uk")
+          elif $weak == "suffix-only" then endswith("\($team).\($sfx)")
+          elif $weak == "wildcard" then test("^[a-z0-9*-]+" + $own)
+          else test("^[a-z0-9-]+" + $own) end) and
+        ($weak == "no-annotations" or
+         all((.metadata.annotations // {}) | keys[]; startswith("external-dns.alpha.kubernetes.io/") | not))
+      end' <<<"$body" >/dev/null; then admitted; fi
     if [[ "$FAKE_OTHER" == yes ]]; then echo 'admission webhook "something-else" denied the request' >&2; exit 1; fi
-    echo "The ingresses \"external-dns-gate-check\" is invalid: ValidatingAdmissionPolicy 'ingress-hostnames' with binding 'ingress-hostnames-binding' denied request" >&2; exit 1 ;;
+    echo "The ingresses \"external-dns-gate-check\" is invalid: : ValidatingAdmissionPolicy 'ingress-hostnames' with binding '${FAKE_BINDING_NAME}' denied request: host not owned by this namespace" >&2; exit 1 ;;
 esac
 EOF
 cat >"${BIN}/helm" <<'EOF'
@@ -79,6 +96,7 @@ run() { # [VAR=value...]
   env PATH="${BIN}:${PATH}" CALLS="$CALLS" AWS_ACCOUNT_ID=111122223333 CLUSTER_NAME=linkly-eks AWS_REGION=eu-west-2 \
     CHART_DIR="$CHARTS" PYTHON="${PYTHON:-python3}" FAKE_ZONE_NAME=linkly-project.co.uk. FAKE_ZONE_PRIVATE=false FAKE_ASSOC=1 \
     FAKE_POLICY=present FAKE_FAILURE_POLICY=Fail FAKE_ACTIONS='["Deny"]' FAKE_GAP=none FAKE_OTHER=no FAKE_REJECT_OWN=no \
+    FAKE_WEAK=none FAKE_NO_SQUADS=no FAKE_BINDING_POLICY=ingress-hostnames FAKE_BINDING_NAME=ingress-hostnames-binding \
     "$@" bash "${REPO}/scripts/enable-external-dns.sh" >"$OUT" 2>&1
   RC=$?
 }
@@ -98,8 +116,18 @@ run
 expect "exits 0" test "$RC" -eq 0
 expect "zone checked by ID" logged "route53 get-hosted-zone --id Z0123456789ABCDEFGHIJ"
 expect "association checked for external-dns/external-dns" logged "list-pod-identity-associations --cluster-name linkly-eks --region eu-west-2 --namespace external-dns --service-account external-dns"
-expect "outside host dry-run in every squad namespace" bash -c "grep -q 'dry-run links-dev gate-check.outside-project.invalid' '$CALLS' && grep -q 'dry-run links-prod gate-check.outside-project.invalid' '$CALLS'"
-expect "own host dry-run uses the naming scheme" bash -c "grep -q 'dry-run links-dev gate-check.links.dev.linkly-project.co.uk' '$CALLS' && grep -q 'dry-run links-prod gate-check.links.linkly-project.co.uk' '$CALLS'"
+for ns in links-dev links-prod payments-dev; do
+  expect "${ns}: 12 dry runs (10 bypass attempts, 2 own hosts)" test "$(grep -c "^dry-run ${ns} " "$CALLS")" -eq 12
+  expect "${ns}: outside host tried" logged "dry-run ${ns} {\"h\":\[\"gate-check.outside-project.invalid\"\]"
+done
+expect "own host uses the naming scheme (dev)" logged 'dry-run links-dev {"h":\["gate-check.links.dev.linkly-project.co.uk"\],"a":\[\],"c":"traefik"}'
+expect "own host uses the naming scheme (prod)" logged 'dry-run links-prod {"h":\["gate-check.links.linkly-project.co.uk"\],"a":\[\],"c":"traefik"}'
+expect "another squad is a real squad when one exists" logged 'dry-run links-dev {"h":\["gate-check.payments.dev.linkly-project.co.uk"\]'
+expect "other environment tried from prod" logged 'dry-run links-prod {"h":\["gate-check.links.dev.linkly-project.co.uk"\]'
+expect "wildcards tried" logged 'dry-run links-dev {"h":\["\*.links.dev.linkly-project.co.uk"\]'
+expect "target annotation tried" logged '"a":\["external-dns.alpha.kubernetes.io/target"\]'
+expect "legacy class annotation tried" logged '"a":\["kubernetes.io/ingress.class"\],"c":null'
+expect "own host with TLS admitted" logged 'dry-run links-dev {"h":\["gate-check.links.dev.linkly-project.co.uk","gate-check.links.dev.linkly-project.co.uk"\]' 
 expect "only dry runs before the install (nothing stored)" bash -c "
   first=\$(grep -n 'apply --server-side' '$CALLS' | head -1 | cut -d: -f1)
   last=\$(grep -n 'apply --dry-run=server' '$CALLS' | tail -1 | cut -d: -f1)
@@ -121,12 +149,29 @@ expect "policy fails open: nothing installed" installed_nothing
 run FAKE_POLICY=missing
 expect "policy missing: refused" refused "ValidatingAdmissionPolicy ingress-hostnames not found"
 run FAKE_GAP=links-prod
-expect "namespace not covered: refused, names it" refused "links-prod: an Ingress for a host outside"
+expect "namespace not covered: refused, names it" refused "links-prod: a host outside linkly-project.co.uk was admitted"
 expect "namespace not covered: nothing installed" installed_nothing
 run FAKE_OTHER=yes
 expect "rejected by something else: refused" refused "but not by ingress-hostnames"
 run FAKE_REJECT_OWN=yes
 expect "own host rejected: refused" refused "for its own name"
+run FAKE_NO_SQUADS=yes
+expect "no squad namespaces: refused" refused "no squad namespaces"
+expect "no squad namespaces: nothing installed" installed_nothing
+run FAKE_BINDING_POLICY=something-else
+expect "binding for another policy: refused" refused "must bind ingress-hostnames"
+run FAKE_BINDING_NAME=another-binding
+expect "denied through another binding: refused" refused "but not by ingress-hostnames through ingress-hostnames-binding"
+
+echo "== a policy with one hole is refused"
+for case in "domain-only|another squad's host" "suffix-only|a lookalike squad host" "wildcard|a wildcard host inside its squad" \
+            "no-annotations|an external-dns hostname annotation" "rules-only|a TLS host it does not own" \
+            "class-name-only|another squad.s host selected by the legacy class annotation"; do
+  weak="${case%%|*}"; what="${case#*|}"
+  run FAKE_WEAK="$weak"
+  expect "${weak}: refused (${what})" refused "links-dev: ${what}.* was admitted"
+  expect "${weak}: nothing installed" installed_nothing
+done
 run FAKE_ZONE_PRIVATE=true
 expect "private zone: refused" refused "is not the public zone"
 expect "private zone: no cluster access" not_logged "^kubectl"
