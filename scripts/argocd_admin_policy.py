@@ -472,7 +472,13 @@ def check_applicationset(o, rev):
     need(auto.get("enabled", True) is True and auto.get("selfHeal") is True,
          f"{where}: automatic sync and self-healing are required")
     need(auto.get("prune") is False, f"{where}: automatic pruning must stay disabled")
-    need(set(sp.get("syncOptions") or []) <= {"CreateNamespace=false"}, f"{where}: only CreateNamespace=false is allowed")
+    need(
+        set(sp.get("syncOptions") or []) == {
+            "CreateNamespace=false",
+            "FailOnSharedResource=true",
+        },
+        f"{where}: both approved sync options are required",
+    )
     stamp(o, rev)
 
 
