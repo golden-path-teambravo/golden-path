@@ -69,7 +69,7 @@ def restricted(pod_spec):
 
 
 print("== charts.lock")
-expect("two charts, controller first", list(LOCK) == ["aws-load-balancer-controller", "traefik"], list(LOCK))
+expect("three charts: controller, Traefik, cert-manager", list(LOCK) == ["aws-load-balancer-controller", "traefik", "cert-manager"], list(LOCK))
 for release, e in LOCK.items():
     path = os.path.join(CHARTS, f"{e['chart']}-{e['version']}.tgz")
     with tarfile.open(path) as t:
@@ -178,6 +178,40 @@ expect("service account aws-load-balancer-controller, Pod Identity (no IRSA anno
        sa["metadata"]["name"] == "aws-load-balancer-controller"
        and "eks.amazonaws.com/role-arn" not in (sa["metadata"].get("annotations") or {}))
 expect("pods meet Pod Security restricted", restricted(lpod))
+
+print("== cert-manager")
+cm = render("cert-manager")
+expect("CRDs installed by the chart and kept on uninstall",
+       sorted(d["metadata"]["name"].split(".")[0] for d in cm if d["kind"] == "CustomResourceDefinition")
+       == ["certificaterequests", "certificates", "challenges", "clusterissuers", "issuers", "orders"]
+       and all(d["metadata"].get("annotations", {}).get("helm.sh/resource-policy") == "keep"
+               for d in cm if d["kind"] == "CustomResourceDefinition"))
+expect("no issuer, certificate or monitoring object in the install",
+       not any(d["kind"] in ("ClusterIssuer", "Issuer", "Certificate", "ServiceMonitor", "PodMonitor") for d in cm))
+expect("everything namespaced is in cert-manager (no Role in kube-system)",
+       {d["metadata"]["namespace"] for d in cm if "namespace" in d["metadata"]} == {"cert-manager"})
+cm_deps = {d["metadata"]["name"]: d for d in cm if d["kind"] == "Deployment"}
+expect("controller, webhook and cainjector", sorted(cm_deps) == ["cert-manager", "cert-manager-cainjector", "cert-manager-webhook"])
+expect("leader election in cert-manager", all(
+    "--leader-election-namespace=cert-manager" in cm_deps[n]["spec"]["template"]["spec"]["containers"][0]["args"]
+    for n in ("cert-manager", "cert-manager-cainjector")))
+expect("all pods (including the startup check job) meet Pod Security restricted",
+       all(restricted(d["spec"]["template"]["spec"]) for d in cm if d["kind"] in ("Deployment", "Job")))
+cm_hooks = [h for d in cm if d["kind"].endswith("WebhookConfiguration") for h in d["webhooks"]]
+expect("webhooks only cover cert-manager's own API groups",
+       cm_hooks and all(set(g for r in h["rules"] for g in r["apiGroups"]) <= {"cert-manager.io", "acme.cert-manager.io"}
+                        for h in cm_hooks))
+expect("no Gateway API support enabled", not any("enableGatewayAPI: true" in str(d) for d in cm))
+issuer = yaml.safe_load(open(os.path.join(PLATFORM, "cert-manager", "cluster-issuer.yaml"), encoding="utf-8"))
+http01 = issuer["spec"]["acme"]["solvers"][0]["http01"]["ingress"]
+expect("issuer template: HTTP-01 through Traefik with a ClusterIP solver Service",
+       http01 == {"ingressClassName": "traefik", "serviceType": "ClusterIP"})
+expect("issuer template: solver limited to the project domain",
+       issuer["spec"]["acme"]["solvers"][0]["selector"] == {"dnsZones": ["PROJECT_DOMAIN"]}
+       and len(issuer["spec"]["acme"]["solvers"]) == 1)
+config = dict(l.split("=", 1) for l in open(os.path.join(PLATFORM, "cert-manager", "issuer-config.env"), encoding="utf-8").read().splitlines()
+              if l and not l.startswith("#"))
+expect("issuer config committed empty (issuers not activated)", config == {"PROJECT_DOMAIN": "", "ACME_EMAIL": ""}, config)
 
 print()
 print(f"{passed} passed, {failed} failed")

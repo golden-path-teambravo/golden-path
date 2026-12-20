@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Offline tests for the platform controllers (TEAMBRAVO-83). Needs bash, git,
+# Offline tests for the platform controllers (TEAMBRAVO-83, 86). Needs bash, git,
 # GNU sed, helm, python3 with PyYAML, and the pinned chart files in CHART_DIR
 # (default: downloaded with helm pull and checked against charts.lock).
 # Optional: kubeconform validates the rendered manifests when installed.
@@ -30,6 +30,9 @@ echo "### render"
 echo
 echo "### bootstrap"
 bash "${HERE}/test_bootstrap.sh" "$REPO" "$CHART_DIR" || rc=1
+echo
+echo "### ClusterIssuer activation"
+bash "${HERE}/test_issuers.sh" "$REPO" || rc=1
 
 if command -v kubeconform >/dev/null; then
   echo
@@ -40,9 +43,14 @@ if command -v kubeconform >/dev/null; then
       -f "${REPO}/kubernetes/platform/traefik/values.yaml"; echo "---"
     helm template aws-load-balancer-controller "${CHART_DIR}"/aws-load-balancer-controller-*.tgz \
       -n aws-load-balancer-controller -f "${REPO}/kubernetes/platform/aws-load-balancer-controller/values.yaml" \
-      --set-string clusterName=linkly-eks,region=eu-west-2,vpcId=vpc-0123456789abcdef0
+      --set-string clusterName=linkly-eks,region=eu-west-2,vpcId=vpc-0123456789abcdef0; echo "---"
+    helm template cert-manager "${CHART_DIR}"/cert-manager-*.tgz -n cert-manager \
+      -f "${REPO}/kubernetes/platform/cert-manager/values.yaml"
   } >"${WORK}/all.yaml"
-  kubeconform -strict -summary -kubernetes-version "${KUBE_VERSION:-1.36.0}" "${WORK}/all.yaml" || rc=1
+  # The schema set has no CustomResourceDefinition schema for 1.36; the
+  # cert-manager CRDs are upstream files, checked by test_render.py instead.
+  kubeconform -strict -summary -skip CustomResourceDefinition \
+    -kubernetes-version "${KUBE_VERSION:-1.36.0}" "${WORK}/all.yaml" || rc=1
 else
   echo "kubeconform not installed: schema validation skipped"
 fi

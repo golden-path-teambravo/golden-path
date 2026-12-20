@@ -1,4 +1,4 @@
-# Helm charts installed by scripts/bootstrap-platform.sh (TEAMBRAVO-83).
+# Helm charts installed by scripts/bootstrap-platform.sh (TEAMBRAVO-83, 86).
 # One chart per line: release namespace chart version repository sha256
 # The SHA-256 is of the chart file (.tgz) and matches the digest in the
 # repository's index.yaml. The bootstrap downloads each chart and stops if the
@@ -6,3 +6,4 @@
 # Update a chart only in a reviewed PR that changes the version and SHA-256 together.
 aws-load-balancer-controller aws-load-balancer-controller aws-load-balancer-controller 3.7.1 https://aws.github.io/eks-charts 83762613c929c5b736877fcfb31916360f38e69f4317f5d1f5f212061f2c82bf
 traefik traefik traefik 43.3.1 https://traefik.github.io/charts dab046af32b64911ab9be7f5406aefef7547f6a47b226362967c56577a9d4142
+cert-manager cert-manager cert-manager v1.21.4 https://charts.jetstack.io 5c5c7bc9ef81192ea5b4e3f32cf5d1524557d39c26b86ef4f3ebd96429750ae2

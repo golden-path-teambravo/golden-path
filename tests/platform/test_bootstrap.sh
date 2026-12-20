@@ -159,12 +159,15 @@ expect "namespaces applied server-side, not forced" logged "apply --server-side 
 expect "no --force-conflicts" not_logged "force-conflicts"
 expect "controller gets cluster, region and VPC" logged "helm upgrade --install aws-load-balancer-controller .*--set-string clusterName=linkly-eks --set-string region=eu-west-2 --set-string vpcId=vpc-0123456789abcdef0"
 expect "Traefik installed without CRDs" logged "helm upgrade --install traefik .*--skip-crds"
-expect "both releases wait for readiness" test "$(grep -c "helm upgrade --install .*--wait --timeout 10m" "$CALLS")" -eq 2
-expect "order: namespaces, controller, Traefik" bash -c "
+expect "all three releases wait for readiness" test "$(grep -c "helm upgrade --install .*--wait --timeout 10m" "$CALLS")" -eq 3
+expect "order: namespaces, controller, Traefik, cert-manager" bash -c "
   a=\$(grep -n 'apply --server-side' '$CALLS' | cut -d: -f1)
   b=\$(grep -n 'upgrade --install aws-load-balancer-controller' '$CALLS' | cut -d: -f1)
   c=\$(grep -n 'upgrade --install traefik' '$CALLS' | cut -d: -f1)
-  [[ \$a -lt \$b && \$b -lt \$c ]]"
+  d=\$(grep -n 'upgrade --install cert-manager' '$CALLS' | cut -d: -f1)
+  [[ \$a -lt \$b && \$b -lt \$c && \$c -lt \$d ]]"
+expect "cert-manager installed from its checked chart, no extra flags" logged "helm upgrade --install cert-manager .*/cert-manager-v1.21.4.tgz .*--values .*/kubernetes/platform/cert-manager/values.yaml --wait --timeout 10m$"
+expect "the bootstrap creates no issuer or certificate" bash -c "! grep -Eiq 'clusterissuer|certificate' '$CALLS'"
 expect "uses the checked chart files, not the repository" not_logged "helm pull"
 expect "values from kubernetes/platform" logged "upgrade --install traefik .*--values .*/kubernetes/platform/traefik/values.yaml"
 expect "nothing deleted or uninstalled" bash -c "! grep -Eq 'delete|uninstall' '$CALLS'"
@@ -210,11 +213,11 @@ commit_lock "bad hash"
 run
 expect "malformed hash: refused" failed_with "bad entry for traefik"
 reset_lock
-awk '!/^#/ && NF {l[++n]=$0; next} {print} END {print l[2]; print l[1]}' \
+awk '!/^#/ && NF {l[++n]=$0; next} {print} END {print l[2]; print l[1]; print l[3]}' \
   "${REPO}/kubernetes/platform/charts.lock" >"${TMP}/lock" && cp "${TMP}/lock" "${REPO}/kubernetes/platform/charts.lock"
 commit_lock "wrong order"
 run
-expect "Traefik listed before the controller: refused" failed_with "must list aws-load-balancer-controller, then traefik"
+expect "Traefik listed before the controller: refused" failed_with "must list aws-load-balancer-controller, traefik, then cert-manager"
 reset_lock
 sed -i 's/$/\r/' "${REPO}/kubernetes/platform/charts.lock"
 commit_lock "CRLF line endings, as in a Windows checkout"

@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# Tests scripts/activate-cluster-issuers.sh offline (TEAMBRAVO-86). aws and
+# kubectl are fakes that record every call; the script runs from a throwaway
+# git repository holding a copy of the committed files.
+# Usage: test_issuers.sh REPO_ROOT
+set -uo pipefail
+
+SRC="$(cd "$1" && pwd)"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+passed=0
+failed=0
+expect() { local name="$1"; shift
+  if "$@"; then passed=$((passed + 1)); echo "PASS  ${name}"
+  else failed=$((failed + 1)); echo "FAIL  ${name}"; fi; }
+logged() { grep -q -- "$1" "$CALLS"; }
+not_logged() { ! grep -q -- "$1" "$CALLS"; }
+output_has() { grep -q -- "$1" "$OUT"; }
+
+BIN="${TMP}/bin"
+mkdir -p "$BIN"
+cat >"${BIN}/aws" <<'EOF'
+#!/usr/bin/env bash
+echo "aws $*" >>"$CALLS"
+case "$*" in
+  "sts get-caller-identity"*) echo 111122223333 ;;
+  *"describe-cluster"*) echo ACTIVE ;;
+esac
+EOF
+cat >"${BIN}/kubectl" <<'EOF'
+#!/usr/bin/env bash
+echo "kubectl $*" >>"$CALLS"
+case "$*" in
+  *"apply --server-side"*) cp "${@: -1}" "${CALLS}.applied" ;;
+  *"get clusterissuer letsencrypt-staging"*) [[ "$FAKE_STAGING_READY" == yes ]] && echo True ;;
+esac
+EOF
+chmod +x "${BIN}"/*
+
+REPO="${TMP}/repo"
+mkdir -p "${REPO}/scripts" "${REPO}/kubernetes/platform"
+cp -R "${SRC}/kubernetes/platform/cert-manager" "${REPO}/kubernetes/platform/"
+cp "${SRC}/scripts/activate-cluster-issuers.sh" "${REPO}/scripts/"
+git -C "$REPO" init -q
+git -C "$REPO" config core.autocrlf false
+commit() { git -C "$REPO" add -A && git -C "$REPO" -c user.name=test -c user.email=test@example.invalid commit -qm "$1"; }
+commit fixture
+CONFIG="${REPO}/kubernetes/platform/cert-manager/issuer-config.env"
+set_config() { # DOMAIN EMAIL
+  printf '# test\nPROJECT_DOMAIN=%s\nACME_EMAIL=%s\n' "$1" "$2" >"$CONFIG"; commit "config $1 $2"; }
+
+run() { # ARGS... (VAR=value before -- overrides the fakes)
+  CALLS="${TMP}/calls"; OUT="${TMP}/out"
+  : >"$CALLS"; rm -f "${CALLS}.applied"
+  local envs=()
+  while [[ $# -gt 0 && "$1" != -- ]]; do envs+=("$1"); shift; done
+  shift
+  env PATH="${BIN}:${PATH}" CALLS="$CALLS" AWS_ACCOUNT_ID=111122223333 CLUSTER_NAME=linkly-eks \
+    AWS_REGION=eu-west-2 FAKE_STAGING_READY=no "${envs[@]}" \
+    bash "${REPO}/scripts/activate-cluster-issuers.sh" "$@" >"$OUT" 2>&1
+  RC=$?
+}
+refused() { [[ "$RC" -ne 0 ]] && output_has "$1"; }
+nothing_applied() { [[ ! -e "${CALLS}.applied" ]] && not_logged "^aws "; }
+
+echo "== disabled until configured (the committed state)"
+run -- staging
+expect "empty config: refused" refused "PROJECT_DOMAIN and ACME_EMAIL must both be set"
+expect "empty config: no AWS or cluster call" nothing_applied
+run -- staging --dry-run
+expect "empty config: even --dry-run refuses" refused "must both be set"
+set_config linkly-project.co.uk ""
+run -- staging
+expect "domain without email: refused" refused "must both be set"
+set_config "" platform@linkly-project.co.uk
+run -- staging
+expect "email without domain: refused" refused "must both be set"
+set_config linkly.test platform@linkly-project.co.uk
+run -- staging
+expect "reserved .test domain: refused" refused "not a reserved test name"
+set_config linkly-project.co.uk platform@example.com
+run -- staging
+expect "example.com email: refused" refused "real, monitored address"
+set_config Linkly-Project.co.uk platform@linkly-project.co.uk
+run -- staging
+expect "uppercase domain: refused" refused "lowercase DNS name"
+cat >"$CONFIG" <<'EOF'
+PROJECT_DOMAIN=linkly-project.co.uk
+ACME_EMAIL=platform@linkly-project.co.uk
+EXTRA=$(touch /tmp/sourced)
+EOF
+commit extra
+run -- staging
+expect "unexpected config line: refused" refused "unexpected line"
+expect "the config file is never sourced" test ! -e /tmp/sourced
+
+echo "== configured"
+set_config linkly-project.co.uk platform@linkly-project.co.uk
+run -- staging --dry-run
+expect "dry run: exits 0" test "$RC" -eq 0
+expect "dry run: no AWS or cluster call" test ! -s "$CALLS"
+expect "dry run: staging issuer" python3 - "$OUT" <<'PY'
+import sys, yaml
+d = yaml.safe_load(open(sys.argv[1]))
+s = d["spec"]["acme"]
+assert d["kind"] == "ClusterIssuer" and d["metadata"]["name"] == "letsencrypt-staging"
+assert s["server"] == "https://acme-staging-v02.api.letsencrypt.org/directory"
+assert s["email"] == "platform@linkly-project.co.uk"
+assert s["privateKeySecretRef"]["name"] == "letsencrypt-staging-account-key"
+assert s["solvers"] == [{"selector": {"dnsZones": ["linkly-project.co.uk"]},
+                         "http01": {"ingress": {"ingressClassName": "traefik", "serviceType": "ClusterIP"}}}]
+PY
+run -- production --dry-run
+expect "dry run: production server" output_has "server: https://acme-v02.api.letsencrypt.org/directory"
+sed -i 's/$/\r/' "${REPO}/kubernetes/platform/cert-manager/cluster-issuer.yaml" "$CONFIG"; commit crlf
+run -- staging --dry-run
+expect "CRLF template and config (Windows checkout) still render" bash -c "[[ $RC -eq 0 ]] && grep -q 'name: letsencrypt-staging$' '$OUT' && ! grep -q \$'\\r' '$OUT'"
+git -C "$REPO" reset -q --hard HEAD~1
+
+run -- staging
+expect "staging: exits 0" test "$RC" -eq 0
+expect "staging: checks account and cluster first" logged "aws eks describe-cluster --name linkly-eks"
+expect "staging: waits for cert-manager" logged "rollout status deployment/cert-manager deployment/cert-manager-webhook deployment/cert-manager-cainjector"
+expect "staging: applied server-side by its own field manager" logged "apply --server-side --field-manager=activate-cluster-issuers -f"
+expect "staging: only the one ClusterIssuer applied" bash -c "[[ \$(grep -c '^kind:' '${CALLS}.applied') -eq 1 ]] && grep -q 'name: letsencrypt-staging$' '${CALLS}.applied'"
+expect "staging: waits for Ready" logged "wait --for=condition=Ready clusterissuer/letsencrypt-staging"
+expect "no Certificate is ever created" bash -c "! grep -qi 'kind: Certificate' '${CALLS}.applied' && ! grep -qi 'certificate ' '$CALLS'"
+
+run -- production
+expect "production before staging is Ready: refused" refused "activate and test letsencrypt-staging first"
+expect "production before staging is Ready: nothing applied" test ! -e "${CALLS}.applied"
+run FAKE_STAGING_READY=yes -- production
+expect "production after staging is Ready: applied" bash -c "grep -q 'name: letsencrypt-production$' '${CALLS}.applied'"
+
+printf '\n# local edit\n' >>"$CONFIG"
+run -- staging
+expect "uncommitted config: refused" refused "uncommitted changes"
+git -C "$REPO" checkout -q -- kubernetes
+run -- both
+expect "unknown issuer name: refused" refused "usage:"
+
+echo
+echo "${passed} passed, ${failed} failed"
+[[ "$failed" -eq 0 ]]

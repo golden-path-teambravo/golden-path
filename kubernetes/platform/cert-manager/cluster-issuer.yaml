@@ -1,0 +1,26 @@
+# Template for the Let's Encrypt ClusterIssuers. scripts/activate-cluster-issuers.sh
+# fills in NAME, SERVER, ACME_EMAIL and PROJECT_DOMAIN; do not apply this file directly.
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: NAME
+  labels:
+    platform.linkly.internal/managed-by: activate-cluster-issuers
+spec:
+  acme:
+    server: SERVER
+    email: ACME_EMAIL
+    privateKeySecretRef:
+      name: NAME-account-key
+    solvers:
+      # HTTP-01 through Traefik and the shared NLB (port 80 must reach Traefik).
+      # The solver Service is ClusterIP: squads may not have NodePort Services.
+      # Only names in the project domain are solved; any other certificate
+      # request through this issuer fails.
+      - selector:
+          dnsZones:
+            - PROJECT_DOMAIN
+        http01:
+          ingress:
+            ingressClassName: traefik
+            serviceType: ClusterIP

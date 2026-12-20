@@ -1,0 +1,49 @@
+# cert-manager v1.21.4 for the Linkly platform (TEAMBRAVO-86).
+# Installs the controller, webhook, cainjector and CRDs only. No issuer is
+# created here: ClusterIssuers are activated separately, once the project
+# domain and the ACME email are configured (see README.md).
+
+crds:
+  enabled: true
+  # Keep the CRDs (and with them every Certificate) if the release is removed.
+  keep: true
+
+global:
+  # Leader election in cert-manager's own namespace, so the chart creates no
+  # Role in kube-system.
+  leaderElection:
+    namespace: cert-manager
+
+replicaCount: 1
+resources:
+  requests:
+    cpu: 10m
+    memory: 64Mi
+  limits:
+    memory: 256Mi
+
+# No ServiceMonitor or PodMonitor: there is no Prometheus Operator yet.
+prometheus:
+  enabled: true
+  servicemonitor:
+    enabled: false
+  podmonitor:
+    enabled: false
+
+webhook:
+  replicaCount: 1
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      memory: 128Mi
+
+cainjector:
+  replicaCount: 1
+  resources:
+    requests:
+      cpu: 10m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
