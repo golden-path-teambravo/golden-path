@@ -115,16 +115,34 @@ scripts/activate-cluster-issuers.sh staging --dry-run
 # 3. Staging first (untrusted test certificates, generous rate limits):
 AWS_ACCOUNT_ID=264724983119 CLUSTER_NAME=linkly-eks AWS_REGION=eu-west-2 \
   scripts/activate-cluster-issuers.sh staging
-# 4. Only after a staging certificate has been issued end to end:
+# 4. Issue one staging certificate through GitOps (for example for hello-web in links-dev),
+#    then name it. Production is refused until that Certificate was issued by staging:
 AWS_ACCOUNT_ID=264724983119 CLUSTER_NAME=linkly-eks AWS_REGION=eu-west-2 \
-  scripts/activate-cluster-issuers.sh production     # refused until letsencrypt-staging is Ready
+  scripts/activate-cluster-issuers.sh production --staging-certificate links-dev/hello-web-tls
 ```
+
+Before applying either issuer, the script dry-runs the objects the HTTP-01 solver creates in **every** squad namespace: an Ingress for the namespace's own host (`cert-check.<squad>.dev.<domain>` or `cert-check.<squad>.<domain>`), a ClusterIP Service and the `acmesolver` Pod. All three must be admitted by the hostname policy, Pod Security (`restricted`) and any ResourceQuota or LimitRange in force, or nothing is applied. Dry runs store nothing.
+
+For production, the staging ClusterIssuer being Ready only proves the ACME account was registered. The script also checks the named Certificate:
+- it uses the `letsencrypt-staging` ClusterIssuer;
+- it is Ready, with a `notAfter` date and revision 1 or higher;
+- its names are all inside the project domain, with no wildcards;
+- its current CertificateRequest is Approved and Ready.
+
+It reads no Secrets.
 
 Both ClusterIssuers (`letsencrypt-staging`, `letsencrypt-production`, from [`cluster-issuer.yaml`](cert-manager/cluster-issuer.yaml)) use one HTTP-01 solver:
 
 - `ingressClassName: traefik`. Let's Encrypt calls `http://<host>/.well-known/acme-challenge/...` through public DNS, the NLB and Traefik, so DNS must point at the NLB and port 80 must stay open, with no redirect to HTTPS.
 - `serviceType: ClusterIP`. The default would be NodePort, which squad namespaces will not allow (TEAMBRAVO-46).
 - `selector.dnsZones: [PROJECT_DOMAIN]`. Only names in the project domain can be solved; any other name requested through these issuers fails.
+
+**Compatibility with the hostname policy and squad quotas.** Each challenge creates, in the Certificate's own namespace (cert-manager v1.21.4, `pkg/issuer/acme/http`):
+- an Ingress for exactly the name being validated, with path `/.well-known/acme-challenge/<token>` and class `traefik`. It has no `external-dns.alpha.kubernetes.io/*` annotations, only `nginx.ingress.kubernetes.io/whitelist-source-range`. A squad's own name passes a hostname policy that keeps squads to their own names, as long as the policy does not reject that nginx annotation or the `ImplementationSpecific` path type. The hostname-policy ticket should include this shape in its tests.
+- a ClusterIP Service on port 8089, so `services.nodeports` and `services.loadbalancers` quotas of 0 are fine;
+- one Pod requesting 10m CPU and 64Mi memory, limited to 100m CPU and 64Mi, with a `restricted`-compliant security context. A squad quota needs that much headroom during issuance and renewal.
+
+The activation script checks all three by dry run (above). If quotas or the hostname policy change later, rerun `activate-cluster-issuers.sh staging` to re-check: reapplying an unchanged issuer changes nothing.
 
 **How a service gets a certificate** (once issuers are active): in its GitOps values, set `ingress.annotations` to `cert-manager.io/cluster-issuer: letsencrypt-staging` (later `letsencrypt-production`) and add `ingress.tls` with the host and a Secret name. cert-manager's ingress-shim then creates the Certificate in the service's namespace, and Traefik serves the Secret. The temporary acceptance `.test` hostname can never get a certificate.
 

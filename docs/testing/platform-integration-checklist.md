@@ -45,9 +45,10 @@ Each phase needs its own approval to run. Phases D and E also need the project d
 ## E. Certificates (TEAMBRAVO-86). Needs the domain and the ACME email.
 
 - [ ] cert-manager controller, webhook and cainjector Running; CRDs installed at the pinned version.
-- [ ] Issuers are activated only after the domain and ACME email are set. Staging issuer first.
+- [ ] Issuers are activated only after the domain and ACME email are set. Staging issuer first. The script reports the HTTP-01 solver Ingress, Service and Pod admitted in every squad namespace.
 - [ ] A staging certificate for `hello-web.links.dev.<domain>` is issued over HTTP-01 through Traefik. The solver Service is `ClusterIP`.
-- [ ] Only after staging works: the production issuer issues one certificate; `curl https://hello-web.links.dev.<domain>/` succeeds with a trusted certificate.
+- [ ] `activate-cluster-issuers.sh production` without `--staging-certificate`, or naming a Certificate that is not yet Ready, is refused.
+- [ ] Only after staging works: `activate-cluster-issuers.sh production --staging-certificate links-dev/hello-web-tls` reports the staging revision and applies the production issuer; one production certificate is issued; `curl https://hello-web.links.dev.<domain>/` succeeds with a trusted certificate.
 - [ ] Renewal: `cmctl renew` (or the documented equivalent) on the staging certificate succeeds.
 
 ## F. Teardown and rebuild

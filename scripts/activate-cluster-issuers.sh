@@ -3,14 +3,27 @@
 # Kept separate from scripts/bootstrap-platform.sh, which installs cert-manager
 # without any issuer.
 #
-# Usage: activate-cluster-issuers.sh staging|production [--dry-run]
+# Usage: activate-cluster-issuers.sh staging [--dry-run]
+#        activate-cluster-issuers.sh production --staging-certificate NAMESPACE/NAME [--dry-run]
 #   staging      letsencrypt-staging (untrusted test certificates; use first)
-#   production   letsencrypt-production; refused until letsencrypt-staging is Ready
+#   production   letsencrypt-production; refused until the named Certificate
+#                was issued by letsencrypt-staging (see below)
 #   --dry-run    print the ClusterIssuer and stop; no AWS or cluster access
 #
 # Refuses to run until kubernetes/platform/cert-manager/issuer-config.env sets
 # both PROJECT_DOMAIN and ACME_EMAIL, committed. Creating an issuer registers
 # an ACME account; it does not request a certificate.
+#
+# Before applying either issuer, server-side dry runs in every squad namespace
+# check that what the HTTP-01 solver creates (an Ingress for the namespace's own
+# host, a ClusterIP Service and the acmesolver Pod) is admitted by the hostname
+# policy, Pod Security and any quota or LimitRange in force. Dry runs store nothing.
+#
+# Production needs proof that staging issuance works end to end, not only that
+# the staging issuer registered: the named Certificate must use the
+# letsencrypt-staging ClusterIssuer, be Ready with a notAfter date, cover only
+# names in the project domain, and its current CertificateRequest must be
+# Approved and Ready. Secrets are never read.
 #
 # Environment (not needed with --dry-run): AWS_ACCOUNT_ID, CLUSTER_NAME, AWS_REGION.
 set -euo pipefail
@@ -18,15 +31,33 @@ set -euo pipefail
 fail() { echo "error: $*" >&2; exit 1; }
 strip_cr() { local v="$1"; echo "${v//$'\r'/}"; }
 
+usage() { fail "usage: $0 staging [--dry-run] | $0 production --staging-certificate NAMESPACE/NAME [--dry-run]"; }
 ISSUER="${1:-}"
+[[ $# -gt 0 ]] && shift
 DRY_RUN=false
-[[ "${2:-}" == "--dry-run" ]] && DRY_RUN=true
-[[ $# -le 2 && ( $# -lt 2 || "$DRY_RUN" == true ) ]] || fail "usage: $0 staging|production [--dry-run]"
+STAGING_CERT=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run) DRY_RUN=true; shift ;;
+    --staging-certificate) [[ $# -ge 2 ]] || usage; STAGING_CERT="$2"; shift 2 ;;
+    *) usage ;;
+  esac
+done
 case "$ISSUER" in
-  staging) SERVER="https://acme-staging-v02.api.letsencrypt.org/directory" ;;
-  production) SERVER="https://acme-v02.api.letsencrypt.org/directory" ;;
-  *) fail "usage: $0 staging|production [--dry-run]" ;;
+  staging) SERVER="https://acme-staging-v02.api.letsencrypt.org/directory"
+    [[ -z "$STAGING_CERT" ]] || usage ;;
+  production) SERVER="https://acme-v02.api.letsencrypt.org/directory"
+    [[ "$DRY_RUN" == true || -n "$STAGING_CERT" ]] ||
+      fail "production needs --staging-certificate NAMESPACE/NAME: a Certificate issued by letsencrypt-staging" ;;
+  *) usage ;;
 esac
+K8S_NAME_RE='^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$'
+if [[ -n "$STAGING_CERT" ]]; then
+  STAGING_CERT_NS="${STAGING_CERT%%/*}"
+  STAGING_CERT_NAME="${STAGING_CERT#*/}"
+  [[ "$STAGING_CERT" == */* && "$STAGING_CERT_NS" =~ $K8S_NAME_RE && "$STAGING_CERT_NAME" =~ ^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$ ]] ||
+    fail "--staging-certificate must be NAMESPACE/NAME"
+fi
 NAME="letsencrypt-${ISSUER}"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -82,7 +113,7 @@ fi
 : "${AWS_ACCOUNT_ID:?AWS_ACCOUNT_ID must be set}"
 : "${CLUSTER_NAME:?CLUSTER_NAME must be set, e.g. linkly-eks}"
 : "${AWS_REGION:?AWS_REGION must be set, e.g. eu-west-2}"
-for cmd in aws kubectl; do command -v "$cmd" >/dev/null || fail "$cmd is not installed"; done
+for cmd in aws kubectl jq; do command -v "$cmd" >/dev/null || fail "$cmd is not installed"; done
 account="$(strip_cr "$(aws sts get-caller-identity --query Account --output text)")"
 [[ "$account" == "$AWS_ACCOUNT_ID" ]] || fail "signed in to account ${account}, expected ${AWS_ACCOUNT_ID}"
 status="$(strip_cr "$(aws eks describe-cluster --name "$CLUSTER_NAME" --region "$AWS_REGION" \
@@ -96,10 +127,80 @@ kc() { kubectl --context "$CLUSTER_NAME" "$@"; }
 kc -n cert-manager rollout status deployment/cert-manager deployment/cert-manager-webhook \
   deployment/cert-manager-cainjector --timeout=2m >/dev/null ||
   fail "cert-manager is not running; run scripts/bootstrap-platform.sh first"
+# --- HTTP-01 solver admission (every squad namespace) -------------------------
+# Shapes follow cert-manager v1.21.4 (pkg/issuer/acme/http): the solver Ingress
+# carries an nginx allow-list annotation and the issuer's ingressClassName; the
+# Service is ClusterIP (set in the issuer); the Pod uses the controller's
+# default solver resources and a restricted security context.
+SOLVER_IMAGE="quay.io/jetstack/cert-manager-acmesolver:v1.21.4"
+SOLVER_LABELS='{"acme.cert-manager.io/http-domain":"0","acme.cert-manager.io/http-token":"0","acme.cert-manager.io/http01-solver":"true"}'
+solver_objects() { # NAMESPACE HOST -> a List of the three objects, as JSON
+  jq -n --arg ns "$1" --arg host "$2" --arg image "$SOLVER_IMAGE" --argjson labels "$SOLVER_LABELS" '
+    {apiVersion: "v1", kind: "List", items: [
+      {apiVersion: "v1", kind: "Service",
+       metadata: {name: "cm-acme-http-solver-gate-check", namespace: $ns, labels: $labels},
+       spec: {type: "ClusterIP", selector: $labels,
+              ports: [{name: "http", port: 8089, targetPort: 8089}]}},
+      {apiVersion: "v1", kind: "Pod",
+       metadata: {name: "cm-acme-http-solver-gate-check", namespace: $ns, labels: $labels},
+       spec: {restartPolicy: "OnFailure",
+              securityContext: {runAsNonRoot: true, seccompProfile: {type: "RuntimeDefault"}},
+              containers: [{name: "acmesolver", image: $image,
+                args: ["--listen-port=8089", "--domain=\($host)", "--token=gate-check", "--key=gate-check"],
+                ports: [{name: "http", containerPort: 8089}],
+                resources: {requests: {cpu: "10m", memory: "64Mi"}, limits: {cpu: "100m", memory: "64Mi"}},
+                securityContext: {readOnlyRootFilesystem: true, allowPrivilegeEscalation: false,
+                                  capabilities: {drop: ["ALL"]}}}]}},
+      {apiVersion: "networking.k8s.io/v1", kind: "Ingress",
+       metadata: {name: "cm-acme-http-solver-gate-check", namespace: $ns, labels: $labels,
+                  annotations: {"nginx.ingress.kubernetes.io/whitelist-source-range": "0.0.0.0/0,::/0"}},
+       spec: {ingressClassName: "traefik", rules: [{host: $host, http: {paths: [{
+         path: "/.well-known/acme-challenge/gate-check", pathType: "ImplementationSpecific",
+         backend: {service: {name: "cm-acme-http-solver-gate-check", port: {number: 8089}}}}]}}]}}]}'
+}
+squads="$(kc get namespaces -l team,environment -o json |
+  jq -r '.items[] | [.metadata.name, .metadata.labels.team, .metadata.labels.environment] | @tsv')"
+[[ -n "$squads" ]] || fail "no squad namespaces (labels team and environment) found"
+checked=0
+while IFS=$'\t' read -r ns team env; do
+  case "$env" in
+    dev) host="cert-check.${team}.dev.${PROJECT_DOMAIN}" ;;
+    prod) host="cert-check.${team}.${PROJECT_DOMAIN}" ;;
+    *) fail "namespace ${ns} has unexpected environment ${env}" ;;
+  esac
+  kc apply --dry-run=server -o name -f - <<<"$(solver_objects "$ns" "$host")" >"${WORK}/out" 2>&1 ||
+    fail "${ns}: the HTTP-01 solver objects for ${host} would be rejected (hostname policy, Pod Security, quota or LimitRange): $(cat "${WORK}/out")"
+  checked=$((checked + 1))
+done <<<"$squads"
+echo "    HTTP-01 solver Ingress, Service and Pod admitted in ${checked} squad namespaces (dry run)"
+
 if [[ "$ISSUER" == production ]]; then
   ready="$(strip_cr "$(kc get clusterissuer letsencrypt-staging --ignore-not-found \
     -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')")"
   [[ "$ready" == True ]] || fail "activate and test letsencrypt-staging first (it is not Ready)"
+  cert="$(kc get certificate "$STAGING_CERT_NAME" -n "$STAGING_CERT_NS" -o json)" ||
+    fail "Certificate ${STAGING_CERT} not found"
+  jq -e --arg d "$PROJECT_DOMAIN" '
+    .spec.issuerRef.name == "letsencrypt-staging" and .spec.issuerRef.kind == "ClusterIssuer" and
+    (.spec.issuerRef.group // "cert-manager.io") == "cert-manager.io" and
+    any(.status.conditions[]?; .type == "Ready" and .status == "True") and
+    (.status.notAfter | type == "string") and ((.status.revision // 0) >= 1) and
+    ((.spec.dnsNames // []) | length > 0 and
+      all(.[]; endswith("." + $d) and (contains("*") | not))) and
+    ((.spec.commonName // "") as $cn | $cn == "" or ($cn | endswith("." + $d)))
+  ' <<<"$cert" >/dev/null ||
+    fail "${STAGING_CERT} is not a Ready certificate issued by the letsencrypt-staging ClusterIssuer for names in ${PROJECT_DOMAIN}"
+  revision="$(jq -r '.status.revision' <<<"$cert")"
+  kc get certificaterequests -n "$STAGING_CERT_NS" -o json | jq -e --arg c "$STAGING_CERT_NAME" --arg r "$revision" '
+    [.items[] | select(.metadata.annotations["cert-manager.io/certificate-name"] == $c and
+                       .metadata.annotations["cert-manager.io/certificate-revision"] == $r)] |
+    length == 1 and all(.[];
+      .spec.issuerRef.name == "letsencrypt-staging" and .spec.issuerRef.kind == "ClusterIssuer" and
+      any(.status.conditions[]?; .type == "Approved" and .status == "True") and
+      any(.status.conditions[]?; .type == "Ready" and .status == "True"))
+  ' >/dev/null ||
+    fail "the current CertificateRequest for ${STAGING_CERT} (revision ${revision}) is not an approved, issued letsencrypt-staging request"
+  echo "    ${STAGING_CERT} was issued by letsencrypt-staging (revision ${revision})"
 fi
 
 echo "==> Applying ClusterIssuer ${NAME} for ${PROJECT_DOMAIN}"

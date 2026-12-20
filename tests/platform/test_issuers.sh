@@ -32,7 +32,43 @@ cat >"${BIN}/kubectl" <<'EOF'
 echo "kubectl $*" >>"$CALLS"
 case "$*" in
   *"apply --server-side"*) cp "${@: -1}" "${CALLS}.applied" ;;
+  *"apply --dry-run=server"*)
+    body="$(cat)"; ns="$(jq -r '.items[0].metadata.namespace' <<<"$body")"
+    echo "solver-dry-run ${ns} $(jq -c '[.items[] | .kind + ":" + (.spec.type // .spec.rules[0].host // .spec.containers[0].resources.limits.memory)]' <<<"$body")" >>"$CALLS"
+    if [[ "$ns" == "$FAKE_SOLVER_REJECT" ]]; then
+      echo 'Error from server (Forbidden): pods "cm-acme-http-solver-gate-check" is forbidden: exceeded quota: squad-quota' >&2; exit 1
+    fi
+    echo "pod/cm-acme-http-solver-gate-check created (server dry run)" ;;
+  *"get namespaces -l team,environment -o json")
+    [[ "$FAKE_NO_SQUADS" == yes ]] && { echo '{"items":[]}'; exit 0; }
+    echo '{"items":[{"metadata":{"name":"links-dev","labels":{"team":"links","environment":"dev"}}},
+                    {"metadata":{"name":"links-prod","labels":{"team":"links","environment":"prod"}}}]}' ;;
   *"get clusterissuer letsencrypt-staging"*) [[ "$FAKE_STAGING_READY" == yes ]] && echo True ;;
+  *"get certificate hello-web-tls -n links-dev -o json")
+    [[ "$FAKE_CERT" == missing ]] && { echo 'Error from server (NotFound)' >&2; exit 1; }
+    good='{"spec":{"issuerRef":{"name":"letsencrypt-staging","kind":"ClusterIssuer","group":"cert-manager.io"},
+           "dnsNames":["hello-web.links.dev.linkly-project.co.uk"],"secretName":"hello-web-tls"},
+           "status":{"conditions":[{"type":"Ready","status":"True"}],"notAfter":"2027-03-20T00:00:00Z","revision":1}}'
+    case "$FAKE_CERT" in
+      good) jq -c . <<<"$good" ;;
+      production-issuer) jq -c '.spec.issuerRef.name = "letsencrypt-production"' <<<"$good" ;;
+      namespaced-issuer) jq -c '.spec.issuerRef.kind = "Issuer"' <<<"$good" ;;
+      not-ready) jq -c '.status.conditions[0].status = "False"' <<<"$good" ;;
+      never-issued) jq -c 'del(.status.notAfter, .status.revision)' <<<"$good" ;;
+      outside-domain) jq -c '.spec.dnsNames += ["hello-web.other-domain.co.uk"]' <<<"$good" ;;
+      wildcard) jq -c '.spec.dnsNames = ["*.links.dev.linkly-project.co.uk"]' <<<"$good" ;;
+    esac ;;
+  *"get certificaterequests -n links-dev -o json")
+    good='{"metadata":{"annotations":{"cert-manager.io/certificate-name":"hello-web-tls","cert-manager.io/certificate-revision":"1"}},
+           "spec":{"issuerRef":{"name":"letsencrypt-staging","kind":"ClusterIssuer"}},
+           "status":{"conditions":[{"type":"Approved","status":"True"},{"type":"Ready","status":"True"}]}}'
+    case "$FAKE_CR" in
+      good) jq -c '{items: [.]}' <<<"$good" ;;
+      not-approved) jq -c '.status.conditions[0].status = "False" | {items: [.]}' <<<"$good" ;;
+      failed) jq -c '.status.conditions[1].status = "False" | {items: [.]}' <<<"$good" ;;
+      old-revision-only) jq -c '.metadata.annotations["cert-manager.io/certificate-revision"] = "0" | {items: [.]}' <<<"$good" ;;
+      production-issuer) jq -c '.spec.issuerRef.name = "letsencrypt-production" | {items: [.]}' <<<"$good" ;;
+    esac ;;
 esac
 EOF
 chmod +x "${BIN}"/*
@@ -56,7 +92,8 @@ run() { # ARGS... (VAR=value before -- overrides the fakes)
   while [[ $# -gt 0 && "$1" != -- ]]; do envs+=("$1"); shift; done
   shift
   env PATH="${BIN}:${PATH}" CALLS="$CALLS" AWS_ACCOUNT_ID=111122223333 CLUSTER_NAME=linkly-eks \
-    AWS_REGION=eu-west-2 FAKE_STAGING_READY=no "${envs[@]}" \
+    AWS_REGION=eu-west-2 FAKE_STAGING_READY=no FAKE_SOLVER_REJECT=none FAKE_NO_SQUADS=no FAKE_CERT=good FAKE_CR=good \
+    ${envs[@]+"${envs[@]}"} \
     bash "${REPO}/scripts/activate-cluster-issuers.sh" "$@" >"$OUT" 2>&1
   RC=$?
 }
@@ -125,12 +162,49 @@ expect "staging: applied server-side by its own field manager" logged "apply --s
 expect "staging: only the one ClusterIssuer applied" bash -c "[[ \$(grep -c '^kind:' '${CALLS}.applied') -eq 1 ]] && grep -q 'name: letsencrypt-staging$' '${CALLS}.applied'"
 expect "staging: waits for Ready" logged "wait --for=condition=Ready clusterissuer/letsencrypt-staging"
 expect "no Certificate is ever created" bash -c "! grep -qi 'kind: Certificate' '${CALLS}.applied' && ! grep -qi 'certificate ' '$CALLS'"
+expect "staging: solver objects dry-run in every squad namespace" bash -c "
+  grep -q 'solver-dry-run links-dev \[\"Service:ClusterIP\",\"Pod:64Mi\",\"Ingress:cert-check.links.dev.linkly-project.co.uk\"\]' '$CALLS' &&
+  grep -q 'solver-dry-run links-prod \[\"Service:ClusterIP\",\"Pod:64Mi\",\"Ingress:cert-check.links.linkly-project.co.uk\"\]' '$CALLS'"
+expect "staging: solver dry runs before the issuer is applied" bash -c "
+  last=\$(grep -n 'solver-dry-run' '$CALLS' | tail -1 | cut -d: -f1); first=\$(grep -n 'apply --server-side' '$CALLS' | head -1 | cut -d: -f1)
+  [[ -n \$last && -n \$first && \$last -lt \$first ]]"
 
-run -- production
-expect "production before staging is Ready: refused" refused "activate and test letsencrypt-staging first"
-expect "production before staging is Ready: nothing applied" test ! -e "${CALLS}.applied"
+echo "== HTTP-01 solver admission"
+run FAKE_SOLVER_REJECT=links-prod -- staging
+expect "solver rejected in one namespace: refused, names it" refused "links-prod: the HTTP-01 solver objects for cert-check.links.linkly-project.co.uk would be rejected"
+expect "solver rejected: shows the reason" output_has "exceeded quota"
+expect "solver rejected: nothing applied" test ! -e "${CALLS}.applied"
+run FAKE_NO_SQUADS=yes -- staging
+expect "no squad namespaces: refused" refused "no squad namespaces"
+
+echo "== production needs a certificate issued by staging"
 run FAKE_STAGING_READY=yes -- production
-expect "production after staging is Ready: applied" bash -c "grep -q 'name: letsencrypt-production$' '${CALLS}.applied'"
+expect "production without --staging-certificate: refused" refused "production needs --staging-certificate"
+expect "production without --staging-certificate: no AWS or cluster call" test ! -s "$CALLS"
+run -- production --staging-certificate links-dev/hello-web-tls
+expect "staging issuer not Ready: refused" refused "activate and test letsencrypt-staging first"
+expect "staging issuer not Ready: nothing applied" test ! -e "${CALLS}.applied"
+run FAKE_STAGING_READY=yes FAKE_CERT=missing -- production --staging-certificate links-dev/hello-web-tls
+expect "certificate missing: refused" refused "Certificate links-dev/hello-web-tls not found"
+for mode in production-issuer namespaced-issuer not-ready never-issued outside-domain wildcard; do
+  run FAKE_STAGING_READY=yes FAKE_CERT="$mode" -- production --staging-certificate links-dev/hello-web-tls
+  expect "certificate ${mode}: refused" refused "is not a Ready certificate issued by the letsencrypt-staging ClusterIssuer"
+  expect "certificate ${mode}: nothing applied" test ! -e "${CALLS}.applied"
+done
+for mode in not-approved failed old-revision-only production-issuer; do
+  run FAKE_STAGING_READY=yes FAKE_CR="$mode" -- production --staging-certificate links-dev/hello-web-tls
+  expect "certificate request ${mode}: refused" refused "current CertificateRequest for links-dev/hello-web-tls (revision 1)"
+  expect "certificate request ${mode}: nothing applied" test ! -e "${CALLS}.applied"
+done
+run FAKE_STAGING_READY=yes -- production --staging-certificate links-dev/hello-web-tls
+expect "staging certificate proven: production applied" bash -c "grep -q 'name: letsencrypt-production$' '${CALLS}.applied'"
+expect "staging certificate proven: says which certificate" output_has "links-dev/hello-web-tls was issued by letsencrypt-staging (revision 1)"
+expect "Secrets are never read" not_logged "secret"
+expect "certificates are only read, never applied" bash -c "! grep -E '^kubectl .*(apply|create|delete).*certificate' '$CALLS' && ! grep -qi 'kind: Certificate' '${CALLS}.applied'"
+run -- production --staging-certificate hello-web-tls
+expect "--staging-certificate without a namespace: refused" refused "must be NAMESPACE/NAME"
+run -- staging --staging-certificate links-dev/hello-web-tls
+expect "--staging-certificate with staging: refused" refused "usage:"
 
 printf '\n# local edit\n' >>"$CONFIG"
 run -- staging
