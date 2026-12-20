@@ -1,0 +1,68 @@
+# AWS Load Balancer Controller chart 3.7.1 (v3.7.1), installed by
+# scripts/bootstrap-platform.sh (TEAMBRAVO-83). clusterName, region and vpcId
+# are passed in by the bootstrap. Only settings that differ from the chart
+# defaults are listed.
+#
+# The controller creates exactly one thing: the NLB for the Traefik Service.
+# - It only watches the traefik namespace, so Services anywhere else are ignored.
+# - The Service mutator webhook is off, so it never claims other LoadBalancer
+#   Services.
+# - No IngressClass is created and the ingress class annotation is ignored, so
+#   it never turns an Ingress into an ALB.
+# AWS permissions come from EKS Pod Identity (terraform/modules/iam/load_balancer_controller.tf).
+
+replicaCount: 1
+
+serviceAccount:
+  create: true
+  name: aws-load-balancer-controller
+
+watchNamespace: traefik
+
+enableServiceMutatorWebhook: false
+createIngressClassResource: false
+ingressClassParams:
+  create: false
+disableIngressClassAnnotation: true
+
+# Its Ingress validation webhook would check every Ingress in the cluster and
+# block all Ingress changes whenever the controller is unavailable. It handles
+# no Ingresses, so the webhook is not installed.
+webhookConfig:
+  disableIngressValidation: true
+
+# Not used with an NLB; avoids calls the IAM policy does not allow
+enableShield: false
+enableWaf: false
+enableWafv2: false
+
+defaultTargetType: ip
+# A Service that does not ask for internet-facing gets an internal NLB
+defaultLoadBalancerScheme: internal
+
+# Mandatory tags on the NLB, target groups and security groups it creates
+defaultTags:
+  team: platform
+  service: ingress
+  environment: shared
+  cost-centre: platform
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 128Mi
+  limits:
+    memory: 256Mi
+
+# Pod Security "restricted"
+podSecurityContext:
+  fsGroup: 65534
+  seccompProfile:
+    type: RuntimeDefault
+securityContext:
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL

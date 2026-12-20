@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# Installs the platform controllers on the Linkly EKS cluster from pinned,
+# checksum-verified Helm charts (TEAMBRAVO-83), in this order:
+#   1. platform namespaces          kubernetes/platform/namespaces.yaml
+#   2. AWS Load Balancer Controller kubernetes/platform/aws-load-balancer-controller/
+#   3. Traefik and its public NLB   kubernetes/platform/traefik/
+# Chart versions and SHA-256 hashes are in kubernetes/platform/charts.lock.
+#
+# Every chart is downloaded and checked before AWS or the cluster is contacted.
+# If a check fails, nothing is changed. Safe to run again: helm upgrade
+# --install leaves an unchanged release as it is. Nothing is deleted.
+# Argo CD does not manage these controllers and gets no extra permissions.
+#
+# Run it after the platform Terraform apply (it creates the Pod Identity
+# association the controller needs) and before scripts/bootstrap-argocd.sh
+# syncs any service with an Ingress.
+#
+# Environment variables:
+#   AWS_ACCOUNT_ID   AWS account the cluster must belong to
+#   CLUSTER_NAME     EKS cluster name, e.g. linkly-eks
+#   AWS_REGION       AWS region, e.g. eu-west-2
+#   CHART_DIR        optional folder that already holds the chart files; they
+#                    are still checked against charts.lock
+# AWS credentials come from the environment, for example AWS_PROFILE=linkly.
+set -euo pipefail
+
+: "${AWS_ACCOUNT_ID:?AWS_ACCOUNT_ID must be set}"
+: "${CLUSTER_NAME:?CLUSTER_NAME must be set, e.g. linkly-eks}"
+: "${AWS_REGION:?AWS_REGION must be set, e.g. eu-west-2}"
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PLATFORM_DIR="${REPO_ROOT}/kubernetes/platform"
+LOCK_FILE="${PLATFORM_DIR}/charts.lock"
+FIELD_MANAGER="bootstrap-platform"
+LBC_NAMESPACE="aws-load-balancer-controller"
+LBC_SERVICE_ACCOUNT="aws-load-balancer-controller"
+PYTHON="${PYTHON:-python3}"
+
+fail() { echo "error: $*" >&2; exit 1; }
+sha256() { "$PYTHON" -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1"; }
+strip_cr() { local v="$1"; echo "${v//$'\r'/}"; }
+
+for cmd in aws kubectl helm git "$PYTHON"; do
+  command -v "$cmd" >/dev/null || fail "$cmd is not installed"
+done
+for f in "$LOCK_FILE" "${PLATFORM_DIR}/namespaces.yaml"; do
+  [[ -r "$f" ]] || fail "cannot read $f"
+done
+
+# The files that decide what is installed must be exactly as committed.
+[[ -z "$(git -C "$REPO_ROOT" status --porcelain --untracked-files=all -- kubernetes/platform \
+  scripts/bootstrap-platform.sh)" ]] ||
+  fail "kubernetes/platform or scripts/bootstrap-platform.sh have uncommitted changes"
+golden_path_commit="$(git -C "$REPO_ROOT" rev-parse HEAD)"
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+# A private kubeconfig, empty until the cluster checks pass. The user's own
+# ~/.kube/config and current context are never read or changed.
+export KUBECONFIG="${WORK}/kubeconfig"
+
+# Reads charts.lock: release namespace chart version repository sha256
+declare -a RELEASES=()
+declare -A NAMESPACE_OF CHART_OF VERSION_OF REPO_OF SHA_OF FILE_OF
+while read -r release namespace chart version repo sha; do
+  [[ -z "$release" || "$release" == \#* ]] && continue
+  [[ -n "$sha" && "$sha" =~ ^[0-9a-f]{64}$ ]] || fail "charts.lock: bad entry for ${release}"
+  [[ "$repo" == https://* ]] || fail "charts.lock: ${release} repository must use https"
+  [[ -r "${PLATFORM_DIR}/${release}/values.yaml" ]] || fail "missing ${PLATFORM_DIR}/${release}/values.yaml"
+  RELEASES+=("$release")
+  NAMESPACE_OF[$release]="$namespace" CHART_OF[$release]="$chart" VERSION_OF[$release]="$version"
+  REPO_OF[$release]="$repo" SHA_OF[$release]="$sha"
+done <"$LOCK_FILE"
+[[ "${RELEASES[*]}" == "aws-load-balancer-controller traefik" ]] ||
+  fail "charts.lock must list aws-load-balancer-controller, then traefik"
+
+echo "==> Downloading and verifying charts"
+for release in "${RELEASES[@]}"; do
+  name="${CHART_OF[$release]}-${VERSION_OF[$release]}.tgz"
+  if [[ -n "${CHART_DIR:-}" ]]; then
+    cp "${CHART_DIR}/${name}" "${WORK}/${name}" 2>/dev/null || fail "${CHART_DIR}/${name} not found"
+  else
+    helm pull "${CHART_OF[$release]}" --repo "${REPO_OF[$release]}" --version "${VERSION_OF[$release]}" \
+      --destination "$WORK" >/dev/null || fail "could not download ${name}"
+  fi
+  [[ "$(sha256 "${WORK}/${name}")" == "${SHA_OF[$release]}" ]] ||
+    fail "${name} does not match the SHA-256 in charts.lock"
+  FILE_OF[$release]="${WORK}/${name}"
+  echo "    ${name}: SHA-256 matches"
+done
+
+echo "==> Checking AWS account and cluster"
+current_account="$(strip_cr "$(aws sts get-caller-identity --query Account --output text)")"
+[[ "$current_account" == "$AWS_ACCOUNT_ID" ]] ||
+  fail "signed in to account ${current_account}, expected ${AWS_ACCOUNT_ID}"
+cluster_status="$(strip_cr "$(aws eks describe-cluster --name "$CLUSTER_NAME" --region "$AWS_REGION" \
+  --query cluster.status --output text)")"
+[[ "$cluster_status" == "ACTIVE" ]] || fail "cluster ${CLUSTER_NAME} is ${cluster_status}, not ACTIVE"
+vpc_id="$(strip_cr "$(aws eks describe-cluster --name "$CLUSTER_NAME" --region "$AWS_REGION" \
+  --query cluster.resourcesVpcConfig.vpcId --output text)")"
+[[ "$vpc_id" =~ ^vpc-[0-9a-f]+$ ]] || fail "could not read the cluster's VPC ID"
+# The controller has no AWS access without its Pod Identity association
+# (terraform/platform). Stop before installing anything if it is missing.
+associations="$(strip_cr "$(aws eks list-pod-identity-associations --cluster-name "$CLUSTER_NAME" \
+  --region "$AWS_REGION" --namespace "$LBC_NAMESPACE" --service-account "$LBC_SERVICE_ACCOUNT" \
+  --query 'length(associations)' --output text)")"
+[[ "$associations" == "1" ]] ||
+  fail "expected 1 Pod Identity association for ${LBC_NAMESPACE}/${LBC_SERVICE_ACCOUNT}, found ${associations} (apply terraform/platform first)"
+
+aws eks update-kubeconfig --name "$CLUSTER_NAME" --region "$AWS_REGION" \
+  --kubeconfig "$KUBECONFIG" --alias "$CLUSTER_NAME" >/dev/null
+CONTEXT="$CLUSTER_NAME"
+kc() { kubectl --context "$CONTEXT" "$@"; }
+
+echo "==> Waiting for ${CLUSTER_NAME} nodes and DNS"
+kc wait --for=condition=Ready nodes --all --timeout=10m
+kc -n kube-system rollout status deployment/coredns --timeout=5m
+
+echo "==> Applying platform namespaces"
+# Not forced: if someone else changed these fields, stop instead of overwriting.
+kc apply --server-side --field-manager="$FIELD_MANAGER" --request-timeout=60s \
+  -f "${PLATFORM_DIR}/namespaces.yaml" >/dev/null
+
+install_release() { # RELEASE [helm arguments...]
+  local release="$1"; shift
+  echo "==> Installing ${release} (chart ${CHART_OF[$release]} ${VERSION_OF[$release]})"
+  helm upgrade --install "$release" "${FILE_OF[$release]}" \
+    --kube-context "$CONTEXT" --namespace "${NAMESPACE_OF[$release]}" \
+    --values "${PLATFORM_DIR}/${release}/values.yaml" \
+    --wait --timeout 10m "$@"
+}
+
+# The controller must be running before the Traefik Service is created, or the
+# Service would wait without a load balancer.
+install_release aws-load-balancer-controller \
+  --set-string "clusterName=${CLUSTER_NAME}" --set-string "region=${AWS_REGION}" \
+  --set-string "vpcId=${vpc_id}"
+# Traefik's CRDs are not installed: only the Kubernetes Ingress provider is on.
+install_release traefik --skip-crds
+
+echo "==> Waiting for the NLB address"
+nlb=""
+for _ in $(seq 1 60); do
+  nlb="$(strip_cr "$(kc -n traefik get service traefik \
+    -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')")"
+  [[ -n "$nlb" ]] && break
+  sleep 10
+done
+[[ -n "$nlb" ]] || fail "the traefik Service has no load balancer address after 10 minutes (check the controller logs)"
+
+echo
+echo "Platform controllers installed from golden-path ${golden_path_commit}."
+echo "NLB: ${nlb}"
+echo "Test (no DNS needed): curl -H 'Host: <test hostname>' http://${nlb}/"
