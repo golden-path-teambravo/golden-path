@@ -93,4 +93,11 @@ variable "external_dns_zone" {
     condition     = var.external_dns_zone == null ? true : can(regex("^arn:aws:route53:::hostedzone/Z[A-Z0-9]+$", var.external_dns_zone.arn))
     error_message = "external_dns_zone.arn must be one exact hosted zone ARN (no wildcard)."
   }
+
+  # The domain becomes the record-name condition "*.<domain>", which Route 53
+  # compares in lowercase without a trailing dot.
+  validation {
+    condition     = var.external_dns_zone == null ? true : can(regex("^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$", var.external_dns_zone.domain))
+    error_message = "external_dns_zone.domain must be a lowercase domain name without wildcards or a trailing dot."
+  }
 }

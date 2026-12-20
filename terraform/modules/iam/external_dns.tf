@@ -11,6 +11,10 @@
 # - ChangeResourceRecordSets on the project zone only, and only for A, AAAA and
 #   TXT records (alias records to the NLB and TXT ownership records) whose names
 #   are inside the project domain. No wildcard zone ARN anywhere.
+#   Both condition keys are multivalued, one value per change in the batch, so
+#   ForAllValues makes every change in a batch match: one out-of-scope change
+#   denies the whole batch. ForAllValues is also true when a key is missing, so
+#   the Null conditions require both keys to be present.
 # ListTagsForResources is not granted: ExternalDNS only calls it when a zone
 # tag filter is set, and we use the zone ID filter instead.
 
@@ -95,6 +99,18 @@ data "aws_iam_policy_document" "external_dns" {
       test     = "ForAllValues:StringLike"
       variable = "route53:ChangeResourceRecordSetsNormalizedRecordNames"
       values   = ["*.${var.external_dns_zone.domain}"]
+    }
+
+    condition {
+      test     = "Null"
+      variable = "route53:ChangeResourceRecordSetsRecordTypes"
+      values   = ["false"]
+    }
+
+    condition {
+      test     = "Null"
+      variable = "route53:ChangeResourceRecordSetsNormalizedRecordNames"
+      values   = ["false"]
     }
   }
 }

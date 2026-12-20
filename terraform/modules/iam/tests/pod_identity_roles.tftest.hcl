@@ -408,7 +408,7 @@ run "external_dns_role" {
   variables {
     external_dns_zone = {
       arn    = "arn:aws:route53:::hostedzone/Z0123456789ABCDEFGHIJ"
-      domain = "linkly-project.co.uk"
+      domain = "linkly.test"
     }
     expected_pod_identity_roles = [
       "arn:aws:iam::111122223333:role/linkly-hello-worker-role",
@@ -487,7 +487,9 @@ run "external_dns_role" {
     condition = alltrue([
       for s in jsondecode(aws_iam_role_policy.external_dns[0].policy).Statement :
       toset(flatten([s.Condition["ForAllValues:StringEquals"]["route53:ChangeResourceRecordSetsRecordTypes"]])) == toset(["A", "AAAA", "TXT"]) &&
-      flatten([s.Condition["ForAllValues:StringLike"]["route53:ChangeResourceRecordSetsNormalizedRecordNames"]]) == ["*.linkly-project.co.uk"]
+      flatten([s.Condition["ForAllValues:StringLike"]["route53:ChangeResourceRecordSetsNormalizedRecordNames"]]) == ["*.linkly.test"] &&
+      s.Condition["Null"]["route53:ChangeResourceRecordSetsRecordTypes"] == "false" &&
+      s.Condition["Null"]["route53:ChangeResourceRecordSetsNormalizedRecordNames"] == "false"
       if contains(flatten([s.Action]), "route53:ChangeResourceRecordSets")
     ])
     error_message = "Record changes must be limited to A, AAAA and TXT records inside the project domain."
@@ -500,7 +502,35 @@ run "external_dns_rejects_wildcard_zone" {
   variables {
     external_dns_zone = {
       arn    = "arn:aws:route53:::hostedzone/*"
-      domain = "linkly-project.co.uk"
+      domain = "linkly.test"
+    }
+  }
+
+  expect_failures = [var.external_dns_zone]
+}
+
+# The domain is used as the record-name condition, so a wildcard or a
+# non-normalised name (uppercase, trailing dot) would widen or break it.
+run "external_dns_rejects_wildcard_domain" {
+  command = plan
+
+  variables {
+    external_dns_zone = {
+      arn    = "arn:aws:route53:::hostedzone/Z0123456789ABCDEFGHIJ"
+      domain = "*.linkly.test"
+    }
+  }
+
+  expect_failures = [var.external_dns_zone]
+}
+
+run "external_dns_rejects_unnormalised_domain" {
+  command = plan
+
+  variables {
+    external_dns_zone = {
+      arn    = "arn:aws:route53:::hostedzone/Z0123456789ABCDEFGHIJ"
+      domain = "Linkly.test."
     }
   }
 
