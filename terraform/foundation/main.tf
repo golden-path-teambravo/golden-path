@@ -51,6 +51,7 @@ module "ecr" {
     cost-centre = each.value.cost_centre
   }
 }
+
 # Public hosted zone for the project domain. Created only once project_domain
 # is set; kept through platform teardown.
 module "dns_zone" {

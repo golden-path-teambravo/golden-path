@@ -67,6 +67,7 @@ output "service_boundary_arn" {
   description = "ARN of the permissions boundary required on service roles"
   value       = module.iam.service_boundary_arn
 }
+
 output "project_zone_id" {
   description = "Route 53 hosted zone ID for the project domain, or null when no domain is set"
   value       = module.dns_zone.zone_id
