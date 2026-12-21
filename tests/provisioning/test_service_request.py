@@ -94,6 +94,26 @@ class InvalidRequests(unittest.TestCase):
             "not supported",
         )
 
+    def test_aws_resources_without_checkboxes(self):
+        for answer in [
+            "SQS queue (with a dead-letter queue)",
+            "- [X] SQS queue (with a dead-letter queue)\nplease also add a bucket",
+            "- [Y] SQS queue (with a dead-letter queue)",
+            "-[X] SQS queue (with a dead-letter queue)",
+        ]:
+            with self.subTest(answer=answer):
+                self.assertRejected(
+                    form(**{"AWS resources (optional)": answer}),
+                    "must only contain the form's checkboxes",
+                )
+
+    def test_empty_aws_resources_are_allowed(self):
+        for answer in ["", "_No response_", None]:
+            with self.subTest(answer=answer):
+                config, errors = validate(form(**{"AWS resources (optional)": answer}), "example-dev")
+                self.assertEqual(errors, [])
+                self.assertEqual(config["aws_resources"], [])
+
     def test_errors_never_repeat_the_input(self):
         config, errors = validate(form(**{"Service name": "@everyone <script>"}), "example-dev")
         self.assertIsNone(config)

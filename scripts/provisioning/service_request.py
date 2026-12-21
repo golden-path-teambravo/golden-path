@@ -92,9 +92,16 @@ def validate(body, requested_by):
 
     aws_resources = []
     for line in answer("AWS resources (optional)").splitlines():
-        match = CHECKBOX.match(line.strip())
-        if not match:
+        line = line.strip()
+        if not line:
             continue
+        match = CHECKBOX.match(line)
+        if not match:
+            errors.append(
+                "AWS resources must only contain the form's checkboxes. "
+                "Tick the boxes instead of typing your answer."
+            )
+            break
         ticked, option = match.groups()
         if option not in AWS_RESOURCES:
             errors.append("AWS resources contains an option that is not supported.")
