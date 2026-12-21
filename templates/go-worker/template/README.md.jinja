@@ -1,0 +1,21 @@
+# {{ service }}
+
+Go queue worker owned by the **{{ team }}** squad, created from the Golden Path Go worker template.
+
+It reads messages from the SQS queue in `QUEUE_URL` and runs `handle` in `handler.go` for each one. Put the service's work there.
+
+- A message is deleted only after `handle` succeeds. If `handle` returns an error, the message stays on the queue, SQS retries it, and after repeated failures it moves to the dead-letter queue.
+- On shutdown (`SIGTERM`), the worker finishes the message it is processing and stops; unstarted messages stay on the queue.
+- There is no web endpoint. In the service's GitOps values, turn the Service off and set the probes to `null`.
+- AWS access comes from EKS Pod Identity; no keys are stored in the image.
+
+## Run locally
+
+```bash
+go test ./...
+docker build -t {{ service }} .
+```
+
+## CI
+
+`.github/workflows/ci.yml` calls the shared Golden Path build workflow: tests, image build, critical vulnerability scan and SBOM.

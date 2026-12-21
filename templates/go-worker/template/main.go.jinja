@@ -1,0 +1,35 @@
+package main
+
+import (
+	"context"
+	"log"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/sqs"
+)
+
+const serviceName = "{{ service }}"
+
+func main() {
+	queueURL := os.Getenv("QUEUE_URL")
+	if queueURL == "" {
+		log.Fatal("QUEUE_URL must be set")
+	}
+
+	// Stop taking new messages on SIGTERM (sent by Kubernetes) or Ctrl+C.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+
+	// Credentials come from EKS Pod Identity; no AWS keys are stored in the image.
+	cfg, err := config.LoadDefaultConfig(ctx)
+	if err != nil {
+		log.Fatalf("loading AWS config: %v", err)
+	}
+
+	log.Printf("%s reading from %s", serviceName, queueURL)
+	Run(ctx, sqsQueue{client: sqs.NewFromConfig(cfg), url: queueURL}, handle)
+	log.Printf("%s stopped", serviceName)
+}
