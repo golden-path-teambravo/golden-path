@@ -2,7 +2,7 @@
 
 Offline regression tests for [`scripts/bootstrap-argocd.sh`](../../scripts/bootstrap-argocd.sh)
 and [`scripts/argocd_admin_policy.py`](../../scripts/argocd_admin_policy.py)
-(TEAMBRAVO-41, TEAMBRAVO-82, TEAMBRAVO-81). Nothing real is contacted: no AWS account, no
+(TEAMBRAVO-41, TEAMBRAVO-82, TEAMBRAVO-81, TEAMBRAVO-87). Nothing real is contacted: no AWS account, no
 cluster and no GitHub API. Only the chart download, if you don't provide the
 chart file, uses the network.
 
@@ -11,8 +11,9 @@ chart file, uses the network.
 - Bash (Git Bash on Windows), `git`, `tar`, `helm`, `kubectl`, `ssh-keygen`.
 - Python 3.9 or later with PyYAML and jsonschema (`pip install pyyaml jsonschema`).
 - A local clone of `golden-path-gitops` that contains the commit pinned in
-  `kubernetes/argocd/gitops-revision` and the last pre-TEAMBRAVO-81 pin
-  `2451460` (`git fetch` them if needed).
+  `kubernetes/argocd/gitops-revision`, the monitoring commit pinned in
+  `kubernetes/argocd/monitoring/gitops-revision` and the last pre-TEAMBRAVO-81
+  pin `2451460` (`git fetch` them if needed).
 
 ## Running
 
@@ -46,13 +47,14 @@ your own kubeconfig and contexts are never read.
 ## What runs
 
 `run.sh` extracts the pinned GitOps commit, checks its admin manifests against
-`kubernetes/argocd/gitops-admin-manifests`, verifies the chart's SHA-256,
+`kubernetes/argocd/gitops-admin-manifests`, checks the pinned monitoring values
+against `kubernetes/argocd/monitoring/gitops-manifests`, verifies the chart's SHA-256,
 renders the chart and hello-web, and runs the policy check. Then:
 
 | Suite | What it covers |
 |---|---|
-| `test_policy.py` | The policy check on its own: accepted and refused ApplicationSets, namespaces, RBAC, the `default`, `dev` and `prod` AppProjects, and repository Secret listings. Also checks that the test key is never printed. |
-| `test_bootstrap.sh` | The whole bootstrap with fake `gh`, `aws`, `helm` and cluster `kubectl` (see `fakes/`). Covers the happy path, a repeated run, the upgrade from a dev-only Secret, and refusals: invalid pins and approved lists, unreviewed GitOps history, policy violations, unsafe repository credentials and local changes. A throwaway SSH key is generated for each run and deleted afterwards. |
+| `test_policy.py` | The policy check on its own: accepted and refused ApplicationSets, namespaces, RBAC, the `default`, `dev`, `prod` and `monitoring` AppProjects, the monitoring Namespace and Application, and repository Secret listings. Also checks that the test key is never printed. |
+| `test_bootstrap.sh` | The whole bootstrap with fake `gh`, `aws`, `helm` and cluster `kubectl` (see `fakes/`). Covers the happy path, a repeated run, the upgrade from a dev-only Secret, and refusals: invalid pins and approved lists, unreviewed GitOps history, policy violations, unsafe repository credentials, unapproved monitoring configuration and local changes. A throwaway SSH key is generated for each run and deleted afterwards. |
 | `test_render.py` | The Argo CD chart render and settings (including stricter Git file matching and the default annotation tracking), CRD schema validation, and **simulations** re-implemented in Python from the v3.6.6 source: AppProject permission rules, repository credential lookup, the Git file generator in both matching modes (with Argo CD's handling of duplicate Application names) and `FailOnSharedResource`. It also compares the dev Applications the pinned and the new ApplicationSets generate, and renders every existing dev service with real `helm template` before and after, which must be identical. |
 | GitOps service validator | If the tested tree has `tools/service-validator/`, `run.sh` runs it on that tree. It is validation only; its own tests live in the GitOps repository. |
 

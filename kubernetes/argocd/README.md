@@ -10,9 +10,10 @@ every rebuild.
 | File | Purpose |
 |---|---|
 | `values.yaml` | Helm values for the pinned Argo CD chart |
-| `projects/default.yaml`, `projects/dev.yaml`, `projects/prod.yaml` | AppProjects: `default` (locked), `dev` and `prod` |
+| `projects/default.yaml`, `projects/dev.yaml`, `projects/prod.yaml`, `projects/monitoring.yaml` | AppProjects: `default` (locked), `dev`, `prod` and `monitoring` |
 | `gitops-revision` | The reviewed `golden-path-gitops` commit the bootstrap applies (see "Pinned commit" below) |
 | `gitops-admin-manifests` | The approved list of admin manifest paths and Git blob hashes at that commit |
+| `monitoring/` | The `monitoring` Namespace and Application, with their own pin (`gitops-revision`) and approved values hash (`gitops-manifests`) (TEAMBRAVO-87, section 14) |
 | `../../scripts/bootstrap-argocd.sh` | Installs Argo CD and applies the admin-approved configuration |
 | `../../scripts/argocd_admin_policy.py` | Checks the pinned commit and every admin manifest before anything is applied |
 
@@ -25,10 +26,13 @@ every rebuild.
 | **Prod values:** a new or changed `services/<squad>/<service>/values-prod.yaml`, or a chart change that reaches prod | A reviewed `golden-path-gitops` PR | The `prod-services` ApplicationSet creates or updates the prod Application automatically, but **nothing is deployed to prod until a platform admin syncs it** (section 7). |
 | **Admin change:** a file in `argocd/applicationsets/` or `platform/namespaces/` | A reviewed `golden-path-gitops` PR, **then** a reviewed `golden-path` PR that pins its merge commit | **Only when a platform admin runs the bootstrap.** Argo CD never reads these folders. |
 | **Argo CD itself:** `values.yaml`, `projects/`, the chart version | A reviewed `golden-path` PR | Only when a platform admin runs the bootstrap. |
+| **Monitoring:** `platform/monitoring/values.yaml` in GitOps, or the chart version | A reviewed `golden-path-gitops` PR for the values, **then** a reviewed `golden-path` PR that pins them | Only when a platform admin runs the bootstrap (section 14). |
 
 Eid approved this approach on 12 December 2026: the ApplicationSets stay in the GitOps repository, but they are applied by the trusted bootstrap from an explicitly reviewed commit, not by an Argo CD Application. The implementation details below, the `services/<squad>/<service>/values-<env>.yaml` layout and the pruning setting are proposals for team review, not part of that approval. Manual prod sync is the agreed interim model (TEAMBRAVO-81) until Eid approves automatic prod sync. See [design decisions](../../docs/architecture/design-decisions.md#argo-cd-applicationsets-are-applied-by-the-platform-bootstrap).
 
 > **Pinned commit.** `gitops-revision` pins `golden-path-gitops` commit `058e405ad21adcbbc28c50909be8a7a1b4acc2b6`, the merge commit of GitOps PR #7 (TEAMBRAVO-81: `dev-services` and `prod-services`), approved on its final commit. `gitops-admin-manifests` lists its nine admin files: the seven in `platform/namespaces` from PR #2 and the two ApplicationSets from PR #7. The previous pin was `2451460` (PR #3); the new policy refuses it. Later changes to the admin folders need a new reviewed pin (section 10).
+>
+> Monitoring has a **separate** pin, `monitoring/gitops-revision`: `b53f6104db0b28779366c46da77d228ea669b403`, the merge commit of GitOps PR #14. The two pins are reviewed and changed independently.
 
 ## What is installed
 
@@ -82,8 +86,8 @@ export GITOPS_SSH_KEY_FILE="$HOME/.ssh/linkly-argocd-gitops"
 The script never prompts and stops at the first error. Everything that comes from GitHub is downloaded and checked **before** AWS or the cluster is contacted, so a failed check changes nothing. In order, it:
 
 1. Checks the tools, the files and that the key file is an OpenSSH private key (without printing it).
-2. Verifies the pinned GitOps commit and its review (section 5).
-3. Downloads `platform/namespaces/` and `argocd/applicationsets/` at exactly that commit, checks them against the approved list, checks where every file came from, and checks them and the three AppProjects against the platform policy (section 5).
+2. Verifies the pinned GitOps commit and its review, then the pinned monitoring commit and its review in the same way (section 5).
+3. Downloads `platform/namespaces/` and `argocd/applicationsets/` at exactly that commit, checks them against the approved list, checks where every file came from, and does the same for `platform/monitoring/values.yaml` at the monitoring pin. It then checks the admin files, the four AppProjects and the monitoring Namespace and Application against the platform policy (section 5).
 4. Downloads chart 10.20.9 and checks its SHA-256.
 5. Checks that AWS credentials belong to `AWS_ACCOUNT_ID` and that the cluster is `ACTIVE`.
 6. Writes a temporary kubeconfig that contains only this cluster and deletes it on exit. Your own kubeconfig and other clusters are never used.
@@ -92,13 +96,16 @@ The script never prompts and stops at the first error. Everything that comes fro
 9. Runs `helm upgrade --install` with `--wait` (10 min). This installs the first time and updates on reruns.
 10. Applies, with server-side apply as field manager `bootstrap-argocd`:
    1. the squad Namespaces, the `squad-developer` ClusterRole and the squad RoleBindings;
-   2. the `default`, `dev` and `prod` AppProjects;
-   3. the repository Secrets `argocd/gitops-repo` (project `dev`) and `argocd/gitops-repo-prod` (project `prod`), then checks the credentials again;
-   4. the ApplicationSets.
-11. Records what it applied in the ConfigMap `argocd/platform-bootstrap`: GitOps commit, PR number, chart version and `golden-path` commit.
-12. Warns about ApplicationSets or Namespaces it applied earlier that are no longer in the pinned commit. It never deletes them (section 11).
+   2. the `monitoring` Namespace;
+   3. the `default`, `dev`, `prod` and `monitoring` AppProjects;
+   4. the Secret `monitoring/grafana-admin`, created with a random password only if it does not exist (section 14);
+   5. the repository Secrets `argocd/gitops-repo` (project `dev`), `argocd/gitops-repo-prod` (project `prod`) and `argocd/gitops-repo-monitoring` (project `monitoring`), then checks the credentials again;
+   6. the ApplicationSets;
+   7. the `monitoring` Application.
+11. Records what it applied in the ConfigMap `argocd/platform-bootstrap`: GitOps commit, PR number, chart version, `golden-path` commit, and the monitoring commit, PR number and values hash.
+12. Warns about ApplicationSets, Applications or Namespaces it applied earlier that are not at their pinned commit. It never deletes them (section 11).
 
-Every applied object is labelled `platform.linkly.internal/managed-by: bootstrap-argocd`, and the GitOps objects are annotated with `platform.linkly.internal/gitops-revision`. Conflicts are not forced for Namespaces, RBAC or ApplicationSets: if someone changed one of their fields by hand, the script stops instead of overwriting it. The AppProjects are forced, because Argo CD creates `default` with everything allowed and the bootstrap must take it over.
+Every applied object except `monitoring/grafana-admin` is labelled `platform.linkly.internal/managed-by: bootstrap-argocd`, and the GitOps objects are annotated with `platform.linkly.internal/gitops-revision`. Conflicts are not forced for Namespaces, RBAC, ApplicationSets or the monitoring Application: if someone changed one of their fields by hand, the script stops instead of overwriting it. The AppProjects are forced, because Argo CD creates `default` with everything allowed and the bootstrap must take it over.
 
 ## 3. GitOps repository authentication
 
@@ -106,24 +113,25 @@ Argo CD reads `golden-path-gitops` over SSH with a dedicated **read-only deploy 
 
 - ED25519, comment `linkly-argocd-readonly`, fingerprint `SHA256:/HWCsUCv9LJky9/Dflfq986r/A3p/c0bbwL+YmGlldc`.
 - Registered by a gitops repository admin with **Allow write access** unchecked.
-- No passphrase, because Argo CD signs in unattended. The private key is never committed and only enters the cluster as two repository Secrets, one per project (TEAMBRAVO-82):
+- No passphrase, because Argo CD signs in unattended. The private key is never committed and only enters the cluster as three repository Secrets, one per project (TEAMBRAVO-82, TEAMBRAVO-87):
 
   | Secret | `project` | Used by |
   |---|---|---|
   | `gitops-repo` | `dev` | Applications and ApplicationSets in `dev` |
-  | `gitops-repo-prod` | `prod` | Applications in `prod` |
+  | `gitops-repo-prod` | `prod` | Applications and ApplicationSets in `prod` |
+  | `gitops-repo-monitoring` | `monitoring` | The `monitoring` Application, for its values file |
 
-- Argo CD gives a project-scoped Secret only to Applications and ApplicationSets of that exact project. `dev` cannot use the `prod` Secret, `prod` cannot use the `dev` one, and the locked `default` project can use neither. The `dev-services` ApplicationSet must keep the fixed project name `dev` so its Git generator finds the same credentials.
-- Each Secret is built in memory and sent with server-side apply, so the key is not printed, not written to disk, not passed as a command argument (only the file path is) and not stored in a `last-applied-configuration` annotation. The fixed names make a rerun update the same two Secrets.
-- **Shared key.** Both Secrets hold the same read-only deploy key. This separates dev and prod inside Argo CD, but not at GitHub: the two cannot be revoked separately, and removing the key disconnects both. Separate keys per environment would need a second deploy key registered by a GitOps repository admin.
+- Argo CD gives a project-scoped Secret only to Applications and ApplicationSets of that exact project. `dev`, `prod` and `monitoring` cannot use each other's Secret, and the locked `default` project can use none of them. The `dev-services` ApplicationSet must keep the fixed project name `dev` so its Git generator finds the same credentials.
+- Each Secret is built in memory and sent with server-side apply, so the key is not printed, not written to disk, not passed as a command argument (only the file path is) and not stored in a `last-applied-configuration` annotation. The fixed names make a rerun update the same three Secrets.
+- **Shared key.** All three Secrets hold the same read-only deploy key. This separates the projects inside Argo CD, but not at GitHub: they cannot be revoked separately, and removing the key disconnects all three. Separate keys would need more deploy keys registered by a GitOps repository admin.
 - If it is exposed: remove the deploy key in GitHub, delete the local files, create a new key and rerun the bootstrap.
 
 **Credential checks.** Argo CD also uses an **unscoped** repository Secret for the same URL as a fallback for any project, and a `repo-creds` credential template for every repository whose URL starts with the template's URL, again for any project. Either would let `default`, or any other project, use the deploy key. Before installing anything, and again after applying its Secrets, the bootstrap lists the Secrets in `argocd` labelled `argocd.argoproj.io/secret-type` `repository`, `repository-write`, `repo-creds` or `repo-write-creds`, and stops if:
 
 - another Secret of either repository type is for the GitOps repository (in any URL form), scoped or not;
 - a credential template's URL is a prefix of the GitOps repository URL;
-- `gitops-repo` or `gitops-repo-prod` exists but was not created by the bootstrap, is for another repository or is scoped to the wrong project;
-- after the apply, either Secret is missing.
+- `gitops-repo`, `gitops-repo-prod` or `gitops-repo-monitoring` exists but was not created by the bootstrap, is for another repository or is scoped to the wrong project;
+- after the apply, any of the three Secrets is missing.
 
 It never deletes anything: an admin removes the unexpected Secret after checking where it came from, then reruns the bootstrap. If a run stops part-way, for example after the dev Secret but before the prod one, rerun it: the check accepts the bootstrap's own Secrets, and the run applies the rest. Only each Secret's name, labels, URL and project are read; the listing goes through a pipe to the policy check and is never written to disk or printed.
 
@@ -144,11 +152,14 @@ Run with only the deploy key (`IdentitiesOnly=yes`) and strict host checking aga
 | What | Source | Applied by |
 |---|---|---|
 | 12 squad Namespaces, `squad-developer` ClusterRole, 6 dev RoleBindings | `golden-path-gitops` `platform/namespaces/` at the pinned commit (TEAMBRAVO-45) | Bootstrap |
-| AppProjects `default`, `dev` and `prod` | This folder, `projects/` | Bootstrap |
+| AppProjects `default`, `dev`, `prod` and `monitoring` | This folder, `projects/` | Bootstrap |
+| `monitoring` Namespace and Application | This folder, `monitoring/` | Bootstrap |
+| `monitoring/grafana-admin` Secret | Random password generated by the bootstrap | Bootstrap, only if it does not exist |
 | Repository Secrets (one per project) | Deploy key file on the admin's machine | Bootstrap |
 | ApplicationSets | `golden-path-gitops` `argocd/applicationsets/` at the pinned commit | Bootstrap |
-| Applications | Generated by the ApplicationSets | ApplicationSet controller |
+| Service Applications | Generated by the ApplicationSets | ApplicationSet controller |
 | Deployments, Services, ServiceAccounts, Ingresses | `charts/service` with each service's `values-dev.yaml` or `values-prod.yaml`, on `main` | Argo CD, through the `dev` project (automatic) or the `prod` project (manual sync) |
+| Prometheus, Alertmanager, Grafana and their operator, CRDs and RBAC | Chart `kube-prometheus-stack` with `platform/monitoring/values.yaml` at the monitoring pin | Argo CD, through the `monitoring` project (automatic) |
 
 The AppProjects are kept in this repository, not in the GitOps repository, so a GitOps change cannot widen them:
 
@@ -157,10 +168,11 @@ The AppProjects are kept in this repository, not in the GitOps repository, so a 
 | `default` | Nothing: no sources, destinations or resource kinds. Any Application that falls back to it cannot sync. |
 | `dev` | `Deployment`, `Service`, `ServiceAccount` and `Ingress`, only in the six `<squad>-dev` namespaces, only from `golden-path-gitops`. No cluster-scoped resources. |
 | `prod` | The same four kinds, only in the six `<squad>-prod` namespaces, only from `golden-path-gitops`, in-cluster only. No cluster-scoped resources. |
+| `monitoring` | The kinds `kube-prometheus-stack` needs, only in the `monitoring` and `kube-system` namespaces, only from the prometheus-community chart repository and `golden-path-gitops`. **Includes cluster-scoped kinds:** CRDs, ClusterRoles, ClusterRoleBindings and admission webhooks (section 14). |
 
 `dev` and `prod` are separate projects (TEAMBRAVO-82), so an Application in one cannot deploy into the other's namespaces, and each has its own repository Secret (section 3). The `prod-services` ApplicationSet (TEAMBRAVO-81) creates the `prod` Applications, and only through project `prod`; the policy ties each ApplicationSet to its own project, namespaces and values file. Prod changes go only through reviewed GitOps PRs, and reach the cluster only when a platform admin syncs them.
 
-Namespaces and RBAC are never deployed by Argo CD: no project allows them. Only the bootstrap applies them, from the reviewed commit and after the policy check.
+Namespaces and squad RBAC are never deployed by Argo CD: no project allows Namespaces, and `dev` and `prod` allow no RBAC. Only the bootstrap applies them, from the reviewed commit and after the policy check. The one exception for RBAC is the `monitoring` project, for the roles its chart creates.
 
 ## 5. Verifying the reviewed commit and the admin paths
 
@@ -173,7 +185,9 @@ The bootstrap does not rely on branch protection or `CODEOWNERS` in `golden-path
 3. It is the merge commit of exactly one merged pull request into `main`.
 4. That pull request has no outstanding **Changes requested**, and has an **approval of its final commit** from someone other than its author.
 
-**The exact files.** Only these two folders are downloaded, at that commit:
+**The monitoring pin.** `monitoring/gitops-revision` gets the same four checks. The only file read at that commit is `platform/monitoring/values.yaml`. Its blob hash must match `monitoring/gitops-manifests`, and it must come from an approved pull request, checked as for the admin files below.
+
+**The exact files.** Only these two folders are downloaded, at the service pin:
 
 - `platform/namespaces/`
 - `argocd/applicationsets/`
@@ -192,6 +206,8 @@ This covers the whole history of every file that will be applied, not just the l
 |---|---|
 | `platform/namespaces/` | The 12 agreed squad Namespaces with matching `team` and `environment` labels and Pod Security `enforce` set to `baseline` or `restricted`; the `squad-developer` ClusterRole with only the agreed resources and verbs (no Secrets, `pods/exec`, RBAC, wildcards, escalation or aggregation); RoleBindings only in `<squad>-dev`, only to `squad-developer`, only for Group `<squad>-developers`. |
 | `argocd/applicationsets/` | Exactly two ApplicationSets in `argocd`, `dev-services` and `prod-services`, each **exactly** the approved shape for its environment (`expected_applicationset_spec` in the policy): the Git generator on this repository at `main` with the six paths `services/<squad>/*/values-<env>.yaml`; `syncPolicy` exactly `applicationsSync: create-update` and `preserveResourcesOnDeletion: true`; Applications named `<squad>-<service>-<env>` in the fixed project `<env>`, rendering `charts/service` from `main` with release name `<service>` and only `values-<env>.yaml`, deployed in-cluster to `<squad>-<env>`; sync options `CreateNamespace=false` and `FailOnSharedResource=true`; dev with automatic sync and self-heal, prod with no automatic sync; pruning never automatic; no finalizers, `templatePatch`, inline Helm values or Helm parameters. |
+
+The four AppProjects, the `monitoring` Namespace and the `monitoring` Application come from this repository and must also equal the approved values in the policy exactly.
 
 The JSON that passed the check is exactly what is applied. Anything not explicitly allowed is refused.
 
@@ -290,6 +306,8 @@ In the live test, Argo CD restored a manual scale to 3 replicas in 0.47 seconds 
    kubectl --context linkly-eks -n argocd get applicationsets,applications
    ```
 
+The monitoring pin is changed separately (section 14).
+
 If any check fails, the bootstrap stops before touching the cluster and the previous configuration keeps running.
 
 ## 11. Safe rollback
@@ -299,8 +317,9 @@ If any check fails, the bootstrap stops before touching the cluster and the prev
 | A service release (bad digest or values) | Revert the GitOps PR (`git revert`, reviewed PR). Argo CD syncs the previous state automatically. `argocd app rollback` is not used, because automatic sync would undo it. |
 | An ApplicationSet or namespace change | Revert the `golden-path` pin PR, so `gitops-revision` and `gitops-admin-manifests` return to the previous approved pair, then rerun the bootstrap. The previous pin is still a reviewed merge on `main` and passes the same checks. |
 | Argo CD chart or values | Revert the `golden-path` PR and rerun the bootstrap. |
+| Monitoring chart or values | Revert the `golden-path` PR that changed `monitoring/` and rerun the bootstrap. Pruning is off, so resources that only the newer version had are left in place. |
 
-Restoring an earlier pin is safe: the bootstrap only creates and updates, the ApplicationSet controller cannot delete Applications (`create-update`), and Applications have no deletion finalizer. Fields that only the newer version set are removed from objects the bootstrap owns, as server-side apply intends. The bootstrap never deletes anything. After a rollback it warns about ApplicationSets or Namespaces that are no longer in the pin. An admin removes them by hand, after checking what they own:
+Restoring an earlier pin is safe: the bootstrap only creates and updates, the ApplicationSet controller cannot delete Applications (`create-update`), and Applications have no deletion finalizer. Fields that only the newer version set are removed from objects the bootstrap owns, as server-side apply intends. The bootstrap never deletes anything. After a rollback it warns about ApplicationSets, Applications or Namespaces that are not at their pin. An admin removes them by hand, after checking what they own:
 
 - `kubectl -n argocd delete applicationset <name> --cascade=orphan` removes the ApplicationSet and **keeps** its Applications and workloads.
 - Without `--cascade=orphan`, its Applications are deleted too. The workloads still stay running, because the Applications have no deletion finalizer (`preserveResourcesOnDeletion: true`).
@@ -348,11 +367,12 @@ A temporary Application created by hand for a test (not by an ApplicationSet) sk
 - **Who can change what Argo CD may deploy:** only `golden-path` reviewers (AppProjects, values, pin and approved list) and a platform admin running the bootstrap. A GitOps PR alone can change service workloads in `<squad>-dev`, within the `dev` project's kinds, and nothing else.
 - **No reliance on GitOps branch protection or `CODEOWNERS`:** the bootstrap checks the review of every admin file itself (section 5).
 - **`default` project locked;** `dev` and `prod` each limited to their own six namespaces, four kinds, one repository, the in-cluster destination and no cluster-scoped resources.
+- **`monitoring` project is privileged.** It may create cluster-wide roles, CRDs and webhooks, and its namespace allows privileged pods. Its only Application, chart version, values commit and values hash are fixed by the reviewed `golden-path` configuration, so a GitOps merge alone cannot change what it deploys (section 14).
 - **Prod deploys only on a manual sync** by a platform admin (section 7). A merged GitOps PR can change what prod *would* deploy, but not deploy it.
 - **What GitOps review alone protects:** which squad folder a service is added to, its values (within the chart and project limits), and chart changes. There is no `CODEOWNERS` file or required GitOps CI yet, so these rely on the reviewer; the service validator helps but is not enforced.
-- **No Namespaces or RBAC from Argo CD.** They come only from the reviewed pin, through the policy check.
+- **No Namespaces or squad RBAC from Argo CD.** They come only from the reviewed pin, through the policy check. Only the `monitoring` project may create RBAC, for its own chart.
 - **ApplicationSet controller:** no SCM provider or pull request generators, strict token references, and `create-update` enforced for every ApplicationSet.
-- **Deploy key:** read-only, never printed, in one Secret per project (`dev`, `prod`). No unscoped Secret or credential template may cover the GitOps repository; the bootstrap checks this before and after applying. The key is shared, so it cannot be revoked for one environment only.
+- **Deploy key:** read-only, never printed, in one Secret per project (`dev`, `prod`, `monitoring`). No unscoped Secret or credential template may cover the GitOps repository; the bootstrap checks this before and after applying. The key is shared, so it cannot be revoked for one project only.
 - **Argo CD access:** `ClusterIP` only, local admin through port-forward, no anonymous access, no web terminal.
 
 ### Known limitations of TEAMBRAVO-81
@@ -380,7 +400,7 @@ With the bootstrap, a merged GitOps change to these folders does nothing until a
 - `CODEOWNERS` and branch protection on `golden-path-gitops` for `argocd/` and `platform/`, as defence in depth (the bootstrap does not depend on them), and per-squad owners for `services/<squad>/`. Planned separately with a required CI check that runs the GitOps service validator; neither is configured by this change.
 - Admission control for Service `externalIPs` (CVE-2020-8554) and quotas (TEAMBRAVO-46) before squad access entries exist.
 - Automatic prod sync, once Eid approves it and the CI check and CODEOWNERS above are in place. A dedicated prod sync account instead of the shared admin login. A prod chart pinning model (section 7).
-- Separate deploy keys for dev and prod, if independent revocation is required.
+- Separate deploy keys for dev, prod and monitoring, if independent revocation is required.
 - Found in live testing:
   - The shared chart sets no `securityContext`, so hello-web runs as root. It is admitted under `baseline` but warned about under `restricted`. Safe defaults in `charts/service` also need an unprivileged image.
   - Squad namespaces have no NetworkPolicies, ResourceQuotas or LimitRanges.
@@ -390,6 +410,8 @@ With the bootstrap, a merged GitOps change to these folders does nothing until a
 
 ## 13. Teardown and re-bootstrap
 
+Prometheus, Alertmanager and Grafana use temporary storage, so monitoring data and the Grafana password are lost with the cluster, and no volumes are left behind.
+
 Teardown (follow the session checklist in [design decisions](../../docs/architecture/design-decisions.md#session-checklist-and-cleanup-ownership)):
 
 1. Remove anything that created a load balancer while the controllers still run. The bootstrap creates none: Argo CD is `ClusterIP` only.
@@ -398,9 +420,31 @@ Teardown (follow the session checklist in [design decisions](../../docs/architec
 
 Re-bootstrap after the cluster is back:
 
-1. Section 1, then section 2 from an up-to-date `golden-path` `main`. The same pin restores the same namespaces, projects and ApplicationSets.
+1. Section 1, then section 2 from an up-to-date `golden-path` `main`. The same pins restore the same namespaces, projects, ApplicationSets and monitoring Application.
 2. The ApplicationSet recreates every service's Application from `main`, and Argo CD deploys them.
 3. A new admin password is generated. Read it again (below).
+
+## 14. Monitoring (TEAMBRAVO-87)
+
+The bootstrap also installs the shared monitoring stack: `kube-prometheus-stack` **96.9.1** from `https://prometheus-community.github.io/helm-charts`, as the Argo CD Application `monitoring` in project `monitoring`. No ApplicationSet creates it, and the Git file matching setting does not affect it.
+
+| Item | Value |
+|---|---|
+| Values | `platform/monitoring/values.yaml` in `golden-path-gitops`, at the commit in `monitoring/gitops-revision` (not `main`) |
+| Approved hash | `monitoring/gitops-manifests` |
+| Sync | Automatic with self-heal, pruning off; `CreateNamespace=false`, `FailOnSharedResource=true`, `ServerSideApply=true` |
+| Namespace | `monitoring`, applied by the bootstrap, Pod Security `enforce: privileged` |
+| Access | `ClusterIP` only, no Ingress |
+
+- **Grafana login.** On the first run the bootstrap creates the Secret `monitoring/grafana-admin` (user `admin`, random password). Later runs keep it. The password is written only to the bootstrap's private temporary folder, is never printed or passed as a command argument, and is not in Git.
+- **What the review relies on.** The policy fixes the chart name, version and repository, but, unlike the Argo CD chart, the bootstrap does not check this chart's SHA-256: Argo CD downloads it when it syncs.
+- **Changing the values.** Merge an approved GitOps PR, then open a `golden-path` PR that sets the new merge commit in **both** `monitoring/gitops-revision` and the values source in `monitoring/application.yaml`, and the new hash in `monitoring/gitops-manifests`. The policy refuses the Application if its commit is not the pinned one. Print the hash with:
+
+  ```bash
+  gh api "repos/golden-path-teambravo/golden-path-gitops/contents/platform/monitoring/values.yaml?ref=<full merge commit SHA>" --jq .sha
+  ```
+
+- **Changing the chart version** also needs a change to `MONITORING_CHART_VERSION` in `scripts/argocd_admin_policy.py`.
 
 ## Opening the UI
 
@@ -497,9 +541,10 @@ The time to detect a change depends on polling: 120 s, plus up to 60 s of jitter
 | Item | Status |
 |---|---|
 | Read-only deploy key | Done; rechecked live |
-| Helm values, bootstrap and policy check | Done; 680 offline tests in [`tests/argocd/`](../../tests/argocd/README.md), `helm lint`, `bash -n`, ShellCheck |
+| Helm values, bootstrap and policy check | Done; 744 offline tests in [`tests/argocd/`](../../tests/argocd/README.md), `helm lint`, `bash -n`, ShellCheck |
 | `prod` AppProject and project-scoped prod repository Secret (TEAMBRAVO-82) | Implemented and tested offline; live acceptance tests pending |
 | Dev and prod ApplicationSets, manual prod sync, stricter file matching, `FailOnSharedResource` (TEAMBRAVO-81) | Implemented and tested offline against the pinned GitOps commit `058e405` (GitOps PR #7, merged); live acceptance tests pending |
+| `monitoring` AppProject, repository Secret, Namespace and Application (TEAMBRAVO-87) | Implemented and tested offline against the pinned GitOps commit `b53f610` (GitOps PR #14, merged); live checks pending |
 | GitOps PRs #1 (chart), #2 (namespaces and RBAC), #3 (dev ApplicationSet) | Merged |
 | `gitops-revision` and `gitops-admin-manifests` | Pinned to `058e405`, the merge commit of gitops PR #7 (TEAMBRAVO-81). Previously `2451460` (PR #3) |
 | EKS cluster, Argo CD install, repository connection | Done (live validation above) |
