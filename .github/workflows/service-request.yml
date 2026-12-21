@@ -1,0 +1,85 @@
+name: Service Request
+
+on:
+  issues:
+    types:
+      - opened
+      - edited
+      - labeled
+
+permissions:
+  contents: read
+
+# One check per request at a time; a newer edit replaces an older run.
+concurrency:
+  group: service-request-${{ github.event.issue.number }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate Request
+    runs-on: ubuntu-latest
+    if: contains(github.event.issue.labels.*.name, 'service-request')
+
+    permissions:
+      contents: read
+      issues: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+
+      # The issue body is untrusted input: pass it through an environment
+      # variable into a file, never straight into the script.
+      - name: Validate Request
+        id: validate
+        env:
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          REQUESTED_BY: ${{ github.event.issue.user.login }}
+        run: |
+          printf '%s' "$ISSUE_BODY" > "$RUNNER_TEMP/request.md"
+
+          if python3 -m scripts.provisioning.service_request \
+            "$RUNNER_TEMP/request.md" "$REQUESTED_BY" > "$RUNNER_TEMP/result.txt"; then
+            echo "valid=true" >> "$GITHUB_OUTPUT"
+            cp "$RUNNER_TEMP/result.txt" "$RUNNER_TEMP/service.json"
+          else
+            echo "valid=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Comment on Request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          VALID: ${{ steps.validate.outputs.valid }}
+        run: |
+          {
+            if [[ "$VALID" == "true" ]]; then
+              echo "**Request is valid.** The next steps will use this service configuration:"
+              echo ""
+              echo '```json'
+              cat "$RUNNER_TEMP/result.txt"
+              echo '```'
+            else
+              echo "**Request is not valid. Nothing has been created.** Edit the issue to fix:"
+              echo ""
+              cat "$RUNNER_TEMP/result.txt"
+            fi
+          } > "$RUNNER_TEMP/comment.md"
+
+          gh issue comment "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/comment.md"
+
+      - name: Upload Service Configuration
+        if: steps.validate.outputs.valid == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: service-config-${{ github.event.issue.number }}
+          path: ${{ runner.temp }}/service.json
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Fail Invalid Request
+        if: steps.validate.outputs.valid != 'true'
+        run: exit 1
