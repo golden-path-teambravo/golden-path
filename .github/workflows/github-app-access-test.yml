@@ -173,12 +173,16 @@ jobs:
           status=$(call "$TOKEN" POST "/repos/$ORG/golden-path-gitops/pulls" "$body")
           record "GitOps token opens a draft PR in golden-path-gitops" Allowed "$status"
 
-          # Tidy up: close the test PR and delete its branch.
+           # Tidy up: close the test PR and delete its branch, and fail the run if either fails.
           number=$(jq -r '.number // empty' "$RUNNER_TEMP/response.json")
+          status=000
           if [[ -n "$number" ]]; then
-            call "$TOKEN" PATCH "/repos/$ORG/golden-path-gitops/pulls/$number" '{"state": "closed"}' > /dev/null
+            status=$(call "$TOKEN" PATCH "/repos/$ORG/golden-path-gitops/pulls/$number" '{"state": "closed"}')
           fi
-          call "$TOKEN" DELETE "/repos/$ORG/golden-path-gitops/git/refs/heads/$branch" > /dev/null
+          record "Cleanup: test PR is closed" Allowed "$status"
+
+          record "Cleanup: test branch is deleted" Allowed \
+            "$(call "$TOKEN" DELETE "/repos/$ORG/golden-path-gitops/git/refs/heads/$branch")"
 
           ref=$(jq -nc --arg r "refs/heads/$branch" --arg s "$PLATFORM_SHA" '{ref: $r, sha: $s}')
           record "GitOps token tries to create a branch in golden-path" Denied \
