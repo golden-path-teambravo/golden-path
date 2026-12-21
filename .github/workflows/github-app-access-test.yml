@@ -1,0 +1,198 @@
+name: GitHub App Access Test
+
+# Proves the self-service GitHub Apps can do their jobs and nothing more
+# (docs/architecture/github-app-access.md). Run by hand from main.
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: github-app-access-test
+  cancel-in-progress: false
+
+env:
+  ORG: golden-path-teambravo
+  TEST_REPO: linkly-app-access-test-${{ github.run_id }}
+  REQUEST: "0"
+  API: https://api.github.com
+
+jobs:
+  access-test:
+    name: Prove App Permissions
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    environment: self-service
+
+    steps:
+      - name: Prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > "$RUNNER_TEMP/lib.sh" <<'LIB'
+          # call <token> <method> <path> [json body]: prints the HTTP status
+          call() {
+            local args=(-sS -o "$RUNNER_TEMP/response.json" -w '%{http_code}' -X "$2"
+              -H "Authorization: Bearer $1"
+              -H "Accept: application/vnd.github+json"
+              -H "X-GitHub-Api-Version: 2022-11-28")
+            [[ -n "${4:-}" ]] && args+=(--data "$4")
+            curl "${args[@]}" "$API$3"
+          }
+
+          # record <test> <Allowed|Denied> <status>
+          record() {
+            local actual result=FAIL
+            case "$3" in
+              2??) actual=Allowed ;;
+              403|404) actual=Denied ;;
+              *) actual="Unexpected" ;;
+            esac
+            [[ "$actual" == "$2" ]] && result=PASS
+            echo "| $1 | $2 | $actual ($3) | $result |" >> "$RUNNER_TEMP/results.md"
+          }
+
+          # decide <test> <expected> <actual>
+          decide() {
+            local result=FAIL
+            [[ "$2" == "$3" ]] && result=PASS
+            echo "| $1 | $2 | $3 | $result |" >> "$RUNNER_TEMP/results.md"
+          }
+          LIB
+
+          {
+            echo "### GitHub App access test"
+            echo ""
+            echo "| Test | Expected | Actual | Result |"
+            echo "| --- | --- | --- | --- |"
+          } > "$RUNNER_TEMP/results.md"
+
+          sha=$(gh api "repos/$ORG/golden-path/git/ref/heads/main" --jq '.object.sha')
+          echo "PLATFORM_SHA=$sha" >> "$GITHUB_ENV"
+
+      - name: Create Repository Creation Token
+        id: create-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.REPO_PUBLISHER_APP_ID }}
+          private-key: ${{ secrets.REPO_PUBLISHER_PRIVATE_KEY }}
+          owner: ${{ env.ORG }}
+
+      - name: Test Repository Creation
+        env:
+          TOKEN: ${{ steps.create-token.outputs.token }}
+        run: |
+          source "$RUNNER_TEMP/lib.sh"
+
+          body=$(jq -nc --arg n "$TEST_REPO" --arg d "Created by service request #$REQUEST" \
+            '{name: $n, description: $d, private: true}')
+          record "Creation token creates a test repository" Allowed \
+            "$(call "$TOKEN" POST "/orgs/$ORG/repos" "$body")"
+
+          ref=$(jq -nc --arg r "refs/heads/app-access-test-$GITHUB_RUN_ID" --arg s "$PLATFORM_SHA" '{ref: $r, sha: $s}')
+          record "Creation token tries to create a branch in golden-path" Denied \
+            "$(call "$TOKEN" POST "/repos/$ORG/golden-path/git/refs" "$ref")"
+
+      - name: Create Publishing Token
+        id: publish-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.REPO_PUBLISHER_APP_ID }}
+          private-key: ${{ secrets.REPO_PUBLISHER_PRIVATE_KEY }}
+          owner: ${{ env.ORG }}
+          repositories: ${{ env.TEST_REPO }}
+          permission-contents: write
+          permission-workflows: write
+          permission-administration: write
+
+      - name: Test Publishing and Retry
+        env:
+          TOKEN: ${{ steps.publish-token.outputs.token }}
+          CREATE_TOKEN: ${{ steps.create-token.outputs.token }}
+        run: |
+          source "$RUNNER_TEMP/lib.sh"
+
+          workflow=$(printf 'name: CI\non: workflow_dispatch\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n' | base64 -w0)
+          body=$(jq -nc --arg c "$workflow" '{message: "test: add CI workflow", content: $c}')
+          record "Publishing token adds .github/workflows/ci.yml to the test repository" Allowed \
+            "$(call "$TOKEN" PUT "/repos/$ORG/$TEST_REPO/contents/.github/workflows/ci.yml" "$body")"
+
+          ref=$(jq -nc --arg r "refs/heads/app-access-test-$GITHUB_RUN_ID" --arg s "$PLATFORM_SHA" '{ref: $r, sha: $s}')
+          record "Publishing token tries to create a branch in golden-path" Denied \
+            "$(call "$TOKEN" POST "/repos/$ORG/golden-path/git/refs" "$ref")"
+
+          # Retry: creating the same repository again finds it already exists.
+          body=$(jq -nc --arg n "$TEST_REPO" --arg d "Created by service request #$REQUEST" \
+            '{name: $n, description: $d, private: true}')
+          status=$(call "$CREATE_TOKEN" POST "/orgs/$ORG/repos" "$body")
+          decide "Creating the test repository again reports that it exists" 422 "$status"
+
+          # Continue only if the app can read the repository and it names this request.
+          status=$(call "$TOKEN" GET "/repos/$ORG/$TEST_REPO")
+          description=$(jq -r '.description // ""' "$RUNNER_TEMP/response.json")
+          for request in "$REQUEST" 999; do
+            decision=Stop
+            if [[ "$status" == 200 && "$description" == "Created by service request #$request" ]]; then
+              decision=Continue
+            fi
+            expected=Stop
+            [[ "$request" == "$REQUEST" ]] && expected=Continue
+            decide "Retry for request #$request with the existing test repository" "$expected" "$decision"
+          done
+
+      - name: Create GitOps Token
+        id: gitops-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.GITOPS_APP_ID }}
+          private-key: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}
+          owner: ${{ env.ORG }}
+          repositories: golden-path-gitops
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Test GitOps Access
+        env:
+          TOKEN: ${{ steps.gitops-token.outputs.token }}
+        run: |
+          source "$RUNNER_TEMP/lib.sh"
+          branch="app-access-test-$GITHUB_RUN_ID"
+
+          call "$TOKEN" GET "/repos/$ORG/golden-path-gitops/git/ref/heads/main" > /dev/null
+          gitops_sha=$(jq -r '.object.sha' "$RUNNER_TEMP/response.json")
+
+          ref=$(jq -nc --arg r "refs/heads/$branch" --arg s "$gitops_sha" '{ref: $r, sha: $s}')
+          call "$TOKEN" POST "/repos/$ORG/golden-path-gitops/git/refs" "$ref" > /dev/null
+
+          content=$(printf 'GitHub App access test, run %s. Safe to delete.\n' "$GITHUB_RUN_ID" | base64 -w0)
+          body=$(jq -nc --arg c "$content" --arg b "$branch" '{message: "test: app access check", content: $c, branch: $b}')
+          call "$TOKEN" PUT "/repos/$ORG/golden-path-gitops/contents/app-access-test.md" "$body" > /dev/null
+
+          body=$(jq -nc --arg h "$branch" '{title: "test: GitHub App access check (closing automatically)", head: $h, base: "main", draft: true}')
+          status=$(call "$TOKEN" POST "/repos/$ORG/golden-path-gitops/pulls" "$body")
+          record "GitOps token opens a draft PR in golden-path-gitops" Allowed "$status"
+
+          # Tidy up: close the test PR and delete its branch.
+          number=$(jq -r '.number // empty' "$RUNNER_TEMP/response.json")
+          if [[ -n "$number" ]]; then
+            call "$TOKEN" PATCH "/repos/$ORG/golden-path-gitops/pulls/$number" '{"state": "closed"}' > /dev/null
+          fi
+          call "$TOKEN" DELETE "/repos/$ORG/golden-path-gitops/git/refs/heads/$branch" > /dev/null
+
+          ref=$(jq -nc --arg r "refs/heads/$branch" --arg s "$PLATFORM_SHA" '{ref: $r, sha: $s}')
+          record "GitOps token tries to create a branch in golden-path" Denied \
+            "$(call "$TOKEN" POST "/repos/$ORG/golden-path/git/refs" "$ref")"
+
+      - name: Results
+        if: always()
+        run: |
+          cat "$RUNNER_TEMP/results.md" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Test repository to delete: \`$ORG/$TEST_REPO\`" >> "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP/results.md"
+          if grep -q '| FAIL |' "$RUNNER_TEMP/results.md"; then
+            echo "::error::One or more access checks failed."
+            exit 1
+          fi
+          
