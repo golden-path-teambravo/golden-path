@@ -51,12 +51,12 @@ notifications:
   enabled: false
 
 # Small requests sized for 3 x t3.medium nodes and a handful of apps
-# (250m CPU and 640Mi in total). Memory limits stop one component
+# (250m CPU and 896Mi in total). Memory limits stop one component
 # starving the node; CPU is left unlimited so syncs are not throttled.
 controller:
   resources:
-    requests: { cpu: 100m, memory: 256Mi }
-    limits: { memory: 512Mi }
+    requests: { cpu: 100m, memory: 512Mi }
+    limits: { memory: 1Gi }
 repoServer:
   resources:
     requests: { cpu: 50m, memory: 128Mi }
