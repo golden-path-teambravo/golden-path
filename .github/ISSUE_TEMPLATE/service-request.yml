@@ -1,0 +1,89 @@
+name: Request a service
+description: Ask the platform for a new web service or worker, with optional AWS resources.
+title: "Service request: "
+labels: ["service-request"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Fill in this form to get a new service. You do not need to write Kubernetes YAML or Terraform.
+        The platform creates the repository and deployment settings, and any AWS resources go through a reviewed pull request.
+
+  - type: input
+    id: service-name
+    attributes:
+      label: Service name
+      description: Lowercase letters, numbers and hyphens, up to 40 characters. For example `click-worker`.
+      placeholder: click-worker
+    validations:
+      required: true
+
+  - type: dropdown
+    id: team
+    attributes:
+      label: Team
+      description: The squad that owns this service.
+      options:
+        - accounts
+        - analytics
+        - growth
+        - integrations
+        - links
+        - mobile
+    validations:
+      required: true
+
+  - type: dropdown
+    id: language
+    attributes:
+      label: Language
+      options:
+        - Go
+        - Python
+    validations:
+      required: true
+
+  - type: dropdown
+    id: service-type
+    attributes:
+      label: Service type
+      description: A web service gets an HTTPS address. A worker runs in the background with no public endpoint.
+      options:
+        - Web service
+        - Worker
+    validations:
+      required: true
+
+  - type: dropdown
+    id: environment
+    attributes:
+      label: Environment
+      description: New services start in dev. Prod runs the same image after it is promoted.
+      options:
+        - dev
+        - dev and prod
+      default: 0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: size
+    attributes:
+      label: Size
+      description: How much CPU and memory the service gets. Start small; it can be changed later.
+      options:
+        - small
+        - medium
+        - large
+      default: 0
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: aws-resources
+    attributes:
+      label: AWS resources (optional)
+      description: Only your service can use them.
+      options:
+        - label: SQS queue (with a dead-letter queue)
+        - label: Private S3 bucket
