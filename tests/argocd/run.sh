@@ -40,6 +40,25 @@ git -C "$GITOPS_CHECKOUT" ls-tree -r "$pin" -- platform/namespaces argocd/applic
 "$PYTHON" "$POLICY" check-lock "${REPO}/kubernetes/argocd/gitops-admin-manifests" "${WORK}/found.txt"
 echo "    golden-path-gitops at ${pin}"
 
+monitoring_pin="$("$PYTHON" "$POLICY" read-pin \
+  "${REPO}/kubernetes/argocd/monitoring/gitops-revision")"
+
+monitoring_blob="$("$PYTHON" "$POLICY" read-monitoring-lock \
+  "${REPO}/kubernetes/argocd/monitoring/gitops-manifests")"
+
+git -C "$GITOPS_CHECKOUT" cat-file -e "${monitoring_pin}^{commit}" 2>/dev/null ||
+  fail "${GITOPS_CHECKOUT} does not contain monitoring commit ${monitoring_pin}"
+
+git -C "$GITOPS_CHECKOUT" show \
+  "${monitoring_pin}:platform/monitoring/values.yaml" \
+  >"${WORK}/monitoring-values.yaml"
+
+"$PYTHON" "$POLICY" blob-sha \
+  "${WORK}/monitoring-values.yaml" "$monitoring_blob" ||
+  fail "monitoring values do not match the approved Git blob"
+
+echo "    monitoring GitOps at ${monitoring_pin}"
+
 chart_version="$(sed -n 's/^CHART_VERSION="\([^"]*\)".*/\1/p' "${REPO}/scripts/bootstrap-argocd.sh")"
 chart_sha="$(sed -n 's/^CHART_SHA256="\([^"]*\)".*/\1/p' "${REPO}/scripts/bootstrap-argocd.sh")"
 chart="${ARGOCD_CHART_TGZ:-}"
@@ -61,7 +80,10 @@ helm template hello-web "${WORK}/gitops/charts/service" --namespace links-prod \
 # Policy outputs, converted exactly as the bootstrap converts them.
 to_json() { local f; for f in "$@"; do kubectl annotate --local -f "$f" -o json platform.linkly.internal/policy-check=1; done; }
 to_json "${WORK}"/gitops/argocd/applicationsets/*.yaml >"${WORK}/applicationsets.raw.json"
-to_json "${REPO}"/kubernetes/argocd/projects/{default,dev,prod}.yaml >"${WORK}/projects.raw.json"
+
+to_json "${REPO}"/kubernetes/argocd/projects/{default,dev,prod,monitoring}.yaml \
+  >"${WORK}/projects.raw.json"
+
 "$PYTHON" "$POLICY" check applicationsets "$pin" "${WORK}/applicationsets.raw.json" "${WORK}/applicationsets.json"
 "$PYTHON" "$POLICY" check projects - "${WORK}/projects.raw.json" "${WORK}/projects.json"
 
@@ -69,7 +91,11 @@ status=0
 echo; echo "==> Policy tests"
 "$PYTHON" "${HERE}/test_policy.py" "$REPO" "${WORK}/gitops" || status=1
 echo; echo "==> Mocked bootstrap tests"
-PYTHON="$PYTHON" bash "${HERE}/test_bootstrap.sh" "$REPO" "${WORK}/gitops" "$chart" || status=1
+
+PYTHON="$PYTHON" bash "${HERE}/test_bootstrap.sh" \
+  "$REPO" "${WORK}/gitops" "$chart" "${WORK}/monitoring-values.yaml" ||
+  status=1
+
 echo; echo "==> Render, schema and simulation tests"
 "$PYTHON" "${HERE}/test_render.py" "$REPO" "$WORK" || status=1
 echo

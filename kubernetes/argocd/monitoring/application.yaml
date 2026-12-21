@@ -1,0 +1,36 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: monitoring
+  namespace: argocd
+spec:
+  project: monitoring
+
+  sources:
+    - repoURL: https://prometheus-community.github.io/helm-charts
+      chart: kube-prometheus-stack
+      targetRevision: "96.9.1"
+      helm:
+        releaseName: monitoring
+        skipTests: true
+        valueFiles:
+          - $values/platform/monitoring/values.yaml
+
+    - repoURL: git@github.com:golden-path-teambravo/golden-path-gitops.git
+      targetRevision: b53f6104db0b28779366c46da77d228ea669b403
+      ref: values
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+
+  syncPolicy:
+    automated:
+      enabled: true
+      selfHeal: true
+      prune: false
+
+    syncOptions:
+      - CreateNamespace=false
+      - FailOnSharedResource=true
+      - ServerSideApply=true

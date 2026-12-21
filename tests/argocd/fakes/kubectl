@@ -16,11 +16,32 @@ if [[ "$args" == *" apply "* ]]; then
     rm -f "$APPLIED/$n.stdin"; echo "Error from server: etcdserver: request timed out" >&2; exit 1
   fi
   echo "$args" >"$APPLIED/$n.args"
+
+elif [[ "$args" == *" get secret grafana-admin "* ]]; then
+  if [[ -f "$FIX/grafana-admin.yaml" ]]; then
+    echo "secret/grafana-admin"
+  fi
+
+elif [[ "$args" == *" create secret generic grafana-admin "* ]]; then
+  if [[ -f "$FIX/grafana-admin.yaml" ]]; then
+    echo "Error from server: Grafana Secret already exists" >&2
+    exit 1
+  fi
+
+  if ! "$REAL_KUBECTL" "$@" --dry-run=client -o yaml \
+    >"$FIX/grafana-admin.yaml"; then
+    rm -f "$FIX/grafana-admin.yaml"
+    exit 1
+  fi
+
 elif [[ "$args" == *" get secrets "* ]]; then
   [[ -n "${FAKE_SECRETS_ERROR:-}" ]] && { echo "error: the server is unavailable" >&2; exit 1; }
   exec "$PYTHON" "$(dirname "$0")/../live_secrets.py" "$APPLIED"
+
 elif [[ "$args" == *" get "* ]]; then
   [[ "$args" == *applicationsets* ]] && printf '%s' "${FAKE_LIVE_SETS:-}"
+  [[ "$args" == *applications.argoproj.io* ]] && printf '%s' "${FAKE_LIVE_APPS:-}"
   [[ "$args" == *namespaces* ]] && printf '%s' "${FAKE_LIVE_NS:-}"
 fi
+
 exit 0
