@@ -42,6 +42,10 @@ ARGOCD_DIR="${REPO_ROOT}/kubernetes/argocd"
 VALUES_FILE="${ARGOCD_DIR}/values.yaml"
 PIN_FILE="${ARGOCD_DIR}/gitops-revision"
 LOCK_FILE="${ARGOCD_DIR}/gitops-admin-manifests"
+MONITORING_DIR="${ARGOCD_DIR}/monitoring"
+MONITORING_PIN_FILE="${MONITORING_DIR}/gitops-revision"
+MONITORING_LOCK_FILE="${MONITORING_DIR}/gitops-manifests"
+MONITORING_VALUES_PATH="platform/monitoring/values.yaml"
 POLICY="${REPO_ROOT}/scripts/argocd_admin_policy.py"
 PYTHON="${PYTHON:-python3}"
 
@@ -51,9 +55,20 @@ policy() { "$PYTHON" "$POLICY" "$@"; }
 for cmd in aws kubectl helm gh git "$PYTHON"; do
   command -v "$cmd" >/dev/null || fail "$cmd is not installed"
 done
-for f in "$VALUES_FILE" "$PIN_FILE" "$LOCK_FILE" "$POLICY" "${ARGOCD_DIR}"/projects/{default,dev,prod}.yaml; do
+
+for f in \
+  "$VALUES_FILE" \
+  "$PIN_FILE" \
+  "$LOCK_FILE" \
+  "$POLICY" \
+  "${ARGOCD_DIR}"/projects/{default,dev,prod,monitoring}.yaml \
+  "$MONITORING_PIN_FILE" \
+  "$MONITORING_LOCK_FILE" \
+  "${MONITORING_DIR}/namespace.yaml" \
+  "${MONITORING_DIR}/application.yaml"; do
   [[ -r "$f" ]] || fail "cannot read $f"
 done
+
 # Check the key file looks like an OpenSSH private key without printing it.
 [[ -r "$GITOPS_SSH_KEY_FILE" ]] || fail "cannot read GITOPS_SSH_KEY_FILE"
 grep -q -- '-----BEGIN OPENSSH PRIVATE KEY-----' "$GITOPS_SSH_KEY_FILE" ||
@@ -101,6 +116,43 @@ approvers="$(policy verify-reviews "$pr_author" "$pr_head" "${WORK}/reviews.json
   fail "pull request #${pr_number} is not approved by a second person on its final commit"
 echo "    ${rev}: pull request #${pr_number} by ${pr_author}, approved by ${approvers}"
 
+echo "==> Verifying the pinned monitoring GitOps commit"
+
+monitoring_rev="$(policy read-pin "$MONITORING_PIN_FILE")" ||
+  fail "no reviewed monitoring GitOps commit is pinned"
+
+monitoring_blob="$(policy read-monitoring-lock "$MONITORING_LOCK_FILE")" ||
+  fail "no approved monitoring values blob is pinned"
+
+gh_get "${WORK}/monitoring.commit.json" \
+  "repos/${GITOPS_REPO}/commits/${monitoring_rev}"
+
+gh_get "${WORK}/monitoring.compare.json" \
+  "repos/${GITOPS_REPO}/compare/${monitoring_rev}...main"
+
+gh_get "${WORK}/monitoring.pulls.json" --paginate \
+  "repos/${GITOPS_REPO}/commits/${monitoring_rev}/pulls"
+
+monitoring_pr_info="$(policy verify-commit "$monitoring_rev" \
+  "${WORK}/monitoring.commit.json" \
+  "${WORK}/monitoring.compare.json" \
+  "${WORK}/monitoring.pulls.json")" ||
+  fail "${monitoring_rev} is not a reviewed merge into main"
+
+read -r monitoring_pr_number monitoring_pr_author monitoring_pr_head \
+  <<<"$monitoring_pr_info"
+
+gh_get "${WORK}/monitoring.reviews.json" --paginate \
+  "repos/${GITOPS_REPO}/pulls/${monitoring_pr_number}/reviews"
+
+monitoring_approvers="$(policy verify-reviews \
+  "$monitoring_pr_author" \
+  "$monitoring_pr_head" \
+  "${WORK}/monitoring.reviews.json")" ||
+  fail "monitoring pull request #${monitoring_pr_number} lacks independent approval"
+
+echo "    ${monitoring_rev}: pull request #${monitoring_pr_number} by ${monitoring_pr_author}, approved by ${monitoring_approvers}"
+
 echo "==> Downloading platform/namespaces and argocd/applicationsets at ${rev}"
 : >"${WORK}/found.txt"
 for dir in platform/namespaces argocd/applicationsets; do
@@ -128,9 +180,9 @@ policy check-lock "$LOCK_FILE" "${WORK}/found.txt" ||
 # request. A direct push, an unreviewed change or a merge that altered the
 # approved content stops the bootstrap. Branch protection is not relied on.
 echo "==> Checking where each admin manifest came from"
-verify_origin() { # PATH BLOB
-  local path="$1" blob="$2" commit prs number author head merge
-  gh_get "${WORK}/origin.commits.json" "repos/${GITOPS_REPO}/commits?sha=${rev}&path=${path}&per_page=1"
+verify_origin() { # PATH BLOB REVISION
+  local path="$1" blob="$2" revision="$3" commit prs number author head merge
+  gh_get "${WORK}/origin.commits.json" "repos/${GITOPS_REPO}/commits?sha=${revision}&path=${path}&per_page=1"
   commit="$(policy last-commit "${WORK}/origin.commits.json")" || return 1
   gh_get "${WORK}/origin.pulls.json" --paginate "repos/${GITOPS_REPO}/commits/${commit}/pulls"
   prs="$(policy merged-prs "${WORK}/origin.pulls.json")" || return 1
@@ -148,10 +200,38 @@ verify_origin() { # PATH BLOB
   done 3<<<"$prs"
   return 1
 }
+
 while read -r blob path <&4; do
-  verify_origin "$path" "$blob" || fail "${path} at ${rev} is not the content of an approved pull request"
+  verify_origin "$path" "$blob" "$rev" ||
+    fail "${path} at ${rev} is not the content of an approved pull request"
 done 4<"${WORK}/found.txt"
-to_json "${ARGOCD_DIR}"/projects/{default,dev,prod}.yaml >"${WORK}/projects.raw.json"
+
+to_json "${ARGOCD_DIR}"/projects/{default,dev,prod,monitoring}.yaml \
+  >"${WORK}/projects.raw.json"
+
+to_json "${MONITORING_DIR}/namespace.yaml" \
+  >"${WORK}/monitoring-namespace.raw.json"
+
+to_json "${MONITORING_DIR}/application.yaml" \
+  >"${WORK}/monitoring-application.raw.json"
+
+echo "==> Verifying the approved monitoring values"
+
+gh_get "${WORK}/monitoring.values.metadata.json" \
+  "repos/${GITOPS_REPO}/contents/${MONITORING_VALUES_PATH}?ref=${monitoring_rev}"
+
+policy blob-of "${WORK}/monitoring.values.metadata.json" "$monitoring_blob" ||
+  fail "monitoring values do not match the approved blob"
+
+gh_get "${WORK}/monitoring.values.yaml" \
+  -H "Accept: application/vnd.github.raw+json" \
+  "repos/${GITOPS_REPO}/contents/${MONITORING_VALUES_PATH}?ref=${monitoring_rev}"
+
+policy blob-sha "${WORK}/monitoring.values.yaml" "$monitoring_blob" ||
+  fail "downloaded monitoring values do not match the approved blob"
+
+verify_origin "$MONITORING_VALUES_PATH" "$monitoring_blob" "$monitoring_rev" ||
+  fail "monitoring values are not the content of an approved pull request"
 
 echo "==> Checking the admin manifests against the platform policy"
 policy check namespaces "$rev" "${WORK}/platform-namespaces.raw.json" "${WORK}/namespaces.json" ||
@@ -160,6 +240,16 @@ policy check applicationsets "$rev" "${WORK}/argocd-applicationsets.raw.json" "$
   fail "argocd/applicationsets at ${rev} breaks the platform policy"
 policy check projects - "${WORK}/projects.raw.json" "${WORK}/projects.json" ||
   fail "kubernetes/argocd/projects breaks the platform policy"
+
+policy check monitoring-namespace "$monitoring_rev" \
+  "${WORK}/monitoring-namespace.raw.json" \
+  "${WORK}/monitoring-namespace.json" ||
+  fail "monitoring namespace breaks the platform policy"
+
+policy check monitoring-application "$monitoring_rev" \
+  "${WORK}/monitoring-application.raw.json" \
+  "${WORK}/monitoring-application.json" ||
+  fail "monitoring Application breaks the platform policy"
 
 echo "==> Downloading and verifying Argo CD chart ${CHART_VERSION}"
 helm pull argo-cd --repo "$CHART_REPO" --version "$CHART_VERSION" --destination "$WORK" >/dev/null ||
@@ -216,11 +306,42 @@ echo "==> Applying squad namespaces and RBAC from ${rev}"
 # script stops instead of overwriting their change.
 ssa -f "${WORK}/namespaces.json" || fail "could not apply platform/namespaces (see the message above)"
 
+echo "==> Applying the monitoring namespace"
+
+ssa -f "${WORK}/monitoring-namespace.json" ||
+  fail "could not apply the monitoring namespace"
+
 echo "==> Applying the AppProjects"
 # Argo CD creates the default project with everything allowed, so conflicts
-# are forced to take it over and lock it. All three projects belong to the
+# are forced to take it over and lock it. All four projects belong to the
 # bootstrap alone; any other change to them is reverted here.
 ssa --force-conflicts -f "${WORK}/projects.json" || fail "could not apply the AppProjects"
+
+echo "==> Checking Grafana administrator credentials"
+
+grafana_secret="$(kc -n monitoring get secret grafana-admin \
+  --ignore-not-found -o name)" ||
+  fail "could not check the Grafana administrator Secret"
+
+if [[ -z "$grafana_secret" ]]; then
+  echo "    Creating Grafana administrator Secret"
+
+  (
+    umask 077
+    "$PYTHON" -c 'import secrets; print(secrets.token_urlsafe(32), end="")' \
+      >"${WORK}/grafana-admin-password"
+  )
+
+  kc -n monitoring create secret generic grafana-admin \
+    --from-literal=admin-user=admin \
+    --from-file=admin-password="${WORK}/grafana-admin-password" \
+    >/dev/null ||
+    fail "could not create the Grafana administrator Secret"
+
+  rm -f "${WORK}/grafana-admin-password"
+else
+  echo "    Existing Grafana administrator Secret retained"
+fi
 
 echo "==> Connecting the GitOps repository (read-only deploy key)"
 # One Secret per project, both with the same read-only deploy key. Argo CD
@@ -246,10 +367,17 @@ apply_repo_secret() { # NAME PROJECT
 }
 apply_repo_secret gitops-repo dev
 apply_repo_secret gitops-repo-prod prod
+apply_repo_secret gitops-repo-monitoring monitoring
+
 check_repo_secrets after
 
 echo "==> Applying ApplicationSets from ${rev}"
 ssa -f "${WORK}/applicationsets.json" || fail "could not apply argocd/applicationsets (see the message above)"
+
+echo "==> Applying the monitoring Application from ${monitoring_rev}"
+
+ssa -f "${WORK}/monitoring-application.json" ||
+  fail "could not apply the monitoring Application"
 
 echo "==> Recording what was applied"
 kc -n "$NAMESPACE" create configmap platform-bootstrap \
@@ -257,6 +385,9 @@ kc -n "$NAMESPACE" create configmap platform-bootstrap \
   --from-literal=gitopsPullRequest="$pr_number" \
   --from-literal=chartVersion="$CHART_VERSION" \
   --from-literal=goldenPathCommit="$golden_path_commit" \
+  --from-literal=monitoringGitopsRevision="$monitoring_rev" \
+  --from-literal=monitoringGitopsPullRequest="$monitoring_pr_number" \
+  --from-literal=monitoringValuesBlob="$monitoring_blob" \
   --dry-run=client -o yaml |
   kc label --local -f - "$MANAGED_LABEL" -o yaml |
   kc apply --server-side --field-manager=bootstrap-argocd --force-conflicts --request-timeout=60s -f - >/dev/null ||
@@ -265,13 +396,24 @@ kc -n "$NAMESPACE" create configmap platform-bootstrap \
 # Objects applied earlier but no longer in the pinned commit are left in place.
 # Removing them is a separate, manual admin step (see kubernetes/argocd/README.md).
 revision_path='{range .items[*]}{.kind}/{.metadata.name}{" "}{.metadata.annotations.platform\.linkly\.internal/gitops-revision}{"\n"}{end}'
+
 stale="$({
-  kc -n "$NAMESPACE" get applicationsets.argoproj.io -l "$MANAGED_LABEL" -o jsonpath="$revision_path"
-  kc get namespaces -l "$MANAGED_LABEL" -o jsonpath="$revision_path"
-} | awk -v rev="$rev" '$2 != rev { print $1 }')" || fail "could not list objects applied earlier"
+  kc -n "$NAMESPACE" get applicationsets.argoproj.io -l "$MANAGED_LABEL" -o jsonpath="$revision_path" || exit 1
+  kc -n "$NAMESPACE" get applications.argoproj.io -l "$MANAGED_LABEL" -o jsonpath="$revision_path" || exit 1
+  kc get namespaces -l "$MANAGED_LABEL" -o jsonpath="$revision_path" || exit 1
+} | awk -v rev="$rev" -v monitoring_rev="$monitoring_rev" '
+  $1 == "Namespace/monitoring" || $1 == "Application/monitoring" {
+    if ($2 != monitoring_rev) print $1
+    next
+  }
+  $2 != rev { print $1 }
+')" || fail "could not list objects applied earlier"
+
 if [[ -n "$stale" ]]; then
-  echo "warning: not in ${rev}, left in place:" >&2
+  echo "warning: objects not at their expected GitOps revision, left in place:" >&2
   while read -r item; do echo "    ${item}"; done <<<"$stale" >&2
 fi
 
-echo "==> Done. Argo CD is installed in namespace ${NAMESPACE} with GitOps commit ${rev}."
+echo "==> Done. Argo CD bootstrap completed."
+echo "    Services GitOps commit: ${rev}"
+echo "    Monitoring GitOps commit: ${monitoring_rev}"

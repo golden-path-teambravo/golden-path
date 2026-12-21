@@ -140,7 +140,8 @@ expect("generator and sources use the Secret's exact repository URL",
 GITOPS_URL = "git@github.com:golden-path-teambravo/golden-path-gitops.git"
 IN = "https://kubernetes.default.svc"
 projects = {o["metadata"]["name"]: o["spec"] for o in json.load(open(os.path.join(W, "projects.json")))["items"]}
-expect("projects.json holds default, dev and prod", sorted(projects) == ["default", "dev", "prod"], sorted(projects))
+expect("projects.json holds default, dev, monitoring and prod",
+       sorted(projects) == ["default", "dev", "monitoring", "prod"], sorted(projects))
 
 
 def norm_git(url):  # util/git NormalizeGitURL, for the URL forms used here
@@ -276,9 +277,11 @@ def lookup(secrets, project, url=GITOPS_URL):
     return tmpl[0]["name"] if tmpl else None
 
 BOOT = [{"name": "gitops-repo", "type": "repository", "url": GITOPS_URL, "project": "dev"},
-        {"name": "gitops-repo-prod", "type": "repository", "url": GITOPS_URL, "project": "prod"}]
+        {"name": "gitops-repo-prod", "type": "repository", "url": GITOPS_URL, "project": "prod"},
+        {"name": "gitops-repo-monitoring", "type": "repository", "url": GITOPS_URL, "project": "monitoring"}]
 expect("dev uses gitops-repo", lookup(BOOT, "dev") == "gitops-repo")
 expect("prod uses gitops-repo-prod", lookup(BOOT, "prod") == "gitops-repo-prod")
+expect("monitoring uses gitops-repo-monitoring", lookup(BOOT, "monitoring") == "gitops-repo-monitoring")
 expect("default finds no credentials", lookup(BOOT, "default") is None)
 expect("a templated project (\"\") finds no credentials", lookup(BOOT, "") is None)
 expect("another project name finds no credentials", lookup(BOOT, "platform") is None)
@@ -293,7 +296,7 @@ def k8s(items):  # the same states as kubectl would list them, for the real poli
         if s.get("project"):
             data["project"] = b(s["project"])
         labels = {"argocd.argoproj.io/secret-type": s["type"]}
-        if s["name"] in ("gitops-repo", "gitops-repo-prod"):
+        if s["name"] in ("gitops-repo", "gitops-repo-prod", "gitops-repo-monitoring"):
             labels["platform.linkly.internal/managed-by"] = "bootstrap-argocd"
         out.append({"kind": "Secret", "metadata": {"name": s["name"], "labels": labels}, "data": data})
     return json.dumps({"kind": "List", "items": out})

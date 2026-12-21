@@ -63,7 +63,20 @@ def load(path):
 ns_files = sorted(f for f in os.listdir(NSDIR) if f.endswith(".yaml"))
 NS = [load(os.path.join(NSDIR, f)) for f in ns_files]
 APPSET = load(os.path.join(GITOPS, "argocd/applicationsets/dev-services.yaml"))
-PROJ = [load(os.path.join(REPO, "kubernetes/argocd/projects", f)) for f in ("default.yaml", "dev.yaml", "prod.yaml")]
+PROJ = [
+    load(os.path.join(REPO, "kubernetes/argocd/projects", f))
+    for f in ("default.yaml", "dev.yaml", "prod.yaml", "monitoring.yaml")
+]
+
+MON_DIR = os.path.join(REPO, "kubernetes/argocd/monitoring")
+MON_NS = load(os.path.join(MON_DIR, "namespace.yaml"))
+MON_APP = load(os.path.join(MON_DIR, "application.yaml"))
+
+with open(os.path.join(MON_DIR, "gitops-revision"), encoding="utf-8") as f:
+    MON_REV = next(
+        line.strip() for line in f
+        if line.strip() and not line.lstrip().startswith("#")
+    )
 
 # --------------------------------------------------------------- positive ---
 print("== positive")
@@ -99,10 +112,15 @@ for description, mutate in [
     mutate(modified[0]["spec"])
     expect(f"prod: {description}", False, check("applicationsets", [modified]))
 
-expect("default, dev and prod AppProjects", True, check("projects", PROJ, "-"))
+expect("default, dev, prod and monitoring AppProjects", True,
+       check("projects", PROJ, "-"))
+
 proj_out = json.load(open(os.path.join(TMP, "out.json")))
-expect("projects output has exactly default, dev and prod", True,
-       (0 if sorted(o["metadata"]["name"] for o in proj_out["items"]) == ["default", "dev", "prod"] else 1, ""))
+
+expect("projects output has exactly default, dev, prod and monitoring", True,
+       (0 if sorted(o["metadata"]["name"] for o in proj_out["items"])
+        == ["default", "dev", "monitoring", "prod"] else 1, ""))
+
 # The prod project, written out independently of the policy's own constants.
 GITOPS_URL = "git@github.com:golden-path-teambravo/golden-path-gitops.git"
 SQUADS = ["links", "analytics", "accounts", "growth", "integrations", "mobile"]
@@ -361,6 +379,115 @@ expect("prod project twice", False, check("projects", PROJ + [PROJ[2]], "-"))
 expect("default project missing", False, check("projects", PROJ[1:], "-"))
 
 
+# ------------------------------------------------------- monitoring ---
+
+print("== monitoring positive")
+
+expect("monitoring namespace", True,
+       check("monitoring-namespace", [MON_NS], MON_REV))
+
+expect("monitoring Application", True,
+       check("monitoring-application", [MON_APP], MON_REV))
+
+
+print("== monitoring AppProject adversarial")
+
+for name, mut in [
+    ("monitoring wildcard source",
+     setp(["spec", "sourceRepos"], ["*"])),
+
+    ("monitoring wildcard destination",
+     add_dest("*")),
+
+    ("monitoring destination argocd",
+     add_dest("argocd")),
+
+    ("monitoring destination links-dev",
+     add_dest("links-dev")),
+
+    ("monitoring destination links-prod",
+     add_dest("links-prod")),
+
+    ("monitoring unrestricted cluster resources",
+     setp(["spec", "clusterResourceWhitelist"],
+          [{"group": "*", "kind": "*"}])),
+
+    ("monitoring allows Application",
+     add_kind("argoproj.io", "Application")),
+
+    ("monitoring allows ApplicationSet",
+     add_kind("argoproj.io", "ApplicationSet")),
+]:
+    expect(name, False, proj(3, mut))
+
+expect("monitoring project missing", False,
+       check("projects", PROJ[:3], "-"))
+
+expect("monitoring project duplicated", False,
+       check("projects", PROJ + [PROJ[3]], "-"))
+
+
+print("== monitoring namespace adversarial")
+
+for name, mut in [
+    ("monitoring namespace renamed",
+     setp(["metadata", "name"], "links-dev")),
+
+    ("monitoring namespace ownership changed",
+     setp(["metadata", "labels", "team"], "links")),
+
+    ("monitoring namespace security label removed",
+     delp(["metadata", "labels",
+           "pod-security.kubernetes.io/enforce"])),
+]:
+    modified = copy.deepcopy(MON_NS)
+    mut(modified[0])
+    expect(name, False,
+           check("monitoring-namespace", [modified], MON_REV))
+
+
+print("== monitoring Application adversarial")
+
+for name, mut in [
+    ("monitoring Application uses default project",
+     setp(["spec", "project"], "default")),
+
+    ("monitoring Application uses prod project",
+     setp(["spec", "project"], "prod")),
+
+    ("monitoring Application targets another namespace",
+     setp(["spec", "destination", "namespace"], "links-prod")),
+
+    ("monitoring Application uses unapproved Helm repository",
+     setp(["spec", "sources", 0, "repoURL"],
+          "https://example.invalid/charts")),
+
+    ("monitoring Application uses unapproved chart",
+     setp(["spec", "sources", 0, "chart"], "other-chart")),
+
+    ("monitoring Application uses unapproved chart version",
+     setp(["spec", "sources", 0, "targetRevision"], "0.0.0")),
+
+    ("monitoring Application tracks main",
+     setp(["spec", "sources", 1, "targetRevision"], "main")),
+
+    ("monitoring Application enables pruning",
+     setp(["spec", "syncPolicy", "automated", "prune"], True)),
+
+    ("monitoring Application enables namespace creation",
+     setp(["spec", "syncPolicy", "syncOptions"],
+          ["CreateNamespace=true"])),
+
+    ("monitoring Application references unapproved values",
+     setp(["spec", "sources", 0, "helm", "valueFiles"],
+          ["$values/platform/other/values.yaml"])),
+]:
+    modified = copy.deepcopy(MON_APP)
+    mut(modified[0])
+    expect(name, False,
+           check("monitoring-application", [modified], MON_REV))
+
+
 # --------------------------------------------------- repository Secrets ---
 # Lists in the shape of `kubectl get secrets -o json`. The key is a marker
 # string, so the tests can prove it is never printed, even on failure.
@@ -383,6 +510,7 @@ def secret(name, url, project=None, kind="repository", managed=True, extra=None)
 
 DEV = secret("gitops-repo", GITOPS_URL, "dev")
 PROD = secret("gitops-repo-prod", GITOPS_URL, "prod")
+MON = secret("gitops-repo-monitoring", GITOPS_URL, "monitoring")
 results_keysafe = []
 
 
@@ -395,20 +523,61 @@ def repo_check(mode, items, raw=None):
 print("== repository Secrets: accepted")
 for name, mode, items in [
     ("fresh cluster, none yet (before)", "before", []),
+
     ("existing dev Secret only (before, first run after TEAMBRAVO-82)", "before", [DEV]),
-    ("both bootstrap Secrets (before, repeated run)", "before", [DEV, PROD]),
-    ("both bootstrap Secrets (after)", "after", [DEV, PROD]),
-    ("unrelated repository, unscoped", "after", [DEV, PROD, secret("other", "https://github.com/argoproj/argocd-example-apps.git", managed=False)]),
-    ("unrelated repository with a similar name", "after", [DEV, PROD, secret("other", "git@github.com:golden-path-teambravo/golden-path-gitops-archive.git", managed=False)]),
-    ("credential template for another organisation", "after", [DEV, PROD, secret("tmpl", "https://github.com/another-org", kind="repo-creds", managed=False)]),
+
+    ("existing dev and prod Secrets before monitoring upgrade",
+     "before", [DEV, PROD]),
+
+    ("all three bootstrap Secrets before repeated run",
+     "before", [DEV, PROD, MON]),
+
+    ("all three bootstrap Secrets (after)", "after", [DEV, PROD, MON]),
+
+    ("unrelated repository, unscoped", "after",
+     [DEV, PROD, MON,
+      secret("other", "https://github.com/argoproj/argocd-example-apps.git",
+             managed=False)]),
+
+    ("unrelated repository with a similar name", "after",
+     [DEV, PROD, MON,
+      secret("other", "git@github.com:golden-path-teambravo/golden-path-gitops-archive.git",
+             managed=False)]),
+
+    ("credential template for another organisation", "after",
+     [DEV, PROD, MON,
+      secret("tmpl", "https://github.com/another-org", kind="repo-creds",
+             managed=False)]),
 ]:
     expect(name, True, repo_check(mode, items))
 
 print("== repository Secrets: refused")
 for name, mode, items, raw in [
-    ("dev Secret missing after apply", "after", [PROD], None),
-    ("prod Secret missing after apply", "after", [DEV], None),
-    ("both missing after apply", "after", [], None),
+    ("dev Secret missing after apply",
+     "after", [PROD, MON], None),
+
+    ("prod Secret missing after apply",
+     "after", [DEV, MON], None),
+
+    ("monitoring Secret missing after apply",
+    "after", [DEV, PROD], None),
+
+    ("all Secrets missing after apply", "after", [], None),
+
+
+    ("monitoring Secret scoped to dev",
+    "before", [secret("gitops-repo-monitoring", GITOPS_URL, "dev")], None),
+
+    ("monitoring Secret scoped to prod",
+    "before", [secret("gitops-repo-monitoring", GITOPS_URL, "prod")], None),
+
+    ("monitoring Secret unscoped",
+    "before", [secret("gitops-repo-monitoring", GITOPS_URL)], None),
+
+    ("monitoring Secret not created by bootstrap",
+    "before", [secret("gitops-repo-monitoring", GITOPS_URL,
+                    "monitoring", managed=False)], None),
+
     ("unscoped Secret for the GitOps repository", "before", [DEV, secret("stray", GITOPS_URL, managed=False)], None),
     ("GitOps Secret scoped to default", "before", [DEV, secret("stray", GITOPS_URL, "default", managed=False)], None),
     ("GitOps Secret scoped to dev under another name", "before", [DEV, secret("copy", GITOPS_URL, "dev", managed=False)], None),

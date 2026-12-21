@@ -11,12 +11,28 @@
 # ls | grep and cp -r safe here (SC2010, SC2336).
 # shellcheck disable=SC2034,SC2010,SC2336
 set -uo pipefail
-[[ $# == 3 ]] || { echo "usage: $0 REPO_ROOT GITOPS_TREE ARGO_CD_CHART_TGZ" >&2; exit 2; }
+
+[[ $# == 4 ]] || {
+  echo "usage: $0 REPO_ROOT GITOPS_TREE ARGO_CD_CHART_TGZ MONITORING_VALUES" >&2
+  exit 2
+}
+
 T="$(cd "$(dirname "$0")" && pwd)"
 WT="$1"; GITOPS="$2"; NSDIR="$GITOPS/platform/namespaces"
 export PYTHON="${PYTHON:-python3}"
 export REAL_KUBECTL; REAL_KUBECTL="$(command -v kubectl)"
+
 CHART_ORIG="$3"; export CHART_TGZ="$CHART_ORIG"
+
+MON_VALUES="$4"
+
+MON_REV="$("$PYTHON" "$WT/scripts/argocd_admin_policy.py" read-pin \
+  "$WT/kubernetes/argocd/monitoring/gitops-revision")"
+
+MON_HEAD=4444444444444444444444444444444444444444
+
+EXPECTED_SECRETS="gitops-repo ZGV2 gitops-repo-monitoring bW9uaXRvcmluZw== gitops-repo-prod cHJvZA== "
+
 export REV=1111111111111111111111111111111111111111
 R=repos/golden-path-teambravo/golden-path-gitops
 H2=2222222222222222222222222222222222222222 BR=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb H3=3333333333333333333333333333333333333333
@@ -32,8 +48,22 @@ new_case() { # name
   printf '# test pin\n%s\n' "$REV" >"$C/repo/kubernetes/argocd/gitops-revision"
   cp -r "$NSDIR" "$C/fix/tree/platform/namespaces"
   cp -r "$GITOPS/argocd/applicationsets" "$C/fix/tree/argocd/applicationsets"
+
+  mkdir -p "$C/fix/tree/platform/monitoring"
+
+  cp "$MON_VALUES" "$C/fix/tree/platform/monitoring/values.yaml"
 }
-build() { [[ -f "$C/fix/routes" ]] || "$PYTHON" "$T/make_fixtures.py" "$C/fix" "$REV" "$C/repo/kubernetes/argocd/gitops-admin-manifests"; }
+
+build() {
+  [[ -f "$C/fix/routes" ]] ||
+    "$PYTHON" "$T/make_fixtures.py" \
+      "$C/fix" \
+      "$REV" \
+      "$C/repo/kubernetes/argocd/gitops-admin-manifests" \
+      "$MON_REV" \
+      "$C/repo/kubernetes/argocd/monitoring/gitops-manifests"
+}
+
 commit_repo() {
   [[ -d "$C/repo/.git" ]] && return
   git -C "$C/repo" init -q && git -C "$C/repo" -c core.autocrlf=false add -A &&
@@ -60,7 +90,7 @@ key_only_in_cluster() { no_key_printed && ! grep -qF -- "$KEYLINE" "$C/log" &&
 stdin_n() { (cd "$C/applied" && ls -- *.stdin | sort -n | sed -n "${1}p" | sed "s|^|$C/applied/|"); }
 # Secrets as the fake cluster holds them, keyed by name: "name project-b64".
 secret_projects() { for f in "$C"/applied/*.stdin; do grep -q '^kind: Secret' "$f" &&
-  echo "$(sed -n 's/^  name: //p' "$f" | head -1) $(sed -n 's/^  project: //p' "$f")"; done | sort -u | tr '\n' ' '; }
+  echo "$(sed -n 's/^  name: //p' "$f" | head -1) $(sed -n 's/^  project: //p' "$f")"; done | LC_ALL=C sort -u | tr '\n' ' '; }
 fx() { "$PYTHON" - "$C/fix/$1" "$2" <<'PY'
 import json, sys
 path, expr = sys.argv[1:3]
@@ -72,28 +102,77 @@ PY
 new_case happy; run_case
 ok "happy path exits 0" '[[ $(rc) == 0 ]]'
 ok "pinned commit, PR and approver reported" 'grep -q "pull request #3 by author-alice, approved by reviewer-carol" "$C/out"'
-ok "lock matched (8 manifests)" 'grep -q "8 admin manifest(s) match the approved list" "$C/out"'
-ok "origin of every manifest reported (7 from #2, 1 from #3)" '[[ $(grep -c "platform/namespaces/.*: pull request #2" "$C/out") == 7 && $(grep -c "argocd/applicationsets/dev-services.yaml: pull request #3" "$C/out") == 1 ]]'
+ok "lock matched (9 manifests)" 'grep -q "9 admin manifest(s) match the approved list" "$C/out"'
+
+ok "origin of every admin manifest reported" '
+  [[ $(grep -c "platform/namespaces/.*: pull request #2" "$C/out") == 7 &&
+     $(grep -c "argocd/applicationsets/.*: pull request #3" "$C/out") == 2 ]]'
+
+ok "monitoring commit and independent approval reported" '
+  grep -q "pull request #14 by author-monitoring, approved by reviewer-monitoring" "$C/out"'
+
+ok "monitoring values origin reported" '
+  grep -q "platform/monitoring/values.yaml: pull request #14" "$C/out"'
+
 ok "README.md in an admin folder is skipped, not applied" '! grep -q "README.md: pull request" "$C/out"'
-ok "every pinned-content read uses the pinned commit or an approved PR head" '! grep "^gh.*contents" "$C/log" | grep -v -e "ref=$REV" -e "ref=$H2" -e "ref=$H3" | grep -q .'
+
+ok "every pinned-content read uses an approved revision" '
+  ! grep "^gh.*contents" "$C/log" |
+    grep -v -e "ref=$REV" -e "ref=$H2" -e "ref=$H3" \
+      -e "ref=$MON_REV" -e "ref=$MON_HEAD" |
+    grep -q .'
+
 ok "GitHub and chart checks happen before AWS" 'awk "/^aws/{if(!a)a=NR} /^gh/{g=NR} /^helm pull/{h=NR} END{exit !(g<a && h<a)}" "$C/log"'
 ok "helm installs the verified local chart file" 'grep -q "^helm upgrade --install argocd .*argo-cd-10.20.9.tgz" "$C/log"'
+
 order="$(for f in $(ls "$C/applied" | grep -v '\.args$' | sort -n); do
-  case "$f" in *namespaces.json) echo ns;; *projects.json) echo proj;; *applicationsets.json) echo sets;;
-    *.stdin) grep -q '^kind: Secret' "$C/applied/$f" && echo secret || echo cm;; esac; done | tr '\n' ' ')"
-ok "apply order namespaces, projects, dev secret, prod secret, applicationsets, record ($order)" '[[ "$order" == "ns proj secret secret sets cm " ]]'
+  case "$f" in
+    *monitoring-namespace.json) echo mon-ns;;
+    *monitoring-application.json) echo mon-app;;
+    *namespaces.json) echo ns;;
+    *projects.json) echo proj;;
+    *applicationsets.json) echo sets;;
+    *.stdin)
+      grep -q '^kind: Secret' "$C/applied/$f" && echo secret || echo cm;;
+  esac
+done | tr '\n' ' ')"
+
+ok "resources applied in the expected order ($order)" '
+  [[ "$order" == "ns mon-ns proj secret secret secret sets mon-app cm " ]]'
+
 ok "helm install before the first apply" 'awk "/^helm upgrade/{h=NR} /apply/{if(!a)a=NR} END{exit !(h && h<a)}" "$C/log"'
 forced() { local f; f="$(basename "$(ls "$C"/applied/*."$1" | head -1)")"; grep -q -- --force-conflicts "$C/applied/${f%%.*}.args"; }
 ok "projects forced, namespaces and applicationsets not" 'forced projects.json && ! forced namespaces.json && ! forced applicationsets.json'
-ok "all applies use server-side apply as bootstrap-argocd" '[[ $(grep -l -- "--server-side --field-manager=bootstrap-argocd" "$C"/applied/*.args | wc -l) == 6 ]]'
-sec="$(stdin_n 1)"; sec2="$(stdin_n 2)"
+ok "all applies use server-side apply as bootstrap-argocd" '[[ $(grep -l -- "--server-side --field-manager=bootstrap-argocd" "$C"/applied/*.args | wc -l) == 9 ]]'
+sec="$(stdin_n 1)"
+sec2="$(stdin_n 2)"
+sec3="$(stdin_n 3)"
+
 ok "repo Secret is scoped to project dev and labelled" 'grep -q "^  name: gitops-repo$" "$sec" && grep -q "project: ZGV2" "$sec" && grep -q "argocd.argoproj.io/secret-type: repository" "$sec" && grep -q "managed-by: bootstrap-argocd" "$sec"'
 ok "prod repo Secret is scoped to project prod and labelled" 'grep -q "^  name: gitops-repo-prod$" "$sec2" && grep -q "project: cHJvZA==" "$sec2" && grep -q "argocd.argoproj.io/secret-type: repository" "$sec2" && grep -q "managed-by: bootstrap-argocd" "$sec2"'
+
+ok "monitoring repository Secret is scoped and labelled" '
+  grep -q "^  name: gitops-repo-monitoring$" "$sec3" &&
+  grep -q "project: bW9uaXRvcmluZw==" "$sec3" &&
+  grep -q "argocd.argoproj.io/secret-type: repository" "$sec3" &&
+  grep -q "managed-by: bootstrap-argocd" "$sec3"'
+
+ok "all three repository Secrets have the expected project scopes" '
+  [[ "$(secret_projects)" == "$EXPECTED_SECRETS" ]]'
+
+ok "monitoring repository Secret uses the same URL and deploy key" '
+  [[ $(sed -n "s/^  url: //p" "$sec") == $(sed -n "s/^  url: //p" "$sec3") ]] &&
+  [[ $(sed -n "s/^  sshPrivateKey: //p" "$sec") == $(sed -n "s/^  sshPrivateKey: //p" "$sec3") ]]'
+
 ok "both Secrets for the GitOps repository, same key file" 'u=$(sed -n "s/^  url: //p" "$sec"); [[ -n $u && $u == $(sed -n "s/^  url: //p" "$sec2") ]] && [[ $(sed -n "s/^  sshPrivateKey: //p" "$sec") == $(sed -n "s/^  sshPrivateKey: //p" "$sec2") ]]'
-ok "no last-applied annotation holding the key" '! grep -q last-applied-configuration "$sec" "$sec2"'
-ok "three AppProjects approved" 'grep -q "projects: 3 object(s) approved" "$C/out" && grep -q " prod$" <("$PYTHON" -c "import json,sys;[print(o[\"kind\"],o[\"metadata\"][\"name\"]) for o in json.load(open(sys.argv[1]))[\"items\"]]" "$(ls "$C"/applied/*projects.json)")'
-ok "credentials checked before Helm, and again before the ApplicationSets" 'awk "/get secrets/{g[++n]=NR} /^helm upgrade/{h=NR} / apply .*applicationsets.json/{s=NR} / apply .*-f -/{if(++k==2)p=NR} END{exit !(n==2 && g[1]<h && p<g[2] && g[2]<s)}" "$C/log"'
-ok "credential check output (0 managed before, 2 after)" 'grep -q "repository Secrets: 0 managed, 0 other" "$C/out" && grep -q "repository Secrets: 2 managed, 0 other" "$C/out"'
+ok "no last-applied annotation holding the key" '! grep -q last-applied-configuration "$sec" "$sec2" "$sec3"'
+ok "four AppProjects approved" 'grep -q "projects: 4 object(s) approved" "$C/out" && grep -q " prod$" <("$PYTHON" -c "import json,sys;[print(o[\"kind\"],o[\"metadata\"][\"name\"]) for o in json.load(open(sys.argv[1]))[\"items\"]]" "$(ls "$C"/applied/*projects.json)")'
+ok "credentials checked before Helm, and again before the ApplicationSets" 'awk "/get secrets/{g[++n]=NR} /^helm upgrade/{h=NR} / apply .*applicationsets.json/{s=NR} / apply .*-f -/{if(++k==3)p=NR} END{exit !(n==2 && g[1]<h && p<g[2] && g[2]<s)}" "$C/log"'
+
+ok "credential check output (0 managed before, 3 after)" '
+  grep -q "repository Secrets: 0 managed, 0 other" "$C/out" &&
+  grep -q "repository Secrets: 3 managed, 0 other" "$C/out"'
+
 ok "private key never printed" 'no_key_printed'
 ok "private key not in any command argument or the command log" 'key_only_in_cluster'
 ok "applied ApplicationSet carries revision annotation, no marker" '"$PYTHON" -c "import json,sys;o=json.load(open(sys.argv[1]))[\"items\"][0][\"metadata\"];a=o[\"annotations\"];sys.exit(not(a[\"platform.linkly.internal/gitops-revision\"]==sys.argv[2] and \"platform.linkly.internal/policy-check\" not in a))" "$(ls "$C"/applied/*applicationsets.json)" "$REV"'
@@ -101,19 +180,50 @@ ok "record ConfigMap holds revision, PR, chart and golden-path commit" 'cm=$(std
 ok "no delete calls" '! grep -q " delete " "$C/log"'
 ok "no stale warning on a fresh cluster" '! grep -q "warning:" "$C/out"'
 
-# 1b. Repeated run on the same cluster (TEAMBRAVO-82): same objects, same two Secrets.
+# 1b. Repeated run on the same cluster (TEAMBRAVO-82): same objects, same three Secrets.
 new_case rerun; run_case; cp "$C/out" "$C/out1"; first=$(rc)
-n1=$(ls "$C/applied" | wc -l); run_case
+
+cp "$C/fix/grafana-admin.yaml" "$C/grafana-admin-before.yaml"
+
+n1=$(ls "$C/applied" | wc -l)
+run_case
+
 ok "repeated run: both runs exit 0" '[[ $first == 0 && $(rc) == 0 ]]'
-ok "repeated run: second run finds the two bootstrap Secrets and accepts them" 'grep -q "repository Secrets: 2 managed, 0 other" "$C/out" && [[ $(grep -c "repository Secrets: 2 managed" "$C/out") == 2 ]]'
+ok "repeated run: second run finds the three bootstrap Secrets and accepts them" 'grep -q "repository Secrets: 3 managed, 0 other" "$C/out" && [[ $(grep -c "repository Secrets: 3 managed" "$C/out") == 2 ]]'
 ok "repeated run: same number of applies, each byte-identical to the first run" '
   [[ $(ls "$C/applied" | wc -l) == $((n1 * 2)) ]] &&
   for f in $(ls "$C/applied" | sort -n | head -"$n1"); do
     i=${f%%.*}; ext=${f#*.}; [[ $ext == args ]] && continue
     cmp -s "$C/applied/$f" "$C/applied/$((i + n1)).$ext" || exit 1
   done'
-ok "repeated run: still exactly the two Secrets, scoped dev and prod" '[[ "$(secret_projects)" == "gitops-repo ZGV2 gitops-repo-prod cHJvZA== " ]]'
+ok "repeated run: still exactly three project-scoped repository Secrets" '[[ "$(secret_projects)" == "$EXPECTED_SECRETS" ]]'
 ok "repeated run: nothing deleted, no stale warning, key not printed" '! grep -q " delete " "$C/log" && ! grep -q "warning:" "$C/out" "$C/out1" && key_only_in_cluster'
+
+ok "Grafana administrator Secret created" '
+  [[ -s "$C/fix/grafana-admin.yaml" ]]'
+
+ok "Grafana administrator Secret has both required keys" '
+  "$PYTHON" -c "import yaml,sys; d=yaml.safe_load(open(sys.argv[1]))[\"data\"]; sys.exit(not(d.get(\"admin-user\") and d.get(\"admin-password\")))" \
+    "$C/fix/grafana-admin.yaml"'
+
+ok "monitoring Application approved" '
+  grep -q "monitoring-application: 1 object(s) approved" "$C/out"'
+
+ok "monitoring namespace approved" '
+  grep -q "monitoring-namespace: 1 object(s) approved" "$C/out"'
+
+ok "audit record contains monitoring revision and PR" '
+  cm=$(stdin_n \$)
+  grep -q "monitoringGitopsRevision: $MON_REV" "$cm" &&
+  grep -q "monitoringGitopsPullRequest: \"14\"" "$cm" &&
+  grep -q "monitoringValuesBlob:" "$cm"'
+
+ok "repeated run retains the Grafana password" '
+  cmp -s "$C/grafana-admin-before.yaml" "$C/fix/grafana-admin.yaml"'
+
+ok "Grafana Secret is not recreated during bootstrap rerun" '
+  ! grep -q "create secret generic grafana-admin" "$C/log" &&
+  grep -q "Existing Grafana administrator Secret retained" "$C/out"'
 
 # 1b'. Shell tracing (bash -x) shows commands, never the key.
 new_case traced; TRACE=1 run_case
@@ -134,8 +244,8 @@ ok "partial failure: stops with the prod Secret error" '[[ $(rc) != 0 ]] && grep
 ok "partial failure: dev Secret applied, prod absent, no ApplicationSets or record" '[[ "$(secret_projects)" == "gitops-repo ZGV2 " ]] && [[ -z "$(ls "$C"/applied/*applicationsets.json 2>/dev/null)" ]] && ! grep -q "kind: ConfigMap" "$C"/applied/*.stdin'
 ok "partial failure: nothing deleted, key not printed" '! grep -q " delete " "$C/log" && key_only_in_cluster'
 run_case
-ok "partial failure: rerun accepts the leftover dev Secret and completes" '[[ $(rc) == 0 ]] && grep -q "repository Secrets: 1 managed, 0 other" "$C/out" && grep -q "repository Secrets: 2 managed, 0 other" "$C/out"'
-ok "partial failure: after the rerun, exactly the two scoped Secrets and the ApplicationSets" '[[ "$(secret_projects)" == "gitops-repo ZGV2 gitops-repo-prod cHJvZA== " ]] && [[ -n "$(ls "$C"/applied/*applicationsets.json)" ]] && ! grep -q " delete " "$C/log"'
+ok "partial failure: rerun accepts the leftover dev Secret and completes" '[[ $(rc) == 0 ]] && grep -q "repository Secrets: 1 managed, 0 other" "$C/out" && grep -q "repository Secrets: 3 managed, 0 other" "$C/out"'
+ok "partial failure: after the rerun, exactly three scoped Secrets and the ApplicationSets" '[[ "$(secret_projects)" == "$EXPECTED_SECRETS" ]] && [[ -n "$(ls "$C"/applied/*applicationsets.json)" ]] && ! grep -q " delete " "$C/log"'
 
 # 1c. Upgrade from TEAMBRAVO-41: only the dev Secret exists. The prod one is added.
 new_case upgrade
@@ -148,7 +258,7 @@ s = {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "gitops-repo", "
 json.dump({"kind": "List", "items": [s]}, open(sys.argv[1], "w"))
 PY
 export FAKE_EXTRA_SECRETS="$W/existing-dev.json"; run_case; unset FAKE_EXTRA_SECRETS
-ok "upgrade from the dev-only Secret: accepted, prod Secret added, dev Secret re-applied" '[[ $(rc) == 0 ]] && grep -q "repository Secrets: 1 managed, 0 other" "$C/out" && [[ "$(secret_projects)" == "gitops-repo ZGV2 gitops-repo-prod cHJvZA== " ]]'
+ok "upgrade from the dev-only Secret: accepted, prod Secret added, dev Secret re-applied" '[[ $(rc) == 0 ]] && grep -q "repository Secrets: 1 managed, 0 other" "$C/out" && [[ "$(secret_projects)" == "$EXPECTED_SECRETS" ]]'
 
 # 2. A second candidate PR is tried when the first does not qualify.
 new_case second_candidate; build
@@ -319,6 +429,48 @@ fail_case "prod project deploys to links-dev" "AppProject prod: destinations dif
 fail_case "prod project with a second repository" "AppProject prod: sourceRepos differs" prodrepo
 fail_case "prod project allows Secrets" "AppProject prod: namespaceResourceWhitelist differs" prodsecret
 fail_case "dev project deploys to links-prod" "AppProject dev: destinations differs" devtoprod
+
+# Monitoring preflight failures.
+
+monitor_bad_pin() {
+  printf 'main\n' >"$C/repo/kubernetes/argocd/monitoring/gitops-revision"
+}
+
+monitor_bad_lock() {
+  build
+  printf 'invalid\n' >"$C/repo/kubernetes/argocd/monitoring/gitops-manifests"
+}
+
+monitor_unreviewed() {
+  build
+  fx monitoring-reviews.json 'd.clear()'
+}
+
+monitor_tampered() {
+  build
+  echo "# unapproved modification" >>"$C/fix/monitoring-values.yaml"
+}
+
+monitor_origin_changed() {
+  build
+  fx monitoring-athead.json 'd["sha"] = "e"*40'
+}
+
+fail_case "monitoring branch instead of commit" \
+  "no reviewed monitoring GitOps commit is pinned" monitor_bad_pin
+
+fail_case "monitoring invalid blob lock" \
+  "no approved monitoring values blob is pinned" monitor_bad_lock
+
+fail_case "monitoring PR not independently approved" \
+  "lacks independent approval" monitor_unreviewed
+
+fail_case "monitoring values tampered after download" \
+  "downloaded monitoring values do not match the approved blob" monitor_tampered
+
+fail_case "monitoring values differ from approved PR" \
+  "monitoring values are not the content of an approved pull request" monitor_origin_changed
+
 # Local checkout
 fail_case "uncommitted project change" "uncommitted changes" dirty
 fail_case "uncommitted policy change" "uncommitted changes" dirtyscript
@@ -363,7 +515,7 @@ new_case secrets_unreadable; export FAKE_SECRETS_ERROR=1; run_case; unset FAKE_S
 ok "repository Secrets cannot be listed: refused before Helm" '[[ $(rc) != 0 ]] && ! grep -q "^helm upgrade" "$C/log" && [[ -z "$(ls "$C/applied")" ]] && grep -q "repository credentials in argocd are not as expected" "$C/out"'
 
 new_case secret_lost; export FAKE_DROP_SECRET=gitops-repo-prod; run_case; unset FAKE_DROP_SECRET
-ok "prod Secret absent after apply: stops before the ApplicationSets" '[[ $(rc) != 0 ]] && grep -q "missing after apply: gitops-repo-prod" "$C/out" && [[ -z "$(ls "$C"/applied/*applicationsets.json 2>/dev/null)" ]] && [[ $(ls "$C"/applied/*.stdin | wc -l) == 2 ]]'
+ok "prod Secret absent after apply: stops before the ApplicationSets" '[[ $(rc) != 0 ]] && grep -q "missing after apply: gitops-repo-prod" "$C/out" && [[ -z "$(ls "$C"/applied/*applicationsets.json 2>/dev/null)" ]] && [[ $(ls "$C"/applied/*.stdin | wc -l) == 3 ]]'
 
 # Wrong account: AWS is asked, but nothing is installed or applied.
 new_case wrongacct; export FAKE_ACCOUNT=999999999999; run_case; unset FAKE_ACCOUNT

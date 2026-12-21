@@ -73,6 +73,38 @@ SERVICE_KINDS = [
     {"group": "networking.k8s.io", "kind": "Ingress"},
 ]
 
+# Shared platform monitoring configuration.
+MONITORING_HELM_REPO = "https://prometheus-community.github.io/helm-charts"
+MONITORING_CHART = "kube-prometheus-stack"
+MONITORING_CHART_VERSION = "96.9.1"
+MONITORING_VALUES_PATH = "platform/monitoring/values.yaml"
+
+MONITORING_NAMESPACES = ("monitoring", "kube-system")
+
+MONITORING_CLUSTER_KINDS = [
+    {"group": "apiextensions.k8s.io", "kind": "CustomResourceDefinition"},
+    {"group": "rbac.authorization.k8s.io", "kind": "ClusterRole"},
+    {"group": "rbac.authorization.k8s.io", "kind": "ClusterRoleBinding"},
+    {"group": "admissionregistration.k8s.io", "kind": "MutatingWebhookConfiguration"},
+    {"group": "admissionregistration.k8s.io", "kind": "ValidatingWebhookConfiguration"},
+]
+
+MONITORING_NAMESPACE_KINDS = [
+    {"group": "", "kind": "ConfigMap"},
+    {"group": "", "kind": "Secret"},
+    {"group": "", "kind": "Service"},
+    {"group": "", "kind": "ServiceAccount"},
+    {"group": "apps", "kind": "Deployment"},
+    {"group": "apps", "kind": "DaemonSet"},
+    {"group": "batch", "kind": "Job"},
+    {"group": "rbac.authorization.k8s.io", "kind": "Role"},
+    {"group": "rbac.authorization.k8s.io", "kind": "RoleBinding"},
+    {"group": "monitoring.coreos.com", "kind": "Prometheus"},
+    {"group": "monitoring.coreos.com", "kind": "Alertmanager"},
+    {"group": "monitoring.coreos.com", "kind": "PrometheusRule"},
+    {"group": "monitoring.coreos.com", "kind": "ServiceMonitor"},
+]
+
 
 class PolicyError(Exception):
     pass
@@ -129,6 +161,33 @@ def read_pin(path):
     need(len(lines) == 1, f"{path}: expected exactly one pinned commit, found {len(lines)}")
     need(SHA_RE.match(lines[0]), f"{path}: the pin must be a full 40-character lowercase commit SHA")
     print(lines[0])
+
+
+def read_monitoring_lock(path):
+    """Read the approved Git blob SHA for monitoring values."""
+    lines = content_lines(path)
+
+    need(
+        len(lines) == 1,
+        f"{path}: expected exactly one monitoring manifest",
+    )
+
+    fields = lines[0].split()
+
+    need(
+        len(fields) == 2,
+        f"{path}: expected a Git blob SHA and file path",
+    )
+
+    blob, manifest = fields
+
+    need(SHA_RE.fullmatch(blob), f"{path}: invalid Git blob SHA")
+    need(
+        manifest == MONITORING_VALUES_PATH,
+        f"{path}: only {MONITORING_VALUES_PATH} is permitted",
+    )
+
+    print(blob)
 
 
 def verify_commit(rev, commit_file, compare_file, pulls_file):
@@ -506,6 +565,15 @@ def check_projects(objs):
             "clusterResourceWhitelist": [],
             "namespaceResourceWhitelist": SERVICE_KINDS,
         },
+        "monitoring": {
+            "sourceRepos": [MONITORING_HELM_REPO, GITOPS_URL],
+            "destinations": [
+                {"server": IN_CLUSTER, "namespace": ns}
+                for ns in MONITORING_NAMESPACES
+            ],
+            "clusterResourceWhitelist": MONITORING_CLUSTER_KINDS,
+            "namespaceResourceWhitelist": MONITORING_NAMESPACE_KINDS,
+        },
     }
     got = {}
     for o in objs:
@@ -514,7 +582,10 @@ def check_projects(objs):
         md = o["metadata"]
         need(md.get("namespace") == "argocd", f"AppProject {md.get('name')}: must be in namespace argocd")
         name = md.get("name")
-        need(name in want and name not in got, f"AppProject {name!r}: only default, dev and prod are allowed")
+        need(
+            name in want and name not in got,
+            f"AppProject {name!r}: only default, dev, prod and monitoring are allowed",
+        )
         spec = dict(o.get("spec") or {})
         spec.pop("description", None)
         norm = lambda v: sorted(json.dumps(x, sort_keys=True) for x in v)
@@ -522,8 +593,88 @@ def check_projects(objs):
         for k, v in want[name].items():
             need(norm(spec[k]) == norm(v), f"AppProject {name}: {k} differs from the approved value")
         got[name] = o
-    need(set(got) == set(want), "the default, dev and prod AppProjects are all required")
+    need(
+        set(got) == set(want),
+        "the default, dev, prod and monitoring AppProjects are all required",
+    )
 
+def check_monitoring_namespace(objs):
+    """Accept only the dedicated platform monitoring namespace."""
+    expected = {
+        "apiVersion": "v1",
+        "kind": "Namespace",
+        "metadata": {
+            "name": "monitoring",
+            "labels": {
+                "team": "platform",
+                "service": "monitoring",
+                "environment": "shared",
+                "cost-centre": "platform",
+                "pod-security.kubernetes.io/enforce": "privileged",
+            },
+        },
+    }
+
+    need(len(objs) == 1, "exactly one monitoring namespace is required")
+    need(
+        objs[0] == expected,
+        "monitoring namespace differs from the approved configuration",
+    )
+
+def check_monitoring_application(objs, rev):
+    """Accept only the approved, pinned monitoring Application."""
+    expected = {
+        "apiVersion": "argoproj.io/v1alpha1",
+        "kind": "Application",
+        "metadata": {
+            "name": "monitoring",
+            "namespace": "argocd",
+        },
+        "spec": {
+            "project": "monitoring",
+            "sources": [
+                {
+                    "repoURL": MONITORING_HELM_REPO,
+                    "chart": MONITORING_CHART,
+                    "targetRevision": MONITORING_CHART_VERSION,
+                    "helm": {
+                        "releaseName": "monitoring",
+                        "skipTests": True,
+                        "valueFiles": [
+                            f"$values/{MONITORING_VALUES_PATH}",
+                        ],
+                    },
+                },
+                {
+                    "repoURL": GITOPS_URL,
+                    "targetRevision": rev,
+                    "ref": "values",
+                },
+            ],
+            "destination": {
+                "server": IN_CLUSTER,
+                "namespace": "monitoring",
+            },
+            "syncPolicy": {
+                "automated": {
+                    "enabled": True,
+                    "selfHeal": True,
+                    "prune": False,
+                },
+                "syncOptions": [
+                    "CreateNamespace=false",
+                    "FailOnSharedResource=true",
+                    "ServerSideApply=true",
+                ],
+            },
+        },
+    }
+
+    need(len(objs) == 1, "exactly one monitoring Application is required")
+    need(
+        objs[0] == expected,
+        "monitoring Application differs from the approved configuration",
+    )
 
 # ------------------------------------------------------ repository Secrets ---
 
@@ -533,7 +684,11 @@ def check_projects(objs):
 # by URL prefix and have no project at all. Either kind of extra Secret for
 # the GitOps repository would let other projects use the deploy key, so the
 # bootstrap stops instead of deleting it.
-REPO_SECRETS = {"gitops-repo": "dev", "gitops-repo-prod": "prod"}
+REPO_SECRETS = {
+    "gitops-repo": "dev",
+    "gitops-repo-prod": "prod",
+    "gitops-repo-monitoring": "monitoring",
+}
 REPO_TYPES = ("repository", "repository-write")
 CREDS_TYPES = ("repo-creds", "repo-write-creds")
 SECRET_TYPE_LABEL = "argocd.argoproj.io/secret-type"
@@ -645,6 +800,12 @@ def check(kind, rev, in_file, out_file):
         check_projects(objs)
         for o in objs:
             stamp(o, None)
+    elif kind == "monitoring-namespace":
+        check_monitoring_namespace(objs)
+        stamp(objs[0], rev)
+    elif kind == "monitoring-application":
+        check_monitoring_application(objs, rev)
+        stamp(objs[0], rev)
     else:
         fail(f"unknown kind {kind}")
     with open(out_file, "w", encoding="utf-8") as f:
@@ -654,7 +815,7 @@ def check(kind, rev, in_file, out_file):
 
 def main(argv):
     cmds = {
-        "read-pin": (read_pin, 1), "verify-commit": (verify_commit, 4),
+        "read-monitoring-lock": (read_monitoring_lock, 1), "read-pin": (read_pin, 1), "verify-commit": (verify_commit, 4),
         "verify-reviews": (verify_reviews, 3), "list-dir": (list_dir, 2),
         "blob-sha": (blob_sha, 2), "sha256": (sha256, 2), "check": (check, 4),
         "check-lock": (check_lock, 2), "last-commit": (last_commit, 1),
