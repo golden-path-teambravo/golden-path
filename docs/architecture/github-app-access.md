@@ -27,18 +27,20 @@ Neither app has webhooks.
 
 **`teambravo-gitops`** is already installed only on `golden-path-gitops`, so it cannot write to any other repository. Before it is used, an organisation owner confirms it has the permissions above and no others are needed.
 
-**`linkly-repo-publisher`** uses the newer Repository creation permission instead of Administration on every repository, so it can create repositories without being able to change, delete or transfer existing ones. It gets access to a repository only by creating it, and its repository permissions apply only to those repositories:
+**`linkly-repo-publisher`** uses the newer Repository creation permission instead of Administration on every repository, so it can create repositories without any access to repositories it did not create. It gets access to a repository only by creating it, and its repository permissions apply only to those repositories:
 
 - **Contents: write** to push the generated template.
 - **Workflows: write** because the template contains `.github/workflows/ci.yml`; GitHub refuses pushes that add or change workflow files without it.
 - **Administration: write** to apply the repository settings and branch protection from `scripts/provisioning/service_rules.py`.
 
+**Limit:** Administration: write also allows deleting, renaming and transferring the repositories the app has access to. For this app that means the service repositories it created. The self-service workflows never call these operations, the app is installed with no other repositories, and its private key can only be used from `main`. Any request to give it access to other repositories needs an organisation owner.
+
 ## Creating a service repository
 
 This happens for each approved request and uses two separate tokens, because a token cannot be limited to a repository that does not exist yet.
 
-1. **Create:** a token with only `repository_creation: write` creates `golden-path-teambravo/<service>`. It has no repository permissions, so it cannot read or change any existing repository.
-2. **Check:** the workflow stops if the name is a platform repository (`golden-path`, `golden-path-gitops`) or a repository with that name already exists, so a retried request never takes over an existing repository.
+1. **Create:** a token with only `repository_creation: write` creates `golden-path-teambravo/<service>` with the description `Created by service request #<issue number>`, set in the same call. It has no repository permissions, so it cannot read or change any existing repository.
+2. **Check:** the workflow stops if the name is a platform repository (`golden-path`, `golden-path-gitops`). If a repository with that name already exists, the workflow continues only if the publisher app has access to it and its description names this request's issue number, which means an earlier run of the same request created it. Otherwise it stops, so a request never takes over a repository it did not create. Each later step checks whether its work is already done, so a failed setup resumes where it stopped.
 3. **Publish and govern:** a second token, limited to the new repository only, with `contents`, `workflows` and `administration` write, pushes the template, adds `CODEOWNERS` and applies the branch protection.
 4. **Propose deployment:** a `teambravo-gitops` token, limited to `golden-path-gitops`, opens the PR with the service's values.
 
@@ -92,8 +94,9 @@ A test workflow, run once setup is done, records:
 | Publishing token, limited to the test repository, tries to write to `golden-path` | Denied |
 | `teambravo-gitops` token opens a draft PR in `golden-path-gitops` | Allowed |
 | `teambravo-gitops` token tries to create a branch in `golden-path` | Denied |
+| Running the creation step again for the same request continues with the existing test repository; a request with a different issue number stops | Continue / Stop |
 
-The test repository is deleted afterwards by an organisation owner, because neither app can delete repositories.
+The test repository is deleted afterwards by an organisation owner. The tests do not use the publisher's delete access.
 
 ## Key rotation and removal
 
