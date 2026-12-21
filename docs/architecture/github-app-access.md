@@ -2,12 +2,12 @@
 
 The self-service workflows act on behalf of a developer after a service request is approved. They need to do two things that the built-in `GITHUB_TOKEN` cannot do, because it only works in the repository that runs the workflow:
 
-1. Create a new service repository and push the generated template into it.
+1. Create a new service repository, push the generated template into it (including `.github/workflows/ci.yml`) and apply its governance settings.
 2. Open a pull request in `golden-path-gitops` with the service's deployment values.
 
 ## Decision
 
-Use two GitHub Apps owned by the `golden-path-teambravo` organisation, not personal access tokens.
+Use GitHub Apps owned by the `golden-path-teambravo` organisation, not personal access tokens.
 
 | | GitHub App | Personal access token |
 | --- | --- | --- |
@@ -16,22 +16,49 @@ Use two GitHub Apps owned by the `golden-path-teambravo` organisation, not perso
 | Permissions | Only what the app is granted, narrowed again per token | Everything the person can do |
 | Audit trail | Actions show as the app | Actions show as the person |
 
-## The two apps
+## The apps
 
-| App | Installed on | Repository permissions | Used for |
-| --- | --- | --- | --- |
-| `linkly-gitops-proposer` | `golden-path-gitops` only | Contents: write, Pull requests: write, Metadata: read | Opening deployment PRs |
-| `linkly-repo-creator` | All repositories in the organisation | Administration: write, Contents: write, Metadata: read | Creating service repositories and pushing the template |
+| App | Status | Installed on | Permissions | Used for |
+| --- | --- | --- | --- | --- |
+| `teambravo-gitops` | Existing, reused | `golden-path-gitops` only | Repository: Contents write, Pull requests write, Metadata read | Opening deployment PRs |
+| `linkly-repo-publisher` | New | Only the service repositories it creates | Organisation: Repository creation write. Repository: Administration write, Contents write, Workflows write, Metadata read | Creating service repositories, publishing the template and applying governance |
 
-Both apps have no organisation permissions and no webhooks.
+Neither app has webhooks.
 
-`linkly-gitops-proposer` cannot write to any other repository, because it is not installed anywhere else.
+**`teambravo-gitops`** is already installed only on `golden-path-gitops`, so it cannot write to any other repository. Before it is used, an organisation owner confirms it has the permissions above and no others are needed.
 
-`linkly-repo-creator` has to be installed on all repositories so it can create and then write to new ones. This is the broadest access in the design, so it is reduced in three ways:
+**`linkly-repo-publisher`** uses the newer Repository creation permission instead of Administration on every repository, so it can create repositories without being able to change, delete or transfer existing ones. It gets access to a repository only by creating it, and its repository permissions apply only to those repositories:
 
-- **Each token is narrowed when it is created** to the one repository the job needs and to the permissions above, using `actions/create-github-app-token` with `repositories` and `permission-*` inputs.
-- **Platform repositories are refused:** the automation will not act on `golden-path` or `golden-path-gitops` (the same rule as `scripts/provisioning/service_rules.py`).
-- **The key is only usable from `main`:** it is stored as a secret of a `self-service` environment limited to `main`, so a pull request cannot use it.
+- **Contents: write** to push the generated template.
+- **Workflows: write** because the template contains `.github/workflows/ci.yml`; GitHub refuses pushes that add or change workflow files without it.
+- **Administration: write** to apply the repository settings and branch protection from `scripts/provisioning/service_rules.py`.
+
+## Creating a service repository
+
+This happens for each approved request and uses two separate tokens, because a token cannot be limited to a repository that does not exist yet.
+
+1. **Create:** a token with only `repository_creation: write` creates `golden-path-teambravo/<service>`. It has no repository permissions, so it cannot read or change any existing repository.
+2. **Check:** the workflow stops if the name is a platform repository (`golden-path`, `golden-path-gitops`) or a repository with that name already exists, so a retried request never takes over an existing repository.
+3. **Publish and govern:** a second token, limited to the new repository only, with `contents`, `workflows` and `administration` write, pushes the template, adds `CODEOWNERS` and applies the branch protection.
+4. **Propose deployment:** a `teambravo-gitops` token, limited to `golden-path-gitops`, opens the PR with the service's values.
+
+Each token expires after one hour and is revoked when its job ends.
+
+```yaml
+- name: Create publishing token for the new repository
+  id: publish-token
+  uses: actions/create-github-app-token@<pinned commit SHA>
+  with:
+    app-id: ${{ vars.REPO_PUBLISHER_APP_ID }}
+    private-key: ${{ secrets.REPO_PUBLISHER_PRIVATE_KEY }}
+    owner: golden-path-teambravo
+    repositories: ${{ steps.request.outputs.service }}
+    permission-contents: write
+    permission-workflows: write
+    permission-administration: write
+```
+
+Tokens are passed to `gh` or `git` through environment variables and are never printed.
 
 ## Where the credentials live
 
@@ -39,48 +66,39 @@ Nothing below is stored in Git.
 
 | Name | Kind | Where |
 | --- | --- | --- |
-| `GITOPS_PROPOSER_APP_ID` | Variable | `golden-path` repository |
-| `GITOPS_PROPOSER_PRIVATE_KEY` | Secret | `golden-path`, `self-service` environment |
-| `REPO_CREATOR_APP_ID` | Variable | `golden-path` repository |
-| `REPO_CREATOR_PRIVATE_KEY` | Secret | `golden-path`, `self-service` environment |
+| `GITOPS_APP_ID` | Variable | `golden-path` repository |
+| `GITOPS_APP_PRIVATE_KEY` | Secret | `golden-path`, `self-service` environment |
+| `REPO_PUBLISHER_APP_ID` | Variable | `golden-path` repository |
+| `REPO_PUBLISHER_PRIVATE_KEY` | Secret | `golden-path`, `self-service` environment |
 
-App IDs are not secret; private keys are. Tokens are created inside the job, expire after one hour and are revoked when the job ends.
+App IDs are not secret; private keys are. The `self-service` environment is limited to `main`, so a pull request cannot use the keys.
 
-## How a workflow gets a token
+## One-time setup (organisation owner)
 
-```yaml
-- name: Create GitOps token
-  id: gitops-token
-  uses: actions/create-github-app-token@<pinned commit SHA>
-  with:
-    app-id: ${{ vars.GITOPS_PROPOSER_APP_ID }}
-    private-key: ${{ secrets.GITOPS_PROPOSER_PRIVATE_KEY }}
-    owner: golden-path-teambravo
-    repositories: golden-path-gitops
-    permission-contents: write
-    permission-pull-requests: write
-```
-
-The token is then passed to `gh` or `git` through an environment variable, never printed.
+1. **`teambravo-gitops`:** confirm it is installed only on `golden-path-gitops` with the permissions above. Generate a private key for the self-service workflows and add `GITOPS_APP_ID` and `GITOPS_APP_PRIVATE_KEY`.
+2. **`linkly-repo-publisher`:** create the app under the organisation's Developer settings with the permissions above, no webhook and "Only on this account". Install it on the organisation with "Only select repositories" and no repositories selected. Generate a private key and add `REPO_PUBLISHER_APP_ID` and `REPO_PUBLISHER_PRIVATE_KEY`.
+3. Create the `self-service` environment in `golden-path`, limited to `main`.
+4. Delete the downloaded key files.
 
 ## Proving the limits
 
-A test workflow, run once the apps exist, records:
+A test workflow, run once setup is done, records:
 
 | Test | Expected |
 | --- | --- |
-| Proposer token opens a draft PR in `golden-path-gitops` | Allowed |
-| Proposer token tries to create a branch in `golden-path` | Denied |
-| Creator token, narrowed to a test repository, pushes to it | Allowed |
-| Creator token, narrowed to that test repository, tries to write to `golden-path-gitops` | Denied |
+| Creation token creates a test repository | Allowed |
+| Creation token tries to change an existing repository | Denied |
+| Publishing token, limited to the test repository, pushes the template including `.github/workflows/ci.yml` | Allowed |
+| Publishing token, limited to the test repository, tries to write to `golden-path` | Denied |
+| `teambravo-gitops` token opens a draft PR in `golden-path-gitops` | Allowed |
+| `teambravo-gitops` token tries to create a branch in `golden-path` | Denied |
 
-## Setup (organisation owner)
-
-1. Create each app under the organisation's Developer settings with the permissions above, no webhook, and "Only on this account".
-2. Install `linkly-gitops-proposer` on `golden-path-gitops` only, and `linkly-repo-creator` on all repositories.
-3. Generate a private key for each app and add the variables and secrets above. Delete the downloaded key files afterwards.
-4. Create the `self-service` environment in `golden-path`, limited to `main`.
+The test repository is deleted afterwards by an organisation owner, because neither app can delete repositories.
 
 ## Key rotation and removal
 
 Generate a new private key, update the secret, then delete the old key in the app settings. If a key is exposed, delete it in the app settings first; the app stops working until a new key is added. Uninstalling an app removes all its access immediately.
+
+## References
+
+- [GitHub changelog: GitHub App improvements for least privilege and management (13 Oct 2026)](https://blog.github.com/changelog/2026-10-13-github-app-improvements-for-least-privilege-and-management/)
