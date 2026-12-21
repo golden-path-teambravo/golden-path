@@ -40,16 +40,29 @@ jobs:
         with:
           persist-credentials: false
 
-      # Approval must come from someone other than the person who asked.
+       # Approval must come from an agreed approver who is not the requester.
+      # The list is the SERVICE_REQUEST_APPROVERS repository variable, which only admins can change.
       - name: Check Approval
         env:
           REQUESTER: ${{ github.event.issue.user.login }}
           APPROVER: ${{ github.event.sender.login }}
+          APPROVERS: ${{ vars.SERVICE_REQUEST_APPROVERS }}
         run: |
+          if [[ -z "$APPROVERS" ]]; then
+            echo "::error::No approvers are configured. An admin must set the SERVICE_REQUEST_APPROVERS variable."
+            exit 1
+          fi
+
           if [[ "$APPROVER" == "$REQUESTER" ]]; then
             echo "::error::The request must be approved by someone other than $REQUESTER."
             exit 1
           fi
+
+          if ! tr ', ' '\n\n' <<< "$APPROVERS" | grep -qixF -- "$APPROVER"; then
+            echo "::error::$APPROVER is not an agreed approver for service requests. Nothing was created."
+            exit 1
+          fi
+
           echo "Approved by $APPROVER"
 
       # Validate again from the current issue body; never trust an earlier run.
