@@ -1,0 +1,23 @@
+# {{ service }}
+
+Go web service owned by the **{{ team }}** squad, created from the Golden Path Go template.
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /` | Returns `Hello from {{ service }}` |
+| `GET /healthz` | Health check for Kubernetes probes; returns `ok` |
+
+The app listens on port {{ port }} (override with `PORT`).
+
+## Run locally
+
+```bash
+go test ./...
+docker build -t {{ service }} .
+docker run --rm -p {{ port }}:{{ port }} {{ service }}
+curl localhost:{{ port }}/healthz
+```
+
+## CI
+
+`.github/workflows/ci.yml` calls the shared Golden Path build workflow: tests, image build, critical vulnerability scan and SBOM.

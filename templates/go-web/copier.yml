@@ -1,0 +1,28 @@
+# Copier template: Go web service for the Linkly Golden Path.
+# Generate: copier copy templates/go-web <destination> --data service=<name> --data team=<squad>
+
+_subdirectory: template
+
+service:
+  type: str
+  help: Service name (lowercase letters, numbers and hyphens, 3-40 characters)
+  validator: >-
+    {% if not (service | regex_search('^[a-z](?:[a-z0-9]|-(?=[a-z0-9])){2,39}$')) %}
+    Use 3-40 lowercase letters, numbers and single hyphens, starting with a letter.
+    {% endif %}
+
+team:
+  type: str
+  help: Owning squad
+  choices:
+    - accounts
+    - analytics
+    - growth
+    - integrations
+    - links
+    - mobile
+
+port:
+  type: int
+  help: Port the app listens on
+  default: 8080
