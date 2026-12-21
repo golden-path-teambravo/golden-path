@@ -32,6 +32,12 @@ configs:
     # and an ApplicationSet cannot ask for more.
     applicationsetcontroller.policy: create-update
     applicationsetcontroller.enable.policy.override: false
+    # Git file generator matching (TEAMBRAVO-81). By default Argo CD passes the
+    # pattern to git ls-files, where "*" also matches "/", so a nested folder
+    # such as services/links/x/web/ would generate the same Application name
+    # as services/links/web/. With this on, "*" is exactly one folder, and a
+    # symlink that points outside the repository is ignored.
+    applicationsetcontroller.enable.new.git.file.globbing: true
 
   ssh:
     # Argo CD only connects to GitHub. These are GitHub's published host

@@ -2,8 +2,12 @@
 
 Run through tests/argocd/run.sh, which prepares WORK, or directly:
   python3 test_render.py REPO_ROOT WORK
-WORK holds render.yaml, hello-web.yaml, hello-web-prod.yaml and the policy
-outputs applicationsets.json and projects.json.
+WORK holds render.yaml, hello-web.yaml, hello-web-prod.yaml, the policy
+outputs applicationsets.json and projects.json, and the GitOps trees gitops/
+(under test), pinned/ (the pinned commit), pre81/ (the last pin before
+TEAMBRAVO-81, whose dev ApplicationSet clusters ran before it) and baseline/
+(what the cluster's dev Applications track), with compat/ renders of every
+existing dev service.
 
 The "simulation" sections re-implement Argo CD v3.6.6 rules in Python and run
 them on our objects. They show what Argo CD should decide; they are not Argo CD
@@ -29,7 +33,8 @@ print("== Argo CD chart 10.20.9 render (Kubernetes 1.36)")
 for k, v in {"applicationsetcontroller.enable.scm.providers": "false",
              "applicationsetcontroller.enable.tokenref.strict.mode": "true",
              "applicationsetcontroller.policy": "create-update",
-             "applicationsetcontroller.enable.policy.override": "false"}.items():
+             "applicationsetcontroller.enable.policy.override": "false",
+             "applicationsetcontroller.enable.new.git.file.globbing": "true"}.items():
     expect(f"argocd-cmd-params-cm {k} = {v}", params.get(k) == v, params.get(k))
 dep = by[("Deployment", "argocd-applicationset-controller")]
 env = {e["name"]: e.get("valueFrom", {}).get("configMapKeyRef", {}).get("key")
@@ -37,7 +42,8 @@ env = {e["name"]: e.get("valueFrom", {}).get("configMapKeyRef", {}).get("key")
 for var, key in {"ARGOCD_APPLICATIONSET_CONTROLLER_ENABLE_SCM_PROVIDERS": "applicationsetcontroller.enable.scm.providers",
                  "ARGOCD_APPLICATIONSET_CONTROLLER_TOKENREF_STRICT_MODE": "applicationsetcontroller.enable.tokenref.strict.mode",
                  "ARGOCD_APPLICATIONSET_CONTROLLER_POLICY": "applicationsetcontroller.policy",
-                 "ARGOCD_APPLICATIONSET_CONTROLLER_ENABLE_POLICY_OVERRIDE": "applicationsetcontroller.enable.policy.override"}.items():
+                 "ARGOCD_APPLICATIONSET_CONTROLLER_ENABLE_POLICY_OVERRIDE": "applicationsetcontroller.enable.policy.override",
+                 "ARGOCD_APPLICATIONSET_CONTROLLER_ENABLE_NEW_GIT_FILE_GLOBBING": "applicationsetcontroller.enable.new.git.file.globbing"}.items():
     expect(f"controller reads {var} from {key}", env.get(var) == key, env.get(var))
 images = {c["image"] for d in render if d["kind"] in ("Deployment", "StatefulSet")
           for c in d["spec"]["template"]["spec"]["containers"] if "argocd" in c["image"]}
@@ -60,7 +66,7 @@ for f in ("applicationsets.json", "projects.json"):
             validate(o); expect(f"{o['kind']} {o['metadata']['name']} matches the CRD schema", True)
         except jsonschema.ValidationError as e:
             expect(f"{o['kind']} {o['metadata']['name']} matches the CRD schema", False, e.message)
-aset = json.load(open(os.path.join(W, "applicationsets.json")))["items"][0]
+aset = next(o for o in json.load(open(os.path.join(W, "applicationsets.json")))["items"] if o["metadata"]["name"] == "dev-services")
 app = {"apiVersion": "argoproj.io/v1alpha1", "kind": "Application",
        "metadata": {"name": "links-hello-web-dev", "namespace": "argocd"}, "spec": json.loads(
            json.dumps(aset["spec"]["template"]["spec"]).replace("{{ index .path.segments 1 }}", "links")
@@ -311,6 +317,187 @@ for label, extra in (("an unscoped Secret", {"name": "old", "type": "repository"
     state = BOOT + [extra]
     expect(f"threat: {label} would give the default project the deploy key", lookup(state, "default") == extra["name"])
     expect(f"threat: {label} is refused by the bootstrap's policy check", not policy_accepts(state))
+
+# ------------------------------------------------- TEAMBRAVO-81 additions ---
+print("== TEAMBRAVO-81: Argo CD settings (chart render)")
+expect("argocd-cm leaves application.resourceTrackingMethod unset, so v3.6.6 tracks by annotation",
+       "application.resourceTrackingMethod" not in cm, cm.get("application.resourceTrackingMethod"))
+srv = by[("Deployment", "argocd-server")]
+srv_env = {e["name"]: e.get("valueFrom", {}).get("configMapKeyRef", {}).get("key")
+           for c in srv["spec"]["template"]["spec"]["containers"] for e in c.get("env", [])}
+expect("argocd-server reads the same file matching setting",
+       srv_env.get("ARGOCD_APPLICATIONSET_CONTROLLER_ENABLE_NEW_GIT_FILE_GLOBBING") == "applicationsetcontroller.enable.new.git.file.globbing")
+
+SETS = {o["metadata"]["name"]: o for o in json.load(open(os.path.join(W, "applicationsets.json")))["items"]}
+DSET, PSET = SETS["dev-services"], SETS["prod-services"]
+OLD_DEV = yaml.safe_load(open(os.path.join(W, "pre81", "argocd", "applicationsets", "dev-services.yaml"), encoding="utf-8"))
+
+
+def match_default(pat, path):  # default: git ls-files pathspec, "*" also matches "/"
+    return fnmatch.fnmatchcase(path, pat)
+
+
+def match_strict(pat, path):  # new globbing (doublestar): "*" is one folder
+    a, b = pat.split("/"), path.split("/")
+    return len(a) == len(b) and all(fnmatch.fnmatchcase(y, x) for x, y in zip(a, b))
+
+
+def generate(appset, files, match):
+    """Port of the Git file generator plus validateGeneratedApplications (v3.6.6).
+
+    Returns ({name: Application}, duplicate names). Params: path = folder of the
+    file, basename = last folder, segments = folder split on "/". Applications
+    whose name is generated more than once are all dropped, not overwritten.
+    """
+    spec = appset["spec"]
+    pats = [f["path"] for g in spec["generators"] for f in g["git"]["files"]]
+    out, seen, dups = [], set(), set()
+    for fp in sorted({f for f in files for p in pats if match(p, f)}):
+        d = fp.rsplit("/", 1)[0]
+        segs = d.split("/")
+        text = json.dumps(spec["template"])
+        text = re.sub(r"\{\{ index \.path\.segments (\d+) \}\}", lambda m: segs[int(m.group(1))], text)
+        text = text.replace("{{ .path.basename }}", segs[-1]).replace("{{ .path.path }}", d)
+        app = json.loads(text)
+        if app["metadata"]["name"] in seen:
+            dups.add(app["metadata"]["name"])
+        seen.add(app["metadata"]["name"])
+        out.append(app)
+    return {a["metadata"]["name"]: a for a in out if a["metadata"]["name"] not in dups}, dups
+
+
+def tree_files(root):
+    base = os.path.join(root, "services")
+    return sorted(os.path.relpath(os.path.join(dp, f), root).replace(os.sep, "/")
+                  for dp, _, fs in os.walk(base) for f in fs)
+
+
+print("== TEAMBRAVO-81 simulation: which files the ApplicationSets read")
+for path, want_dev, want_prod, want_dev_default in [
+    ("services/links/hello-web/values-dev.yaml", "links-hello-web-dev", None, "links-hello-web-dev"),
+    ("services/links/hello-web/values-prod.yaml", None, "links-hello-web-prod", None),
+    ("services/integrations/payment-webhook/values-dev.yaml", "integrations-payment-webhook-dev", None, "integrations-payment-webhook-dev"),
+    ("services/links/team/web/values-dev.yaml", None, None, "links-web-dev"),
+    ("services/payments/web/values-dev.yaml", None, None, None),
+    ("services/links-a/web/values-dev.yaml", None, None, None),
+    ("services/links/web/values-staging.yaml", None, None, None),
+    ("services/values-dev.yaml", None, None, None),
+    ("argocd/applicationsets/values-dev.yaml", None, None, None),
+]:
+    got_dev = list(generate(DSET, [path], match_strict)[0]) or [None]
+    got_prod = list(generate(PSET, [path], match_strict)[0]) or [None]
+    expect(f"strict matching: {path} -> dev {want_dev}, prod {want_prod}", got_dev == [want_dev] and got_prod == [want_prod], (got_dev, got_prod))
+    got_default = list(generate(DSET, [path], match_default)[0]) or [None]
+    expect(f"default matching would give dev {want_dev_default} for {path}", got_default == [want_dev_default], got_default)
+
+print("== TEAMBRAVO-81 simulation: discovery from the tested GitOps tree")
+FILES = tree_files(os.path.join(W, "gitops"))
+dev_apps, dev_dups = generate(DSET, FILES, match_strict)
+prod_apps, prod_dups = generate(PSET, FILES, match_strict)
+expect("dev Applications from the tree: links-hello-web-dev", sorted(dev_apps) == ["links-hello-web-dev"] and not dev_dups, sorted(dev_apps))
+expect("prod Applications from the tree: links-hello-web-prod", sorted(prod_apps) == ["links-hello-web-prod"] and not prod_dups, sorted(prod_apps))
+pa = prod_apps.get("links-hello-web-prod", {"spec": {}})
+expect("links-hello-web-prod: project prod, namespace links-prod, in-cluster",
+       pa["spec"].get("project") == "prod" and pa["spec"].get("destination") == {"server": IN, "namespace": "links-prod"})
+expect("links-hello-web-prod: release hello-web, only values-prod.yaml",
+       pa["spec"]["sources"][0]["helm"] == {"releaseName": "hello-web", "valueFiles": ["$values/services/links/hello-web/values-prod.yaml"]})
+expect("links-hello-web-prod: manual sync (no automated block)", "automated" not in pa["spec"]["syncPolicy"])
+try:
+    validate(dict(pa, apiVersion="argoproj.io/v1alpha1", kind="Application", metadata=dict(pa["metadata"], namespace="argocd")))
+    expect("generated Application links-hello-web-prod matches the CRD schema", True)
+except jsonschema.ValidationError as e:
+    expect("generated Application links-hello-web-prod matches the CRD schema", False, e.message)
+expect("prod Application permitted by the prod project (simulation)", app_ok(prod, pa["spec"]["sources"][0]["repoURL"], IN, "links-prod", hw_prod))
+expect("prod Application refused by the dev project (simulation)", not dest_ok(dev, IN, pa["spec"]["destination"]["namespace"]))
+expect("prod generator finds gitops-repo-prod, not dev's Secret", lookup(BOOT, resolve(PSET["spec"]["template"]["spec"]["project"])) == "gitops-repo-prod")
+
+new_files = FILES + ["services/growth/new-api/values-dev.yaml", "services/growth/new-api/values-prod.yaml"]
+dev2, _ = generate(DSET, new_files, match_strict)
+prod2, _ = generate(PSET, new_files, match_strict)
+expect("a new approved service gets growth-new-api-dev and growth-new-api-prod, without a bootstrap run",
+       set(dev2) - set(dev_apps) == {"growth-new-api-dev"} and set(prod2) - set(prod_apps) == {"growth-new-api-prod"})
+expect("the new service deploys only to growth-dev (project dev) and growth-prod (project prod)",
+       dev2["growth-new-api-dev"]["spec"]["destination"]["namespace"] == "growth-dev" and dev2["growth-new-api-dev"]["spec"]["project"] == "dev"
+       and prod2["growth-new-api-prod"]["spec"]["destination"]["namespace"] == "growth-prod" and prod2["growth-new-api-prod"]["spec"]["project"] == "prod")
+expect("adding a service leaves every existing Application byte-identical",
+       all(json.dumps(dev2[n], sort_keys=True) == json.dumps(dev_apps[n], sort_keys=True) for n in dev_apps)
+       and all(json.dumps(prod2[n], sort_keys=True) == json.dumps(prod_apps[n], sort_keys=True) for n in prod_apps))
+coll = FILES + ["services/links/extra/hello-web/values-dev.yaml"]
+apps_d, dups_d = generate(DSET, coll, match_default)
+apps_s, dups_s = generate(DSET, coll, match_strict)
+expect("default matching: a nested hello-web folder collides and Argo CD drops both (existing app frozen, not overwritten)",
+       dups_d == {"links-hello-web-dev"} and "links-hello-web-dev" not in apps_d)
+expect("strict matching (the bootstrap's setting): the nested folder is ignored, no collision",
+       not dups_s and "links-hello-web-dev" in apps_s and json.dumps(apps_s["links-hello-web-dev"], sort_keys=True) == json.dumps(dev_apps["links-hello-web-dev"], sort_keys=True))
+
+print("== TEAMBRAVO-81: existing dev Applications are unchanged")
+BASE_FILES = tree_files(os.path.join(W, "baseline"))
+before, b_dups = generate(OLD_DEV, BASE_FILES, match_default)   # before TEAMBRAVO-81: pre-81 set, default matching
+after, a_dups = generate(DSET, BASE_FILES, match_strict)         # after: new set, strict matching
+expect(f"same dev Application names before and after ({', '.join(sorted(before)) or 'none'})", sorted(before) == sorted(after) and before and not b_dups and not a_dups, (sorted(before), sorted(after)))
+for n in sorted(before):
+    b, a = json.loads(json.dumps(before[n])), json.loads(json.dumps(after[n]))
+    bo, ao = b["spec"]["syncPolicy"].pop("syncOptions"), a["spec"]["syncPolicy"].pop("syncOptions")
+    expect(f"{n}: name, labels, project, sources, Helm release, values file, destination and automated sync unchanged", a == b)
+    expect(f"{n}: the only change is FailOnSharedResource=true added to the sync options", ao == bo + ["FailOnSharedResource=true"], (bo, ao))
+# Merging the GitOps PR, before any new pin: the ApplicationSet running before
+# TEAMBRAVO-81 (pre-81 pin, default matching) reads the merged tree. It must generate exactly
+# what it generates from the baseline, so the merge alone changes nothing.
+merged, m_dups = generate(OLD_DEV, FILES, match_default)
+expect("merging the GitOps changes alone: the running (pre-81) dev ApplicationSet generates the same Applications",
+       not m_dups and json.dumps(merged, sort_keys=True) == json.dumps(before, sort_keys=True), sorted(merged))
+expect("merging the GitOps changes alone: no prod Application exists until the new pin is bootstrapped",
+       not any(n.endswith("-prod") for n in merged))
+compat = sorted(f for f in os.listdir(os.path.join(W, "compat")) if f.endswith(".before.yaml"))
+expect(f"existing dev services rendered before and after: {len(compat)}", len(compat) >= 1 and len(compat) == len(before))
+for f in compat:
+    svc = f[:-len(".before.yaml")]
+    load_docs = lambda name: sorted((d for d in yaml.safe_load_all(open(os.path.join(W, "compat", name), encoding="utf-8")) if d), key=lambda d: (d["kind"], d["metadata"]["name"]))
+    after_name = svc + ".after.yaml"
+    ok = os.path.exists(os.path.join(W, "compat", after_name)) and load_docs(f) == load_docs(after_name)
+    expect(f"{svc}: rendered Deployment, Service and ServiceAccount identical (real helm template, baseline vs tested tree)", ok)
+
+print("== TEAMBRAVO-81: dev and prod configuration (real helm template)")
+img = lambda docs: sorted(c["image"] for d in docs if d["kind"] == "Deployment" for c in d["spec"]["template"]["spec"]["containers"])
+res = lambda docs: [c.get("resources") for d in docs if d["kind"] == "Deployment" for c in d["spec"]["template"]["spec"]["containers"]]
+expect("hello-web uses the same immutable image digest in dev and prod", img(hw_dev) == img(hw_prod) and all("@sha256:" in i for i in img(hw_prod)), (img(hw_dev), img(hw_prod)))
+expect("dev and prod are configured independently (prod has its own resources)", res(hw_dev) != res(hw_prod), (res(hw_dev), res(hw_prod)))
+label = lambda docs, k: {d["spec"]["template"]["metadata"]["labels"].get(k) for d in docs if d["kind"] == "Deployment"}
+expect("environment labels: dev in dev, prod in prod; team links in both",
+       label(hw_dev, "environment") == {"dev"} and label(hw_prod, "environment") == {"prod"} and label(hw_dev, "team") == label(hw_prod, "team") == {"links"})
+expect("prod resources carry no namespace of their own (Argo CD sets links-prod)", all("namespace" not in d["metadata"] for d in hw_prod))
+
+print("== TEAMBRAVO-81 simulation: FailOnSharedResource (v3.6.6 controller/sync.go and state.go)")
+# The controller raises SharedResourceWarning when a live object's tracking
+# annotation (argocd.argoproj.io/tracking-id, "<app>:<group>/<kind>:<ns>/<name>")
+# names another Application; with FailOnSharedResource=true the sync then fails.
+def tracked(docs, app):
+    out = []
+    for d in docs:
+        g = d["apiVersion"].rpartition("/")[0]
+        d = json.loads(json.dumps(d))
+        d["metadata"].setdefault("annotations", {})["argocd.argoproj.io/tracking-id"] = f"{app}:{g}/{d['kind']}:links-dev/{d['metadata']['name']}"
+        out.append(d)
+    return out
+
+
+def sync_allowed(app_name, sync_options, desired, live):
+    live_by = {(d["kind"], d["metadata"]["name"]): d for d in live}
+    for d in desired:
+        l = live_by.get((d["kind"], d["metadata"]["name"]))
+        owner = ((l or {}).get("metadata", {}).get("annotations") or {}).get("argocd.argoproj.io/tracking-id", "").split(":")[0]
+        if owner and owner != app_name and "FailOnSharedResource=true" in sync_options:
+            return False
+    return True
+
+
+live = tracked(hw_dev, "links-hello-web-dev")
+opts = DSET["spec"]["template"]["spec"]["syncPolicy"]["syncOptions"]
+expect("links-hello-web-dev may keep syncing its own resources", sync_allowed("links-hello-web-dev", opts, hw_dev, live))
+expect("another Application rendering the same names cannot sync over them", not sync_allowed("links-hello-web-service-dev", opts, hw_dev, live))
+expect("without FailOnSharedResource (pre-81) it could take them over", sync_allowed("links-hello-web-service-dev", ["CreateNamespace=false"], hw_dev, live))
+expect("limitation: an object no Application tracks yet is not detected", sync_allowed("links-hello-web-service-dev", opts, hw_dev, hw_dev))
+
 
 print(f"\n{sum(results)}/{len(results)} passed")
 sys.exit(0 if all(results) else 1)

@@ -104,9 +104,7 @@ ok "happy path exits 0" '[[ $(rc) == 0 ]]'
 ok "pinned commit, PR and approver reported" 'grep -q "pull request #3 by author-alice, approved by reviewer-carol" "$C/out"'
 ok "lock matched (9 manifests)" 'grep -q "9 admin manifest(s) match the approved list" "$C/out"'
 
-ok "origin of every admin manifest reported" '
-  [[ $(grep -c "platform/namespaces/.*: pull request #2" "$C/out") == 7 &&
-     $(grep -c "argocd/applicationsets/.*: pull request #3" "$C/out") == 2 ]]'
+ok "origin of every manifest reported (7 from #2, 2 from #3)" '[[ $(grep -c "platform/namespaces/.*: pull request #2" "$C/out") == 7 && $(grep -c "argocd/applicationsets/dev-services.yaml: pull request #3" "$C/out") == 1 && $(grep -c "argocd/applicationsets/prod-services.yaml: pull request #3" "$C/out") == 1 ]]'
 
 ok "monitoring commit and independent approval reported" '
   grep -q "pull request #14 by author-monitoring, approved by reviewer-monitoring" "$C/out"'
@@ -176,6 +174,26 @@ ok "credential check output (0 managed before, 3 after)" '
 ok "private key never printed" 'no_key_printed'
 ok "private key not in any command argument or the command log" 'key_only_in_cluster'
 ok "applied ApplicationSet carries revision annotation, no marker" '"$PYTHON" -c "import json,sys;o=json.load(open(sys.argv[1]))[\"items\"][0][\"metadata\"];a=o[\"annotations\"];sys.exit(not(a[\"platform.linkly.internal/gitops-revision\"]==sys.argv[2] and \"platform.linkly.internal/policy-check\" not in a))" "$(ls "$C"/applied/*applicationsets.json)" "$REV"'
+# TEAMBRAVO-81: both ApplicationSets, each with its environment's sync policy.
+sets_check() { "$PYTHON" - "$(ls "$C"/applied/*applicationsets.json)" "$1" <<'PY'
+import json, sys
+items = {o["metadata"]["name"]: o for o in json.load(open(sys.argv[1]))["items"]}
+sp = lambda n: items[n]["spec"]["template"]["spec"]["syncPolicy"]
+opts = ["CreateNamespace=false", "FailOnSharedResource=true"]
+checks = {
+    "names": sorted(items) == ["dev-services", "prod-services"],
+    "sync": sp("dev-services").get("automated") == {"enabled": True, "selfHeal": True, "prune": False}
+            and "automated" not in sp("prod-services")
+            and sp("dev-services")["syncOptions"] == opts and sp("prod-services")["syncOptions"] == opts,
+    "projects": [items[n]["spec"]["template"]["spec"]["project"] for n in ("dev-services", "prod-services")] == ["dev", "prod"],
+}
+sys.exit(not checks[sys.argv[2]])
+PY
+}
+ok "both ApplicationSets applied: dev-services and prod-services" 'sets_check names'
+ok "dev syncs automatically with self-heal, prod has no automatic sync, both FailOnSharedResource" 'sets_check sync'
+ok "fixed projects: dev-services uses dev, prod-services uses prod" 'sets_check projects'
+ok "Argo CD installed with the values file that turns on stricter Git file matching" 'grep -q "^helm upgrade --install argocd .* --values .*kubernetes/argocd/values.yaml" "$C/log" && grep -q "^    applicationsetcontroller.enable.new.git.file.globbing: true$" "$C/repo/kubernetes/argocd/values.yaml"'
 ok "record ConfigMap holds revision, PR, chart and golden-path commit" 'cm=$(stdin_n \$); grep -q "gitopsRevision: \"\\?$REV" "$cm" && grep -q "gitopsPullRequest: \"3\"" "$cm" && grep -q "chartVersion: 10.20.9" "$cm" && grep -q "goldenPathCommit: " "$cm"'
 ok "no delete calls" '! grep -q " delete " "$C/log"'
 ok "no stale warning on a fresh cluster" '! grep -q "warning:" "$C/out"'
@@ -331,6 +349,14 @@ nolast() { build; fx last-platform-namespaces-links.yaml.json 'd.clear()'; }
 pr_other_branch() { build; fx pulls-br.json 'd[0]["base"]["ref"] = "release"'; }
 pr_unmerged() { build; fx pulls-br.json 'd[0]["merged_at"] = None'; }
 prune() { sed -i 's/prune: false/prune: true/' "$C/fix/tree/argocd/applicationsets/dev-services.yaml"; }
+AS="fix/tree/argocd/applicationsets"
+pre81() { sed -i '/- FailOnSharedResource=true/d' "$C/$AS/dev-services.yaml"; }
+permissive() { sed -i -e '/- path: "services\/\(analytics\|accounts\|growth\|integrations\|mobile\)\//d' -e 's#services/links/\*/values-dev.yaml#services/*/*/values-dev.yaml#' "$C/$AS/dev-services.yaml"; }
+prodauto() { sed -i 's/^      syncPolicy:$/&\n        automated: {enabled: true, selfHeal: true, prune: false}/' "$C/$AS/prod-services.yaml"; }
+prodgone() { rm "$C/$AS/prod-services.yaml"; }
+prodasdev() { sed -i 's/^      project: prod$/      project: dev/' "$C/$AS/prod-services.yaml"; }
+prodreadsdev() { sed -i '/\$values/s/values-prod.yaml/values-dev.yaml/' "$C/$AS/prod-services.yaml"; }
+renamed() { sed -i 's/^  name: prod-services$/  name: prod-apps/' "$C/$AS/prod-services.yaml"; }
 scm() { cat >"$C/fix/tree/argocd/applicationsets/scm.yaml" <<'Y'
 apiVersion: argoproj.io/v1alpha1
 kind: ApplicationSet
@@ -418,6 +444,13 @@ fail_case "file not in the approved list" "not approved: argocd/applicationsets/
 fail_case "ApplicationSet with prune" "automatic pruning must stay disabled" prune
 fail_case "scmProvider ApplicationSet" "only the Git generator is allowed" scm
 fail_case "root Application smuggled in" "only ApplicationSets are allowed" rootapp
+fail_case "pre-81 dev ApplicationSet (no FailOnSharedResource)" "sync options must be exactly" pre81
+fail_case "dev generator reading every squad folder" "differs from the approved dev ApplicationSet" permissive
+fail_case "automatic prod sync" "automatic prod sync is not approved" prodauto
+fail_case "prod ApplicationSet missing" "are both required" prodgone
+fail_case "prod ApplicationSet with project dev" "template project must be the fixed name prod" prodasdev
+fail_case "prod ApplicationSet reading dev values" "differs from the approved prod ApplicationSet" prodreadsdev
+fail_case "ApplicationSet with another name" "only the ApplicationSets dev-services, prod-services are allowed" renamed
 fail_case "privileged namespace" "must be baseline or restricted" privileged
 fail_case "role grants secrets" "'secrets' in group '' is not allowed" secrets_rule
 fail_case "ClusterRoleBinding in namespaces" "only Namespaces, the squad-developer ClusterRole" crb
