@@ -1,0 +1,9 @@
+{
+  "team": "links",
+  "environments": [
+    "prod"
+  ],
+  "queue": true,
+  "bucket": false,
+  "request_issue": 101
+}

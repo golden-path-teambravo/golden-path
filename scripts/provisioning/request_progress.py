@@ -30,6 +30,9 @@ REFERENCE_PATTERNS = {
     "ecr_request_created":
         rf"{ORG_URL}/golden-path/(issues|pull)/[1-9][0-9]*",
 
+    "resource_request_created":
+        rf"{ORG_URL}/golden-path/pull/[1-9][0-9]*",
+
     "image_published":
         r"[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/"
         r"linkly/[a-z0-9-]+@sha256:[a-f0-9]{64}",
