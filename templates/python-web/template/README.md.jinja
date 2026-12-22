@@ -1,0 +1,29 @@
+# {{ service }}
+
+Python web service owned by the **{{ team }}** squad, created from the Golden Path Python template.
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /` | Returns `Hello from {{ service }}` |
+| `GET /healthz` | Health check for Kubernetes probes; returns `ok` |
+
+Any other path returns `404`.
+
+The app listens on port {{ port }}. Override it with `PORT` (1024-65535); an invalid value stops the app with a clear error.
+
+The app uses only the Python standard library, so there is nothing to install. It is built on `http.server`, which is a minimal starter for this exercise, not a general-purpose production web server. Replace it with a production framework and server before handling real traffic.
+
+## Run locally
+
+```bash
+python3 -m unittest discover -v
+docker build -t {{ service }} .
+docker run --rm -p 127.0.0.1:{{ port }}:{{ port }} {{ service }}
+curl localhost:{{ port }}/healthz
+```
+
+The container runs as a non-root user and stops cleanly on `SIGTERM` or `SIGINT` (Ctrl+C).
+
+## CI
+
+`.github/workflows/ci.yml` calls the shared Golden Path build workflow: tests, image build, critical vulnerability scan and SBOM.

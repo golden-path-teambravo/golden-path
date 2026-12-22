@@ -1,0 +1,32 @@
+# Copier template: Python web service for the Linkly Golden Path.
+# Generate: copier copy templates/python-web <destination> --data service=<name> --data team=<squad>
+
+_subdirectory: template
+
+service:
+  type: str
+  help: Service name (lowercase letters, numbers and hyphens, 3-40 characters)
+  validator: >-
+    {% if not (service | regex_search('^[a-z](?:[a-z0-9]|-(?=[a-z0-9])){2,39}$')) %}
+    Use 3-40 lowercase letters, numbers and single hyphens, starting with a letter.
+    {% endif %}
+
+team:
+  type: str
+  help: Owning squad
+  choices:
+    - accounts
+    - analytics
+    - growth
+    - integrations
+    - links
+    - mobile
+
+port:
+  type: int
+  help: Port the app listens on (1024-65535)
+  default: 8080
+  validator: >-
+    {% if port < 1024 or port > 65535 %}
+    Use a port from 1024 to 65535.
+    {% endif %}

@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  # Tests, build and scan on every pull request and on main. Its check name,
+  # "build / Test and Build", is the one service repository governance requires.
+  build:
+    uses: golden-path-teambravo/golden-path/.github/workflows/reusable-build.yml@workflows-v0.1.0
+    with:
+      test_command: python3 -m unittest discover -v
+      dockerfile_path: Dockerfile
+
+  # On main only: build, scan and publish the image to this service's own ECR
+  # repository. AWS trusts only this repository's ecr-<service> environment.
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      id-token: write
+    uses: golden-path-teambravo/golden-path/.github/workflows/reusable-publish.yml@workflows-v0.2.0
+    with:
+      service_name: ${{ github.event.repository.name }}
+      test_command: python3 -m unittest discover -v
+      dockerfile_path: Dockerfile

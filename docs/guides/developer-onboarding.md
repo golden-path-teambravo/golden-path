@@ -129,7 +129,8 @@ environment. Names follow this pattern:
 
 These parts are still being finished. The status comment shows how far your request got.
 
-- **Python:** only the Go templates are live. A Python request stops with a clear message.
+- **Python:** web services use the Python template. There is no Python worker
+  template yet, so a Python worker request stops with a clear message.
 - **Images:** a newly generated repository's CI builds and scans the image,
   but does not publish it or update GitOps yet. This is being finished in
   [TEAMBRAVO-108](https://pilot-program.coderco.io/production-simulation/browse/TEAMBRAVO-108/).
