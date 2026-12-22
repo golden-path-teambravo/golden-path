@@ -57,6 +57,7 @@ jobs:
     outputs:
       service: ${{ steps.request.outputs.service }}
       team: ${{ steps.request.outputs.team }}
+      github_repository: ${{ steps.repo.outputs.github_repository }}
 
     steps:
       - name: Checkout repository
@@ -256,6 +257,10 @@ jobs:
             exit 1
           fi
 
+          # Record the repository's immutable ID so only it can publish this service's images.
+          repository=$(gh api "repos/$ORG/$SERVICE" --jq '"\(.owner.login)@\(.owner.id)/\(.name)@\(.id)"')
+          echo "github_repository=$repository" >> "$GITHUB_OUTPUT"
+
           # shellcheck disable=SC1091
           source scripts/provisioning/retry_http.sh
           status=$(retry_http_get -sS -o "$RUNNER_TEMP/main-branch.json" -w '%{http_code}' \
@@ -453,6 +458,7 @@ jobs:
     env:
       SERVICE: ${{ needs.create.outputs.service }}
       TEAM: ${{ needs.create.outputs.team }}
+      REPOSITORY: ${{ needs.create.outputs.github_repository }}
     steps:
       - name: Checkout Platform Automation
         id: ecr-checkout
@@ -478,7 +484,7 @@ jobs:
       - name: Propose ECR Request
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash scripts/provisioning/propose_ecr_request.sh "$ISSUE" "$SERVICE" "$TEAM"
+        run: bash scripts/provisioning/propose_ecr_request.sh "$ISSUE" "$SERVICE" "$TEAM" "$REPOSITORY"
 
       - name: Report ECR Result
         continue-on-error: true

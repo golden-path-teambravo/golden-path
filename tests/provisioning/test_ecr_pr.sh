@@ -92,7 +92,8 @@ run_once() {
   rm -rf "$GITHUB_WORKSPACE/ecr-platform"
   git clone --quiet "$TEST_DIR/remote.git" "$GITHUB_WORKSPACE/ecr-platform" || return $?
   git -C "$GITHUB_WORKSPACE/ecr-platform" config commit.gpgsign false || return $?
-  bash "$ROOT/scripts/provisioning/propose_ecr_request.sh" 70 "$SERVICE" links
+  bash "$ROOT/scripts/provisioning/propose_ecr_request.sh" 70 "$SERVICE" links \
+    "golden-path-teambravo@363236741/$SERVICE@1000"
 }
 
 check_progress() {
@@ -115,7 +116,8 @@ SECOND_SHA=$(git -C "$TEST_DIR/remote.git" rev-parse "refs/heads/$BRANCH")
 [[ "$FIRST_SHA" == "$SECOND_SHA" ]]
 [[ "$(git -C "$TEST_DIR/remote.git" diff --name-only main "$BRANCH")" == "$TARGET" ]]
 git -C "$TEST_DIR/remote.git" show "$BRANCH:$TARGET" |
-  jq -e '.team=="links" and .cost_centre=="links" and .force_delete==false and .request_issue==70' >/dev/null
+  jq -e '.team=="links" and .cost_centre=="links" and .force_delete==false and .request_issue==70 and
+    .github_repository=="golden-path-teambravo@363236741/ticket70-ecr-test@1000"' >/dev/null
 echo "PASS: Two runs reused one ECR branch, PR and saved reference."
 
 # A merged PR must still be reused, even after its branch is removed.
