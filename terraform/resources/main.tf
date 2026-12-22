@@ -24,6 +24,20 @@ module "access_test_queue" {
   }
 }
 
+# S3 bucket for private endpoint access verification
+module "access_test_bucket" {
+  source = "../modules/bucket"
+
+  name = "${local.project_name}-access-test-dev-${data.aws_caller_identity.current.account_id}"
+
+  tags = {
+    team        = "links"
+    service     = "access-test"
+    environment = "dev"
+    cost-centre = "links"
+  }
+}
+
 module "access_test_access" {
   source   = "../modules/service-access"
   for_each = toset(["dev", "prod"])
@@ -36,6 +50,8 @@ module "access_test_access" {
   cluster_name    = local.cluster_name
   boundary_arn    = local.service_boundary_arn
   queue_arns      = [module.access_test_queue[each.key].queue_arn]
+
+  bucket_arns = each.key == "dev" ? [module.access_test_bucket.bucket_arn] : []
 
   tags = {
     team        = "links"
