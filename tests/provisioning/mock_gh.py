@@ -4,6 +4,10 @@
 Pull requests and issue comments live in JSON files under $MOCK_STATE; the
 repository is the local bare repository $MOCK_REMOTE. No network is used.
 
+Tokens: progress calls (issue comments) must use the workflow token and every
+other call the platform App token, as in propose_ecr_request.sh (#80). Each
+call's token label, never its value, is appended to $MOCK_STATE/tokens.log.
+
 Test controls (environment variables):
   MOCK_RACE_ON_LIST   script run once, after `gh pr list` has printed its result
   MOCK_RACE_ON_VIEW   script run once, before `gh pr view` prints its result
@@ -12,6 +16,7 @@ Test controls (environment variables):
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -20,6 +25,17 @@ STATE = Path(os.environ["MOCK_STATE"])
 REMOTE = os.environ["MOCK_REMOTE"]
 REPO = "golden-path-teambravo/golden-path"
 BOT = "github-actions[bot]"
+
+# Stand-ins for the two real tokens. Only their labels are ever logged.
+TOKENS = {
+    "mock-workflow-token-not-real": "workflow",
+    "mock-app-token-not-real": "app",
+}
+PROGRESS_ENDPOINT = re.compile(
+    rf"repos/{re.escape(REPO)}/issues/("
+    r"[1-9][0-9]*/comments(\?per_page=100&page=[1-9][0-9]*)?"
+    r"|comments/[1-9][0-9]*)"
+)
 
 
 def load(name, default):
@@ -49,6 +65,8 @@ def race(variable):
         flag.write_text("done")
         env = {k: v for k, v in os.environ.items() if not k.startswith("MOCK_RACE_")}
         env.pop("MOCK_CREATE_TIMEOUT", None)
+        # A concurrent run is a separate job, starting with its own workflow token.
+        env["GH_TOKEN"] = "mock-workflow-token-not-real"
         subprocess.run(["bash", script], env=env, check=True,
                        stdout=sys.stderr)
 
@@ -144,8 +162,20 @@ def main():
     args = sys.argv[1:]
     with (STATE / "calls.log").open("a") as log:
         log.write(" ".join(args[:2]) + "\n")
-    if os.environ.get("GH_TOKEN") != "mock-token-not-real":
-        sys.exit("mock gh: unexpected token")
+    # As in propose_ecr_request.sh (#80): progress reads and writes (issue
+    # comments) use the workflow token; Git setup and pull requests use the
+    # platform App token. Any other API call is not expected from this script.
+    if args[:2] == ["api", "--method"]:
+        if not PROGRESS_ENDPOINT.fullmatch(args[3]):
+            sys.exit(f"mock gh: unexpected API endpoint {args[3]}")
+        expected, operation = "workflow", f"api {args[2]}"
+    else:
+        expected, operation = "app", " ".join(args[:2])
+    label = TOKENS.get(os.environ.get("GH_TOKEN", ""), "unknown")
+    with (STATE / "tokens.log").open("a") as log:
+        log.write(f"{label} {operation}\n")
+    if label != expected:
+        sys.exit(f"mock gh: {operation} needs the {expected} token, got the {label} token")
     command = " ".join(args[:2])
     if command == "auth setup-git":
         return

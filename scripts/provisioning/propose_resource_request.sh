@@ -9,9 +9,11 @@
 # Usage: propose_resource_request.sh ISSUE CONFIG_FILE
 #
 # CONFIG_FILE is the normalised configuration printed by service_request.py.
-# GH_TOKEN must be a GitHub App installation token for golden-path, so the
-# pull request triggers the Terraform plan. $GITHUB_WORKSPACE/resource-platform
-# must be a checkout of golden-path.
+# PR_TOKEN must be the linkly-platform-requests App's installation token for
+# golden-path: Git and pull request operations use it, so the pull request
+# triggers the Terraform plan. GH_TOKEN must be the workflow token: progress is
+# written with it, because request_progress.py trusts only github-actions[bot].
+# $GITHUB_WORKSPACE/resource-platform must be a checkout of golden-path.
 
 set -euo pipefail
 
@@ -28,7 +30,8 @@ if [[ ! "$ISSUE" =~ ^[1-9][0-9]{0,9}$ ]]; then
   exit 1
 fi
 
-: "${GH_TOKEN:?GH_TOKEN must hold the GitHub App installation token}"
+PROGRESS_TOKEN="${GH_TOKEN:?GH_TOKEN must hold the workflow token}"
+export GH_TOKEN="${PR_TOKEN:?PR_TOKEN must hold the platform App installation token}"
 
 ROOT="${GITHUB_WORKSPACE:?}"
 WORKTREE="$ROOT/resource-platform"
@@ -48,7 +51,7 @@ generate() {
 progress() {
   (
     cd "$ROOT"
-    python3 -m scripts.provisioning.request_progress "$@"
+    GH_TOKEN="$PROGRESS_TOKEN" python3 -m scripts.provisioning.request_progress "$@"
   )
 }
 

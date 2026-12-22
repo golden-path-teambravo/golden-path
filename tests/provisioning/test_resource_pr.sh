@@ -13,7 +13,8 @@ SCRIPT="$ROOT/scripts/provisioning/propose_resource_request.sh"
 TEST_DIR=$(mktemp -d)
 trap 'rm -rf -- "$TEST_DIR"' EXIT
 
-export GH_TOKEN="mock-token-not-real"
+export GH_TOKEN="mock-workflow-token-not-real"
+export PR_TOKEN="mock-app-token-not-real"
 export MOCK_STATE="$TEST_DIR/state"
 export MOCK_REMOTE="$TEST_DIR/remote.git"
 export RUNNER_TEMP="$TEST_DIR/runner"
@@ -26,6 +27,27 @@ BRANCH="feat/resource-request-orders"
 
 mkdir -p "$TEST_DIR/bin" "$RUNNER_TEMP"
 install -m 0755 "$ROOT/tests/provisioning/mock_gh.py" "$TEST_DIR/bin/gh"
+# Git network operations authenticate through the credential helper that
+# `gh auth setup-git` installs, with whatever GH_TOKEN is set when Git runs.
+# This shim records that token's label (never its value) for each one.
+REAL_GIT=$(command -v git)
+cat > "$TEST_DIR/bin/git" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  case "\$arg" in
+    push|fetch|ls-remote)
+      case "\${GH_TOKEN:-}" in
+        mock-app-token-not-real) label=app ;;
+        mock-workflow-token-not-real) label=workflow ;;
+        *) label=unknown ;;
+      esac
+      if [[ -d "\${MOCK_STATE:-}" ]]; then echo "\$label \$arg" >> "\$MOCK_STATE/git-tokens.log"; fi
+      break ;;
+  esac
+done
+exec "$REAL_GIT" "\$@"
+EOF
+chmod 0755 "$TEST_DIR/bin/git"
 export PATH="$TEST_DIR/bin:$PATH"
 
 git config --file "$GIT_CONFIG_GLOBAL" user.name "Test Seeder"
@@ -142,6 +164,8 @@ runs() {
   # runs EXPECTED_STATUS NAME ISSUE CONFIG: run and compare the exit status.
   local expected=$1 status=0
   shift
+  # Token logs cover only this run (and any concurrent run it triggers).
+  rm -f -- "$MOCK_STATE/tokens.log" "$MOCK_STATE/git-tokens.log"
   propose "$@" > "$TEST_DIR/last.log" 2>&1 || status=$?
   if [[ $expected == ok && $status -eq 0 ]] || [[ $expected == fails && $status -ne 0 ]]; then
     return 0
@@ -167,6 +191,32 @@ log_has() {
   return 1
 }
 no_gh_calls() { [[ ! -s "$MOCK_STATE/calls.log" ]]; }
+
+# Token checks for the last run. tokens.log has "<label> <operation>" per gh
+# call, git-tokens.log "<label> <push|fetch|ls-remote>" per Git network call.
+tokens_split() {
+  # Every progress call used the workflow token, every other call the App token,
+  # and the run did both.
+  local log="$MOCK_STATE/tokens.log"
+  [[ -s "$log" ]] || { echo "    no gh calls logged" >&2; return 1; }
+  if grep -vE '^(workflow api (GET|POST|PATCH)|app (auth setup-git|pr list|pr view|pr create))$' "$log" >&2; then
+    echo "    gh calls above used the wrong token or an unexpected operation" >&2; return 1
+  fi
+  grep -q '^workflow api ' "$log" && grep -q '^app ' "$log"
+}
+git_uses_app_token() {
+  local log="$MOCK_STATE/git-tokens.log"
+  [[ -s "$log" ]] || { echo "    no Git network calls logged" >&2; return 1; }
+  if grep -v '^app ' "$log" >&2; then
+    echo "    Git calls above did not use the App token" >&2; return 1
+  fi
+}
+token_log_has() { grep -qx -- "$2" "$MOCK_STATE/$1"; }
+token_log_lacks() { ! grep -qx -- "$2" "$MOCK_STATE/$1"; }
+no_token_values() {
+  # no_token_values FILE...: neither token appears in these files.
+  ! grep -q -E 'mock-(app|workflow)-token-not-real' "$@"
+}
 branch_files() { git --git-dir "$MOCK_REMOTE" diff --name-only "refs/heads/main...refs/heads/$1"; }
 
 write_race() {
@@ -210,8 +260,31 @@ expect "invalid requests make no GitHub call" no_gh_calls
 
 reset
 expect "invalid issue number is rejected" runs fails a 0abc orders-101
-expect "missing token is rejected" bash -c "GH_TOKEN= GITHUB_WORKSPACE='$TEST_DIR/ws' bash '$SCRIPT' 101 '$TEST_DIR/configs/orders-101.json' >/dev/null 2>&1; [[ \$? -ne 0 ]]"
 expect "invalid arguments make no GitHub call" no_gh_calls
+
+# A missing token stops the run at the start, from a complete workspace,
+# before any GitHub or Git network call.
+without() { ( unset "$1"; shift; "$@" ); }
+no_git_network() { [[ ! -s "$MOCK_STATE/git-tokens.log" ]]; }
+for case in "with_env GH_TOKEN=:empty workflow:GH_TOKEN must hold the workflow token" \
+            "without GH_TOKEN:unset workflow:GH_TOKEN must hold the workflow token" \
+            "with_env PR_TOKEN=:empty App:PR_TOKEN must hold the platform App installation token" \
+            "without PR_TOKEN:unset App:PR_TOKEN must hold the platform App installation token"; do
+  IFS=: read -r how what message <<< "$case"
+  reset
+  # shellcheck disable=SC2086 # $how is a helper name and its argument
+  expect "$what token is rejected" $how runs fails a 101 orders-101
+  expect "$what token: refusal names the token" log_has "$message"
+  expect "$what token: no GitHub call" no_gh_calls
+  expect "$what token: no Git network call" no_git_network
+  expect "$what token: no branch or PR" bash -c "[[ -z \$(git --git-dir '$MOCK_REMOTE' rev-parse --verify -q 'refs/heads/$BRANCH') ]] && [[ ! -e '$MOCK_STATE/prs.json' ]]"
+done
+
+reset
+expect "swapped tokens are refused" with_env GH_TOKEN=mock-app-token-not-real with_env PR_TOKEN=mock-workflow-token-not-real runs fails a 101 orders-101
+expect "swapped tokens: the mock names the wrong token" log_has "needs the app token, got the workflow token"
+expect "swapped tokens: no PR and nothing recorded" bash -c "[[ \$(jq length '$MOCK_STATE/prs.json' 2>/dev/null || echo 0) == 0 ]] && [[ ! -s '$MOCK_STATE/comments.json' ]]"
+expect "swapped tokens: no token value printed" no_token_values "$TEST_DIR/last.log"
 
 echo "# first creation and repeats"
 
@@ -224,7 +297,13 @@ expect "manifest content is exact" test "$(git --git-dir "$MOCK_REMOTE" show "re
 expect "commit message has no trailers" test "$(git --git-dir "$MOCK_REMOTE" log -1 --format=%B "refs/heads/$BRANCH")" = "feat(resources): request AWS resources for orders"
 expect "commit uses the automation identity" test "$(git --git-dir "$MOCK_REMOTE" log -1 --format='%an <%ae>' "refs/heads/$BRANCH")" = "Linkly Resource Automation <linkly-resources@users.noreply.github.com>"
 expect "PR body names the request and the EKS window" bash -c "jq -e '.[0].body | contains(\"Service request: golden-path-teambravo/golden-path#101.\") and contains(\"EKS is running\")' '$MOCK_STATE/prs.json' >/dev/null"
-expect "token is never printed" bash -c "! grep -q mock-token-not-real '$TEST_DIR/last.log'"
+expect "tokens are never printed" no_token_values "$TEST_DIR/last.log" "$MOCK_STATE/tokens.log" "$MOCK_STATE/git-tokens.log"
+expect "new request: progress uses the workflow token, PRs the App token" tokens_split
+expect "new request: PR created with the App token" token_log_has tokens.log "app pr create"
+expect "new request: progress read with the workflow token" token_log_has tokens.log "workflow api GET"
+expect "new request: progress written with the workflow token" token_log_has tokens.log "workflow api POST"
+expect "new request: Git fetch and push use the App token" git_uses_app_token
+expect "new request: branch pushed with the App token" token_log_has git-tokens.log "app push"
 first_sha=$(remote_sha "$BRANCH")
 : > "$MOCK_STATE/calls.log"
 expect "repeated run succeeds" runs ok b 101 orders-101
@@ -232,6 +311,8 @@ expect "repeated run creates no second PR" test "$(pr_count)" = 1
 expect "repeated run does not call pr create" bash -c "! grep -q 'pr create' '$MOCK_STATE/calls.log'"
 expect "repeated run leaves the branch unchanged" test "$(remote_sha "$BRANCH")" = "$first_sha"
 expect "repeated run keeps the recorded PR" test "$(recorded 101)" = "$REPO_URL/pull/1"
+expect "repeated run: tokens split as required" tokens_split
+expect "repeated run: Git uses the App token" git_uses_app_token
 
 echo "# open PR reuse after main moves"
 
@@ -244,6 +325,9 @@ expect "open PR is reused after main moves" runs ok c 101 orders-101
 expect "reuse still has one PR" test "$(pr_count)" = 1
 expect "branch was updated by fast-forward from the earlier commit" git --git-dir "$MOCK_REMOTE" merge-base --is-ancestor "$first_sha" "$(remote_sha "$BRANCH")"
 expect "branch still changes only the manifest" test "$(branch_files "$BRANCH")" = "$TARGET"
+expect "open PR reuse: tokens split as required" tokens_split
+expect "open PR reuse: branch update pushed with the App token" token_log_has git-tokens.log "app push"
+expect "open PR reuse: Git uses only the App token" git_uses_app_token
 
 echo "# merged and closed PRs"
 
@@ -254,6 +338,10 @@ merge_pr 1
 expect "matching merged PR is reused" runs ok b 101 orders-101
 expect "merged PR is recorded" test "$(recorded 101)" = "$REPO_URL/pull/1"
 expect "no new PR after merge" test "$(pr_count)" = 1
+expect "merged PR recovery: tokens split as required" tokens_split
+expect "merged PR recovery: missing progress written with the workflow token" token_log_has tokens.log "workflow api POST"
+expect "merged PR recovery: no PR created" token_log_lacks tokens.log "app pr create"
+expect "merged PR recovery: Git uses the App token" git_uses_app_token
 
 reset
 expect "setup: PR created" runs ok a 101 orders-101
@@ -328,6 +416,9 @@ expect "concurrent request for the same service: the other request owns the PR" 
 expect "concurrent request for the same service: one PR only" test "$(pr_count)" = 1
 expect "concurrent request for the same service: loser records nothing" test -z "$(recorded 101)"
 expect "concurrent request for the same service: winner is recorded" test "$(recorded 202)" = "$REPO_URL/pull/1"
+expect "concurrent runs: every call used the right token" tokens_split
+expect "concurrent runs: Git uses the App token" git_uses_app_token
+expect "concurrent runs: no token value printed" no_token_values "$TEST_DIR/last.log" "$TEST_DIR/race.log"
 expect "concurrent request for the same service: winner's manifest kept" test "$(git --git-dir "$MOCK_REMOTE" show "refs/heads/$BRANCH:$TARGET" | jq .request_issue)" = 202
 
 reset
@@ -399,6 +490,12 @@ expect "timeout: nothing recorded" test -z "$(recorded 101)"
 expect "rerun after timeout reuses the PR" runs ok b 101 orders-101
 expect "rerun after timeout: still one PR" test "$(pr_count)" = 1
 expect "rerun after timeout: recorded" test "$(recorded 101)" = "$REPO_URL/pull/1"
+expect "existing PR recovery after timeout: tokens split as required" tokens_split
+expect "existing PR recovery after timeout: PR verified with the App token" token_log_has tokens.log "app pr view"
+expect "existing PR recovery after timeout: progress written with the workflow token" token_log_has tokens.log "workflow api POST"
+expect "existing PR recovery after timeout: no second PR create" token_log_lacks tokens.log "app pr create"
+expect "existing PR recovery after timeout: Git uses the App token" git_uses_app_token
+expect "existing PR recovery after timeout: no token value printed" no_token_values "$TEST_DIR/last.log"
 
 reset
 (

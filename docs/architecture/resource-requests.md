@@ -19,12 +19,13 @@ automatically.
    once the approval check passes.
 
 Steps 2 and 3 exist as standalone scripts. They are not yet called from the
-request workflow (PR B). PR B reuses the `linkly-platform-requests` GitHub App
-(`PLATFORM_PR_APP_ID`) the way `propose_ecr_request.sh` does: the App token
-only opens the pull request, so that Terraform CI runs on it, and progress is
-recorded with the workflow token, the only author `request_progress.py`
-trusts. PR B is not enabled until the gap described under "Independent
-approval" is closed.
+request workflow (PR B). `propose_resource_request.sh` uses two tokens, as
+`propose_ecr_request.sh` does (#80): `PR_TOKEN`, the `linkly-platform-requests`
+App token (`PLATFORM_PR_APP_ID`), for Git and pull request operations, so
+Terraform CI runs on the pull request; and `GH_TOKEN`, the workflow token, for
+every progress read and write, because `request_progress.py` trusts only
+`github-actions[bot]`. It stops if either is missing. PR B is not enabled until
+the gap described under "Independent approval" is closed.
 
 ## Manifests and Terraform
 
