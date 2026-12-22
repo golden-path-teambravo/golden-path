@@ -300,6 +300,7 @@ data "aws_iam_policy_document" "foundation_boundary" {
 
     resources = [
       aws_iam_role.worker.arn,
+      aws_iam_role.sqs_monitoring.arn,
       aws_iam_role.load_balancer_controller.arn
     ]
 
@@ -390,6 +391,7 @@ data "aws_iam_policy_document" "foundation_boundary" {
       aws_iam_role.eks_node.arn,
       aws_iam_role.vpc_cni.arn,
       aws_iam_role.worker.arn,
+      aws_iam_role.sqs_monitoring.arn,
       aws_iam_role.load_balancer_controller.arn
     ]
   }
