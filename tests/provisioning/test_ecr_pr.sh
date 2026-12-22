@@ -13,7 +13,8 @@ export MOCK_PROGRESS="$TEST_DIR/progress.json"
 export MOCK_PROGRESS_WRITES="$TEST_DIR/progress-writes"
 export MOCK_PROGRESS_ENDPOINT="repos/golden-path-teambravo/golden-path/issues/70/comments"
 export EXPECTED_PR_URL="https://github.com/golden-path-teambravo/golden-path/pull/123"
-export GH_TOKEN="offline-test-token"
+export GH_TOKEN="workflow-token"
+export PR_TOKEN="platform-app-token"
 
 mkdir -p "$GITHUB_WORKSPACE" "$RUNNER_TEMP" "$TEST_DIR/bin" \
   "$TEST_DIR/seed/terraform/foundation/ecr-services"
@@ -22,6 +23,16 @@ ln -s "$ROOT/scripts" "$GITHUB_WORKSPACE/scripts"
 cat > "$TEST_DIR/bin/gh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+# Git and PR operations must use the App token; progress must use the workflow token.
+case "$1" in
+  auth|pr) expected="platform-app-token" ;;
+  api) expected="workflow-token" ;;
+  *) expected="" ;;
+esac
+if [[ "$GH_TOKEN" != "$expected" ]]; then
+  echo "gh $1 used the wrong token" >&2
+  exit 1
+fi
 case "$1 $2" in
   "auth setup-git") ;;
   "pr list")

@@ -14,6 +14,11 @@ TEAM=$3
 # The service repository allowed to publish, as owner@owner_id/repository@repository_id.
 REPOSITORY=$4
 
+# The PR is opened with the platform GitHub App's token (PR_TOKEN), so Terraform CI runs
+# on it. Progress is still written with the workflow token, the only author request_progress trusts.
+PROGRESS_TOKEN="${GH_TOKEN:?}"
+export GH_TOKEN="${PR_TOKEN:?}"
+
 ROOT="${GITHUB_WORKSPACE:?}"
 WORKTREE="$ROOT/ecr-platform"
 REPO="golden-path-teambravo/golden-path"
@@ -32,7 +37,7 @@ generate() {
 progress() {
   (
     cd "$ROOT"
-    python3 -m scripts.provisioning.request_progress "$@"
+    GH_TOKEN="$PROGRESS_TOKEN" python3 -m scripts.provisioning.request_progress "$@"
   )
 }
 
