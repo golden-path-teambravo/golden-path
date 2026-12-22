@@ -50,23 +50,22 @@ AWS side (Terraform):
    The script refuses to run if `kubernetes/platform/` or the script has uncommitted changes. It downloads both charts and checks their SHA-256 before contacting AWS. It then checks the account, that the cluster is `ACTIVE` and that the controller's Pod Identity association exists, and installs into a private kubeconfig. It installs in order: namespaces, the controller, then Traefik. Finally it waits for the NLB address. It deletes nothing and can be run again.
 4. **Argo CD bootstrap** (`scripts/bootstrap-argocd.sh`), so services with an Ingress are synced after Traefik exists.
 
-## Testing without a domain
+## Testing before DNS records exist
 
-Until the project domain exists, test hostnames use the reserved `.test` top-level domain (RFC 6761). It never resolves on the public internet, so the test does not depend on DNS or a registrar:
+The project domain `project-hub.click` is delegated to the platform's Route 53 zone (TEAMBRAVO-84). Hostnames follow `service.squad.dev.domain` (dev) and `service.squad.domain` (prod). The linked GitOps change enables the hello-web dev Ingress with `hello-web.links.dev.project-hub.click`.
+
+No record is created for it yet, so the first test sends the Host header straight to the NLB:
 
 ```bash
 NLB=$(kubectl -n traefik get service traefik -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
-curl -sS -H 'Host: hello-web.links.dev.linkly.test' "http://${NLB}/"
+curl -sS -H 'Host: hello-web.links.dev.project-hub.click' "http://${NLB}/"
 ```
 
-The linked GitOps change enables the hello-web dev Ingress with `hello-web.links.dev.linkly.test`. **This hostname is temporary acceptance-test configuration.** It must be replaced when the real domain is available:
+Records:
 
-1. The Route 53 zone exists and is delegated (TEAMBRAVO-84).
-2. A GitOps PR changes the host to `hello-web.links.dev.<domain>` (dev: `service.squad.dev.domain`; prod: `service.squad.domain`).
-3. ExternalDNS (TEAMBRAVO-85) creates the record, once the hostname-ownership policy is enforced.
-4. cert-manager (TEAMBRAVO-86) adds TLS.
-
-No `.test` hostname may stay in a values file after step 2.
+1. ExternalDNS (TEAMBRAVO-85) creates them, once the hostname-ownership policy is enforced.
+2. Until then, a platform administrator may add one alias record by hand for an agreed test, with approval. It must be deleted before ExternalDNS is enabled: ExternalDNS does not take over a record without its ownership TXT record.
+3. cert-manager (TEAMBRAVO-86) adds TLS.
 
 Until TEAMBRAVO-86, port 443 reaches Traefik's `websecure` entry point, which serves Traefik's built-in self-signed certificate. There is no HTTP-to-HTTPS redirect, so that HTTP-01 challenges on port 80 keep working.
 

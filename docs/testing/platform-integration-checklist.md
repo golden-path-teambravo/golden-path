@@ -26,7 +26,7 @@ Each phase needs its own approval to run. Phases D and E also need the project d
 - [ ] **Exactly one** load balancer exists in the platform VPC: an internet-facing NLB with listeners 80 and 443 only, tagged `elbv2.k8s.aws/cluster=linkly-eks` and with the four mandatory tags.
 - [ ] Both target groups use IP targets; every Traefik pod is `healthy` (health check HTTP `/ping` on port 8080).
 - [ ] Port 8080 and 9100 are not reachable through the NLB.
-- [ ] `curl -H 'Host: hello-web.links.dev.linkly.test' http://<NLB>/` returns HTTP 200 from hello-web (GitOps hello-web Ingress change merged and synced by Argo CD).
+- [ ] `curl -H 'Host: hello-web.links.dev.project-hub.click' http://<NLB>/` returns HTTP 200 from hello-web (GitOps hello-web Ingress change merged and synced by Argo CD).
 - [ ] An unknown Host header returns 404 from Traefik.
 - [ ] The Traefik dashboard is not reachable (`/dashboard/` returns 404).
 - [ ] **TEAMBRAVO-46 applied:** a `LoadBalancer` Service and a `NodePort` Service are rejected in a squad namespace (server-side dry run). *Until this passes, squads must not get cluster access.*
@@ -40,7 +40,7 @@ Each phase needs its own approval to run. Phases D and E also need the project d
 - [ ] Only then: ExternalDNS enabled with the zone ID filter and domain filter. It creates an A/alias record and a TXT ownership record for `hello-web.links.dev.<domain>`.
 - [ ] Policy simulator: ExternalDNS can change records only in the project zone; changes to any other zone are denied.
 - [ ] Removing the Ingress removes the record (policy `sync`), and a record without the owner TXT is left untouched.
-- [ ] The `.test` hostname is replaced in GitOps by the real hostname; no `.test` host remains in any values file.
+- [ ] No `.test` host remains in any values file, and any record added by hand for testing was deleted before ExternalDNS was enabled.
 
 ## E. Certificates (TEAMBRAVO-86). Needs the domain and the ACME email.
 

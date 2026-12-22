@@ -117,7 +117,7 @@ The squad request ceilings add up to about 4.5 vCPU. With the platform tools tha
 
 - Developers can't create Ingresses by hand. Ingresses come from the shared Helm chart through GitOps PRs, where reviewers check the hostname.
 - Ingresses use the IngressClass `traefik` (not the default class). Traefik also serves Ingresses with no class, so reviewers reject those.
-- Until the domain exists, test hosts use the reserved `.test` domain (for example `hello-web.links.dev.linkly.test`), reached with a `Host` header. They are replaced by real hostnames once the domain is delegated.
+- Hosts are under the project domain `project-hub.click` (for example `hello-web.links.dev.project-hub.click`). Until a DNS record exists, they are tested with a `Host` header against the shared NLB.
 - **Proposed:** a ValidatingAdmissionPolicy (built into Kubernetes) automatically rejects any Ingress in a squad namespace whose host isn't under that squad's approved domain. This needs the project domain decided first and gets its own ticket.
 
 ### 6. Settings and secrets
