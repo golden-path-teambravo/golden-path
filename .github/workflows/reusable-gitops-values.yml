@@ -287,3 +287,11 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m scripts.provisioning.request_progress record "$ISSUE_NUMBER" gitops_pr_created "$PR_URL"
+
+      - name: Report GitOps Result
+        if: always() && !cancelled() && github.repository == 'golden-path-teambravo/golden-path'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARGOCD_DASHBOARD_URL: ${{ vars.ARGOCD_DASHBOARD_URL }}
+          STATUS_OUTCOME: ${{ job.status }}
+        run: python3 -m scripts.provisioning.request_status "$ISSUE_NUMBER" gitops "$STATUS_OUTCOME" gitops

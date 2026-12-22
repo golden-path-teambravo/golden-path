@@ -84,6 +84,13 @@ jobs:
           [[ "$status" == 200 ]]
           python3 -m scripts.provisioning.request_retry
 
+      - name: Report Setup Started
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARGOCD_DASHBOARD_URL: ${{ vars.ARGOCD_DASHBOARD_URL }}
+        run: python3 -m scripts.provisioning.request_status "$ISSUE" setup in_progress setup
+
       # Validate the current request again; the saved validated hash cannot change.
       - name: Validate Request
         id: request
@@ -122,6 +129,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Record Validated Request
+        id: record-request
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -141,6 +149,7 @@ jobs:
           owner: ${{ env.ORG }}
 
       - name: Create Repository
+        id: create-repository
         env:
           TOKEN: ${{ steps.create-token.outputs.token }}
           PROGRESS_TOKEN: ${{ github.token }}
@@ -278,16 +287,7 @@ jobs:
           esac
 
       - name: Record Repository Progress
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SERVICE: ${{ steps.request.outputs.service }}
-        run: |
-          set -euo pipefail
-
-          python3 -m scripts.provisioning.request_progress record \
-            "$ISSUE" repository_created "https://github.com/$ORG/$SERVICE"
-
-      - name: Record Repository Progress
+        id: record-repository
         env:
           GH_TOKEN: ${{ github.token }}
           SERVICE: ${{ steps.request.outputs.service }}
@@ -298,6 +298,7 @@ jobs:
             "$ISSUE" repository_created "https://github.com/$ORG/$SERVICE"
 
       - name: Generate Service Code
+        id: generate-source
         if: steps.repo.outputs.published == 'false'
         env:
           SERVICE: ${{ steps.request.outputs.service }}
@@ -309,6 +310,7 @@ jobs:
             --data service="$SERVICE" --data team="$TEAM"
 
       - name: Publish Service Code
+        id: publish-source
         if: steps.repo.outputs.published == 'false'
         env:
           TOKEN: ${{ steps.publish-token.outputs.token }}
@@ -325,6 +327,7 @@ jobs:
           echo "Published $ORG/$SERVICE"
 
       - name: Record Published Source Progress
+        id: record-source
         env:
           GH_TOKEN: ${{ github.token }}
           SERVICE_TOKEN: ${{ steps.publish-token.outputs.token }}
@@ -357,6 +360,7 @@ jobs:
             "$ISSUE" source_published "$REFERENCE"
 
       - name: Record Owning Team
+        id: owning-team
         env:
           GH_TOKEN: ${{ steps.publish-token.outputs.token }}
           PROGRESS_TOKEN: ${{ github.token }}
@@ -394,6 +398,7 @@ jobs:
             gh api -X PUT "repos/$ORG/$SERVICE/topics" --input - --silent
 
       - name: Record Team Ownership Progress
+        id: record-team
         env:
           GH_TOKEN: ${{ github.token }}
           SERVICE_TOKEN: ${{ steps.publish-token.outputs.token }}
@@ -409,26 +414,27 @@ jobs:
           python3 -m scripts.provisioning.request_progress record \
             "$ISSUE" team_recorded "team:$TEAM"
 
-      - name: Comment on Request
+      - name: Report Setup Result
+        if: always() && !cancelled() && steps.approval.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
-          SERVICE: ${{ steps.request.outputs.service }}
-          PUBLISHED: ${{ steps.repo.outputs.published }}
-        run: |
-          if [[ "$PUBLISHED" == "true" ]]; then
-            message="**Service repository already exists:** https://github.com/$ORG/$SERVICE (created earlier by this request, not changed)."
-          else
-            message="**Service repository created:** https://github.com/$ORG/$SERVICE from the Golden Path template. Its CI runs the shared build workflow."
-          fi
-          gh issue comment "$ISSUE" --repo "$GITHUB_REPOSITORY" --body "$message"
-
-      - name: Report Failure
-        if: failure() && steps.approval.outcome == 'success'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh issue comment "$ISSUE" --repo "$GITHUB_REPOSITORY" --body \
-            "**Service repository setup failed.** See the run for details: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          ARGOCD_DASHBOARD_URL: ${{ vars.ARGOCD_DASHBOARD_URL }}
+          STATUS_OUTCOME: ${{ job.status }}
+          STATUS_REASON: >-
+            ${{ steps.request.outcome == 'failure' && 'validation' ||
+                (steps.record-request.outcome == 'failure' ||
+                 steps.record-repository.outcome == 'failure' ||
+                 steps.record-source.outcome == 'failure' ||
+                 steps.record-team.outcome == 'failure') && 'progress' ||
+                (steps.create-token.outcome == 'failure' ||
+                 steps.create-repository.outcome == 'failure' ||
+                 steps.publish-token.outcome == 'failure' ||
+                 steps.repo.outcome == 'failure') && 'repository' ||
+                (steps.generate-source.outcome == 'failure' ||
+                 steps.publish-source.outcome == 'failure') && 'source' ||
+                steps.owning-team.outcome == 'failure' && 'team' ||
+                'setup' }}
+        run: python3 -m scripts.provisioning.request_status "$ISSUE" setup "$STATUS_OUTCOME" "$STATUS_REASON"
 
   request-ecr:
     name: Propose ECR Infrastructure
@@ -448,9 +454,17 @@ jobs:
       TEAM: ${{ needs.create.outputs.team }}
     steps:
       - name: Checkout Platform Automation
+        id: ecr-checkout
         uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
         with:
           persist-credentials: false
+
+      - name: Report ECR Started
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARGOCD_DASHBOARD_URL: ${{ vars.ARGOCD_DASHBOARD_URL }}
+        run: python3 -m scripts.provisioning.request_status "$ISSUE" ecr in_progress ecr
 
       - name: Checkout Platform Main for ECR PR
         uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
@@ -464,3 +478,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/provisioning/propose_ecr_request.sh "$ISSUE" "$SERVICE" "$TEAM"
+
+      - name: Report ECR Result
+        if: always() && !cancelled() && steps.ecr-checkout.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARGOCD_DASHBOARD_URL: ${{ vars.ARGOCD_DASHBOARD_URL }}
+          STATUS_OUTCOME: ${{ job.status }}
+        run: python3 -m scripts.provisioning.request_status "$ISSUE" ecr "$STATUS_OUTCOME" ecr
