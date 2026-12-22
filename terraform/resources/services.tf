@@ -161,7 +161,8 @@ locals {
 }
 
 # Fails the plan when anything in the manifest directory is invalid. Reading
-# aws_partition makes no AWS API call.
+# aws_partition makes no AWS API call. Every module below depends on it, so no
+# manifest resource is planned unless validation has passed.
 data "aws_partition" "service_manifests" {
   lifecycle {
     precondition {
@@ -187,6 +188,8 @@ module "service_queue" {
 
   name = each.value.queue_name
   tags = local.service_tags[each.key]
+
+  depends_on = [data.aws_partition.service_manifests]
 }
 
 module "service_bucket" {
@@ -195,6 +198,8 @@ module "service_bucket" {
 
   name = each.value.bucket_name
   tags = local.service_tags[each.key]
+
+  depends_on = [data.aws_partition.service_manifests]
 }
 
 module "service_access" {
@@ -213,4 +218,6 @@ module "service_access" {
   bucket_arns = local.service_access_resources[each.key].bucket_arns
 
   tags = local.service_tags[each.key]
+
+  depends_on = [data.aws_partition.service_manifests]
 }
