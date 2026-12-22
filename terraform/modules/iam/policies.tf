@@ -115,7 +115,10 @@ data "aws_iam_policy_document" "terraform_apply_permissions" {
       "ec2:DeleteRoute",
       "ec2:ReplaceRoute",
       "ec2:CreateTags",
-      "ec2:DeleteTags"
+      "ec2:DeleteTags",
+      "ec2:CreateVpcEndpoint",
+      "ec2:ModifyVpcEndpoint",
+      "ec2:DeleteVpcEndpoints"
     ]
 
     resources = ["*"]
