@@ -13,3 +13,7 @@ data "aws_iam_role" "vpc_cni" {
 data "aws_iam_role" "worker" {
   name = "${local.project_name}-hello-worker-role"
 }
+
+data "aws_iam_role" "sqs_monitoring" {
+  name = "${local.project_name}-sqs-monitoring-role"
+}
