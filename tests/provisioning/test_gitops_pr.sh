@@ -18,6 +18,10 @@ export IMAGE_REPOSITORY="123456789012.dkr.ecr.eu-west-2.amazonaws.com/linkly/tic
 export IMAGE_DIGEST="sha256:$(printf 'a%.0s' {1..64})"
 
 export MOCK_PR="$TEST_DIR/mock-pr.json"
+export EXPECTED_PR_URL="https://github.com/golden-path-teambravo/golden-path-gitops/pull/1"
+export MOCK_PROGRESS="$TEST_DIR/mock-progress.json"
+export MOCK_PROGRESS_WRITES="$TEST_DIR/mock-progress-writes.log"
+export MOCK_PROGRESS_ENDPOINT="repos/golden-path-teambravo/golden-path/issues/$ISSUE_NUMBER/comments"
 
 mkdir -p \
   "$GITHUB_WORKSPACE" \
@@ -58,10 +62,35 @@ case "$1 $2" in
       exit 1
     fi
 
-    echo '{"url":"https://example.invalid/pull/1","state":"OPEN"}' \
+    jq -cn --arg url "$EXPECTED_PR_URL" '{url: $url, state: "OPEN"}' \
       > "$MOCK_PR"
 
-    echo "https://example.invalid/pull/1"
+    echo "$EXPECTED_PR_URL"
+    ;;
+
+  "api --method")
+    case "$3" in
+      GET)
+        [[ "$4" == "$MOCK_PROGRESS_ENDPOINT?per_page=100&page=1" ]]
+        if [[ -f "$MOCK_PROGRESS" ]]; then
+          cat "$MOCK_PROGRESS"
+        else
+          echo '[]'
+        fi
+        ;;
+      POST)
+        [[ "$4" == "$MOCK_PROGRESS_ENDPOINT" ]]
+        [[ ! -e "$MOCK_PROGRESS" ]]
+        jq -ce '[{id: 1, user: {login: "github-actions[bot]"}, body: .body}]' \
+          > "$MOCK_PROGRESS"
+        jq '.[0]' "$MOCK_PROGRESS"
+        echo POST >> "$MOCK_PROGRESS_WRITES"
+        ;;
+      *)
+        echo "Unexpected progress API operation: $3" >&2
+        exit 1
+        ;;
+    esac
     ;;
 
   *)
@@ -92,7 +121,8 @@ git clone --quiet --bare \
 # Extract the actual PR creation step from the workflow.
 python3 - \
   "$ROOT/.github/workflows/reusable-gitops-values.yml" \
-  "$TEST_DIR/propose.sh" <<'PY'
+  "$TEST_DIR/propose.sh" \
+  "$TEST_DIR/record-progress.sh" <<'PY'
 import sys
 from pathlib import Path
 
@@ -107,6 +137,13 @@ step = next(
 )
 
 Path(sys.argv[2]).write_text(step["run"])
+
+record = next(
+    item
+    for item in workflow["jobs"]["propose"]["steps"]
+    if item.get("name") == "Record GitOps Progress"
+)
+Path(sys.argv[3]).write_text(record["run"])
 PY
 
 cat > "$RUNNER_TEMP/service.json" <<'EOF'
@@ -138,13 +175,36 @@ run_workflow() {
   (
     cd "$GITHUB_WORKSPACE/gitops"
     bash "$TEST_DIR/propose.sh"
+  ) || return $?
+
+  # The workflow only records progress after the proposal succeeds.
+  local pr_url
+  pr_url=$(sed -n 's/^pr_url=//p' "$GITHUB_OUTPUT")
+  [[ -n "$pr_url" ]] || return 1
+
+  (
+    cd "$GITHUB_WORKSPACE"
+    export PR_URL="$pr_url"
+    bash "$TEST_DIR/record-progress.sh"
   )
+}
+
+check_progress() {
+  python3 -m scripts.provisioning.request_progress read "$ISSUE_NUMBER" |
+    jq -e --arg url "$EXPECTED_PR_URL" '
+      .steps.gitops_pr_created.status == "succeeded" and
+      .steps.gitops_pr_created.reference == $url
+    ' >/dev/null
+
+  # Exactly one comment creation and no unnecessary updates.
+  [[ "$(cat "$MOCK_PROGRESS_WRITES")" == "POST" ]]
 }
 
 # First run: create branch and PR.
 export GITHUB_OUTPUT="$TEST_DIR/first-output"
 
 run_workflow
+check_progress
 
 FIRST_SHA=$(git -C "$TEST_DIR/remote.git" \
   rev-parse "refs/heads/$BRANCH")
@@ -155,6 +215,7 @@ mv "$GITHUB_WORKSPACE/gitops" "$TEST_DIR/first-checkout"
 export GITHUB_OUTPUT="$TEST_DIR/second-output"
 
 run_workflow
+check_progress
 
 SECOND_SHA=$(git -C "$TEST_DIR/remote.git" \
   rev-parse "refs/heads/$BRANCH")
@@ -162,17 +223,34 @@ SECOND_SHA=$(git -C "$TEST_DIR/remote.git" \
 # The branch commit and PR URL must remain unchanged.
 [[ "$FIRST_SHA" == "$SECOND_SHA" ]]
 
-grep -Fx "pr_url=https://example.invalid/pull/1" \
+grep -Fx "pr_url=$EXPECTED_PR_URL" \
   "$TEST_DIR/first-output"
 
-grep -Fx "pr_url=https://example.invalid/pull/1" \
+grep -Fx "pr_url=$EXPECTED_PR_URL" \
   "$TEST_DIR/second-output"
 
 echo "PASS: Repeated runs reused the same branch and pull request."
+echo "PASS: Newly created and reused PRs preserved one progress record."
+
+# Simulate an existing PR whose original progress write was interrupted.
+mv "$GITHUB_WORKSPACE/gitops" "$TEST_DIR/second-checkout"
+export MOCK_PROGRESS="$TEST_DIR/retry-progress.json"
+export MOCK_PROGRESS_WRITES="$TEST_DIR/retry-progress-writes.log"
+export GITHUB_OUTPUT="$TEST_DIR/retry-output"
+
+run_workflow
+check_progress
+
+RETRY_SHA=$(git -C "$TEST_DIR/remote.git" rev-parse "refs/heads/$BRANCH")
+[[ "$FIRST_SHA" == "$RETRY_SHA" ]]
+grep -Fx "pr_url=$EXPECTED_PR_URL" "$GITHUB_OUTPUT"
+
+echo "PASS: Reusing an existing PR recovered missing progress."
+
 # Regression: reject conflicting Helm resource names.
 echo "Testing Helm resource name collision..."
 
-mv "$GITHUB_WORKSPACE/gitops" "$TEST_DIR/second-checkout"
+mv "$GITHUB_WORKSPACE/gitops" "$TEST_DIR/third-checkout"
 
 cat > "$TEST_DIR/existing-web.json" <<'EOF'
 {
@@ -210,6 +288,8 @@ EOF
 
 export IMAGE_REPOSITORY="123456789012.dkr.ecr.eu-west-2.amazonaws.com/linkly/web-service"
 export MOCK_PR="$TEST_DIR/collision-pr.json"
+export MOCK_PROGRESS="$TEST_DIR/collision-progress.json"
+export MOCK_PROGRESS_WRITES="$TEST_DIR/collision-progress-writes.log"
 export GITHUB_OUTPUT="$TEST_DIR/collision-output"
 
 python3 -m scripts.provisioning.gitops_values \
@@ -227,6 +307,7 @@ fi
 grep -F "ERROR [duplicate-resource]" "$TEST_DIR/collision.log"
 
 [[ ! -e "$MOCK_PR" ]]
+[[ ! -e "$MOCK_PROGRESS" ]]
 
 if git -C "$TEST_DIR/remote.git" show-ref --verify --quiet "refs/heads/feat/initial-values-links-web-service"; then
   echo "FAIL: Conflicting branch was pushed."

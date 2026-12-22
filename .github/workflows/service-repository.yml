@@ -58,7 +58,9 @@ jobs:
             exit 1
           fi
 
-          if ! tr ', ' '\n\n' <<< "$APPROVERS" | grep -qixF -- "$APPROVER"; then
+          APPROVER_LIST=$(tr ', ' '\n' <<< "$APPROVERS")
+
+          if ! grep -qixF -- "$APPROVER" <<< "$APPROVER_LIST"; then
             echo "::error::$APPROVER is not an agreed approver for service requests. Nothing was created."
             exit 1
           fi
@@ -102,6 +104,17 @@ jobs:
             echo "team=$team"
             echo "template=$template"
           } >> "$GITHUB_OUTPUT"
+
+      - name: Record Validated Request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          HASH=$(jq -cS . "$RUNNER_TEMP/service.json" | sha256sum | awk '{print $1}')
+
+          python3 -m scripts.provisioning.request_progress record \
+            "$ISSUE" request_validated "sha256:$HASH"
 
       - name: Create Repository Creation Token
         id: create-token
@@ -166,6 +179,16 @@ jobs:
             echo "published=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Record Repository Progress
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SERVICE: ${{ steps.request.outputs.service }}
+        run: |
+          set -euo pipefail
+
+          python3 -m scripts.provisioning.request_progress record \
+            "$ISSUE" repository_created "https://github.com/$ORG/$SERVICE"
+
       - name: Generate Service Code
         if: steps.repo.outputs.published == 'false'
         env:
@@ -186,12 +209,44 @@ jobs:
         run: |
           cd "$RUNNER_TEMP/service"
           git init --initial-branch=main --quiet
-          git config user.name "$APP_SLUG[bot]"
-          git config user.email "$APP_SLUG[bot]@users.noreply.github.com"
+          git config user.name "${APP_SLUG}[bot]"
+          git config user.email "${APP_SLUG}[bot]@users.noreply.github.com"
           git add --all
           git commit --quiet -m "feat: generate $SERVICE from the Golden Path template (request #$ISSUE)"
           git push --quiet "https://x-access-token:$TOKEN@github.com/$ORG/$SERVICE.git" main
           echo "Published $ORG/$SERVICE"
+
+      - name: Record Published Source Progress
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SERVICE_TOKEN: ${{ steps.publish-token.outputs.token }}
+          SERVICE: ${{ steps.request.outputs.service }}
+        run: |
+          set -euo pipefail
+
+          REFERENCE=$(python3 -m scripts.provisioning.request_progress read "$ISSUE" |
+            jq -r '.steps.source_published.reference // empty')
+
+          PREFIX="https://github.com/$ORG/$SERVICE/commit/"
+
+          if [[ -n "$REFERENCE" ]]; then
+            [[ "$REFERENCE" == "$PREFIX"* ]]
+
+            SHA="${REFERENCE#"$PREFIX"}"
+
+            STATUS=$(GH_TOKEN="$SERVICE_TOKEN" gh api \
+              "repos/$ORG/$SERVICE/compare/${SHA}...main" --jq '.status')
+
+            [[ "$STATUS" == "ahead" || "$STATUS" == "identical" ]]
+          else
+            SHA=$(GH_TOKEN="$SERVICE_TOKEN" gh api \
+              "repos/$ORG/$SERVICE/commits/main" --jq '.sha')
+
+            REFERENCE="${PREFIX}${SHA}"
+          fi
+
+          python3 -m scripts.provisioning.request_progress record \
+            "$ISSUE" source_published "$REFERENCE"
 
       - name: Record Owning Team
         env:
@@ -201,6 +256,22 @@ jobs:
         run: |
           gh api -X PUT "repos/$ORG/$SERVICE/topics" \
             -f "names[]=linkly-service" -f "names[]=team-$TEAM" --silent
+
+      - name: Record Team Ownership Progress
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SERVICE_TOKEN: ${{ steps.publish-token.outputs.token }}
+          SERVICE: ${{ steps.request.outputs.service }}
+          TEAM: ${{ steps.request.outputs.team }}
+        run: |
+          set -euo pipefail
+
+          GH_TOKEN="$SERVICE_TOKEN" gh api \
+            "repos/$ORG/$SERVICE/topics" --jq '.names[]' |
+            grep -Fx "team-$TEAM"
+
+          python3 -m scripts.provisioning.request_progress record \
+            "$ISSUE" team_recorded "team:$TEAM"
 
       - name: Comment on Request
         env:

@@ -30,6 +30,7 @@ on:
 
 permissions:
   contents: read
+  issues: write
 
 jobs:
   propose:
@@ -256,3 +257,11 @@ jobs:
 
           echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
           echo "GitOps PR: $PR_URL"
+
+      - name: Record GitOps Progress
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ steps.propose.outputs.pr_url }}
+        run: |
+          set -euo pipefail
+          python3 -m scripts.provisioning.request_progress record "$ISSUE_NUMBER" gitops_pr_created "$PR_URL"
