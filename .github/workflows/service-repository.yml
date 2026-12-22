@@ -419,6 +419,40 @@ jobs:
           python3 -m scripts.provisioning.request_progress record \
             "$ISSUE" team_recorded "team:$TEAM"
 
+      # Only main may use the environment that AWS trusts to publish this service's images.
+      - name: Protect Publishing Environment
+        id: publish-environment
+        env:
+          GH_TOKEN: ${{ steps.publish-token.outputs.token }}
+          SERVICE: ${{ steps.request.outputs.service }}
+        run: |
+          set -euo pipefail
+
+          ENVIRONMENT="ecr-$SERVICE"
+          ENDPOINT="repos/$ORG/$SERVICE/environments/$ENVIRONMENT"
+
+          # Creating the environment is safe to repeat.
+          jq -n '{deployment_branch_policy: {protected_branches: false, custom_branch_policies: true}}' |
+            gh api -X PUT "$ENDPOINT" --input - --silent
+
+          policies=$(gh api "$ENDPOINT/deployment-branch-policies" \
+            --jq '[.branch_policies[] | "\(.type // "branch"):\(.name)"] | sort | join(",")')
+
+          case "$policies" in
+            "branch:main")
+              echo "$ENVIRONMENT is already limited to main."
+              ;;
+            "")
+              gh api -X POST "$ENDPOINT/deployment-branch-policies" \
+                -f name=main -f type=branch --silent
+              echo "$ENVIRONMENT is now limited to main."
+              ;;
+            *)
+              echo "::error::$ENVIRONMENT allows unexpected branches ($policies). Nothing was changed."
+              exit 1
+              ;;
+          esac
+
       - name: Report Setup Result
         continue-on-error: true
         if: always() && !cancelled() && steps.approval.outcome == 'success'
@@ -435,7 +469,8 @@ jobs:
                 (steps.create-token.outcome == 'failure' ||
                  steps.create-repository.outcome == 'failure' ||
                  steps.publish-token.outcome == 'failure' ||
-                 steps.repo.outcome == 'failure') && 'repository' ||
+                 steps.repo.outcome == 'failure' ||
+                 steps.publish-environment.outcome == 'failure') && 'repository' ||
                 (steps.generate-source.outcome == 'failure' ||
                  steps.publish-source.outcome == 'failure') && 'source' ||
                 steps.owning-team.outcome == 'failure' && 'team' ||
