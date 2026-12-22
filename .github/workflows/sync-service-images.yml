@@ -1,0 +1,194 @@
+name: Sync Service Images
+
+# Finds the newest image each requested service has published to ECR and
+# proposes it to GitOps (TEAMBRAVO-108). A service's first image gets its
+# initial values PR; later images get an image update PR. Every PR still needs
+# review before merge. The GitOps App key stays in this repository: service
+# repositories only publish their own images.
+
+on:
+  # Every 5 minutes during the team's testing windows only (UTC = UK time in
+  # winter), to keep Actions minutes down. Run it by hand at any other time.
+  schedule:
+    - cron: "*/5 17-19 * * 1-5"
+    - cron: "*/5 12-16 * * 6"
+    - cron: "*/5 18-20 * * 0"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+# One sync at a time; a queued run waits for the current one.
+concurrency:
+  group: sync-service-images
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: eu-west-2
+  AWS_ACCOUNT_ID: "264724983119"
+
+jobs:
+  images:
+    name: Find Newest Service Images
+    if: >-
+      github.repository == 'golden-path-teambravo/golden-path' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+
+    permissions:
+      contents: read
+      id-token: write
+
+    outputs:
+      images: ${{ steps.images.outputs.images }}
+
+    steps:
+      - name: Checkout Platform Repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+
+      # Read-only: this role can only describe images in linkly/* repositories.
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5
+        with:
+          role-to-assume: arn:aws:iam::264724983119:role/linkly-ecr-image-reader
+          aws-region: eu-west-2
+          allowed-account-ids: "264724983119"
+          role-session-name: ${{ github.run_id }}
+
+      - name: Find Newest Images
+        id: images
+        run: |
+          set -euo pipefail
+
+          REGISTRY="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+          images='[]'
+
+          for manifest in terraform/foundation/ecr-services/*.json; do
+            service=$(basename "$manifest" .json)
+            issue=$(jq -r '.request_issue // empty' "$manifest")
+
+            # Only services created by a service request. test-service is published from golden-path.
+            [[ -n "$issue" ]] || continue
+
+            team=$(jq -r '.team' "$manifest")
+
+            if ! digest=$(aws ecr describe-images --repository-name "linkly/$service" \
+              --query 'sort_by(imageDetails, &imagePushedAt)[-1].imageDigest' \
+              --output text 2>&1); then
+              if [[ "$digest" == *RepositoryNotFoundException* ]]; then
+                echo "linkly/$service does not exist yet: its ECR PR has not been applied."
+                continue
+              fi
+              echo "::error::Could not read the images for $service."
+              exit 1
+            fi
+
+            if [[ "$digest" == "None" ]]; then
+              echo "$service has not published an image yet."
+              continue
+            fi
+
+            images=$(jq -c \
+              --arg service "$service" --arg team "$team" --argjson issue "$issue" \
+              --arg digest "$digest" --arg repository "$REGISTRY/linkly/$service" \
+              '. + [{service: $service, team: $team, issue: $issue, digest: $digest, repository: $repository}]' \
+              <<< "$images")
+          done
+
+          echo "images=$images" >> "$GITHUB_OUTPUT"
+          echo "Services with a published image: $(jq length <<< "$images")"
+
+  plan:
+    name: Plan GitOps Updates
+    needs: images
+    if: needs.images.outputs.images != '[]'
+    runs-on: ubuntu-24.04
+
+    # The GitOps App key is only available in this protected environment.
+    environment: gitops-update
+
+    # issues: write saves the verified image as the request's image_published step.
+    permissions:
+      contents: read
+      issues: write
+
+    outputs:
+      initial: ${{ steps.plan.outputs.initial }}
+      updates: ${{ steps.plan.outputs.updates }}
+
+    steps:
+      - name: Checkout Platform Repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+
+      # Read-only GitOps access: check for values files and initial PRs.
+      - name: Generate GitHub App Token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.GITOPS_APP_ID }}
+          private-key: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}
+          owner: golden-path-teambravo
+          repositories: golden-path-gitops
+          permission-contents: read
+          permission-pull-requests: read
+
+      - name: Plan GitOps Updates
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITOPS_TOKEN: ${{ steps.app-token.outputs.token }}
+          IMAGES: ${{ needs.images.outputs.images }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$IMAGES" > "$RUNNER_TEMP/images.json"
+          python3 -m scripts.provisioning.image_sync "$RUNNER_TEMP/images.json"
+
+  initial:
+    name: Propose Initial Values
+    needs: plan
+    if: needs.plan.outputs.initial != '[]'
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.initial) }}
+
+    permissions:
+      contents: read
+      issues: write
+
+    uses: ./.github/workflows/reusable-gitops-values.yml
+    secrets: inherit
+    with:
+      request_json: ${{ matrix.request_json }}
+      issue_number: ${{ matrix.issue }}
+      image_repository: ${{ matrix.repository }}
+      image_digest: ${{ matrix.digest }}
+
+  update:
+    name: Propose Image Update
+    needs: plan
+    if: needs.plan.outputs.updates != '[]'
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.updates) }}
+
+    permissions:
+      contents: read
+      actions: read
+
+    uses: ./.github/workflows/reusable-gitops-update.yml
+    secrets:
+      # Resolved from the protected environment in the called workflow.
+      GITOPS_APP_PRIVATE_KEY: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}
+    with:
+      team: ${{ matrix.team }}
+      service_name: ${{ matrix.service }}
+      image_digest: ${{ matrix.digest }}
+      image_repository: ${{ matrix.repository }}

@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import re
 from pathlib import Path
 
 from scripts.provisioning.service_request import (
@@ -10,7 +11,7 @@ from scripts.provisioning.service_request import (
 )
 
 
-def write_request(directory, service, team, issue):
+def write_request(directory, service, team, issue, repository):
     """Write or reuse the service's ECR request; never overwrite a conflict."""
     if (
         not NAME_PATTERN.fullmatch(service)
@@ -23,6 +24,11 @@ def write_request(directory, service, team, issue):
         raise ValueError("Invalid service team")
     if not isinstance(issue, int) or isinstance(issue, bool) or issue < 1:
         raise ValueError("Invalid request issue")
+    # Only the service's own repository may publish its images (immutable OIDC format).
+    if not isinstance(repository, str) or not re.fullmatch(
+        rf"golden-path-teambravo@[0-9]+/{re.escape(service)}@[0-9]+", repository
+    ):
+        raise ValueError("Invalid service repository")
 
     directory = Path(directory)
     if directory.is_symlink() or not directory.is_dir():
@@ -38,6 +44,7 @@ def write_request(directory, service, team, issue):
         "cost_centre": team,
         "force_delete": False,
         "request_issue": issue,
+        "github_repository": repository,
     }
     content = json.dumps(expected, indent=2) + "\n"
 
@@ -57,10 +64,13 @@ def main():
     parser.add_argument("--service", required=True)
     parser.add_argument("--team", required=True)
     parser.add_argument("--issue", required=True, type=int)
+    parser.add_argument("--repository", required=True)
     args = parser.parse_args()
 
     try:
-        path = write_request(args.directory, args.service, args.team, args.issue)
+        path = write_request(
+            args.directory, args.service, args.team, args.issue, args.repository
+        )
         print(f"Verified ECR request: {path.name}")
     except (ValueError, OSError) as error:
         parser.exit(1, f"Error: {error}\n")

@@ -3,14 +3,16 @@
 
 set -euo pipefail
 
-if [[ $# -ne 3 ]]; then
-  echo "Usage: propose_ecr_request.sh ISSUE SERVICE TEAM" >&2
+if [[ $# -ne 4 ]]; then
+  echo "Usage: propose_ecr_request.sh ISSUE SERVICE TEAM REPOSITORY" >&2
   exit 2
 fi
 
 ISSUE=$1
 SERVICE=$2
 TEAM=$3
+# The service repository allowed to publish, as owner@owner_id/repository@repository_id.
+REPOSITORY=$4
 
 ROOT="${GITHUB_WORKSPACE:?}"
 WORKTREE="$ROOT/ecr-platform"
@@ -22,7 +24,8 @@ generate() {
   (
     cd "$ROOT"
     python3 -m scripts.provisioning.ecr_request \
-      --directory "$1" --service "$SERVICE" --team "$TEAM" --issue "$ISSUE"
+      --directory "$1" --service "$SERVICE" --team "$TEAM" --issue "$ISSUE" \
+      --repository "$REPOSITORY"
   )
 }
 

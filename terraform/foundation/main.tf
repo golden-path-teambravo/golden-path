@@ -38,6 +38,8 @@ module "iam" {
       team        = request.team
       cost_centre = request.cost_centre
       environment = "ecr-${service}"
+      # The service's own repository; test-service has none and keeps the platform repository.
+      github_repository = try(request.github_repository, null)
     }
   }
 }

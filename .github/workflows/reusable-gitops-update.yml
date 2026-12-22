@@ -39,7 +39,8 @@ jobs:
     if: >-
       github.repository == 'golden-path-teambravo/golden-path' &&
       github.ref == 'refs/heads/main' &&
-      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
+       github.event_name == 'schedule')
 
     runs-on: ubuntu-24.04
 
