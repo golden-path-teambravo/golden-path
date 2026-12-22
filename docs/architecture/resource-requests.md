@@ -1,0 +1,153 @@
+# Service resource requests
+
+How an approved service request becomes an SQS queue, a private S3 bucket
+and a scoped Pod Identity role, and what still has to change before this runs
+automatically.
+
+## Flow
+
+1. `service_request.py` validates the request issue and prints the normalised
+   configuration.
+2. `resource_request.py` turns the configuration into
+   `terraform/resources/services/<service>.json`. A request without AWS
+   resources produces no manifest and no pull request.
+3. `propose_resource_request.sh` opens (or reuses) one pull request on
+   `feat/resource-request-<service>` containing only that manifest. It records
+   `resource_request_created` in the request's progress comment only after it
+   has checked the pull request and the manifest.
+4. `terraform-resources.yml` plans on the pull request and applies after merge,
+   once the approval check passes.
+
+Steps 2 and 3 exist as standalone scripts. They are not yet called from the
+request workflow (PR B). `propose_resource_request.sh` uses two tokens, as
+`propose_ecr_request.sh` does (#80): `PR_TOKEN`, the `linkly-platform-requests`
+App token (`PLATFORM_PR_APP_ID`), for Git and pull request operations, so
+Terraform CI runs on the pull request; and `GH_TOKEN`, the workflow token, for
+every progress read and write, because `request_progress.py` trusts only
+`github-actions[bot]`. It stops if either is missing. PR B is not enabled until
+the gap described under "Independent approval" is closed.
+
+## Manifests and Terraform
+
+`terraform/resources/services.tf` reads every manifest and reuses the
+existing `queue`, `bucket` and `service-access` modules. Each environment gets
+its own queue, bucket and role. Roles get only their own environment's main
+queue and bucket, never a dead-letter queue. The access-test resources in
+`main.tf` are unchanged and keep their addresses.
+
+Terraform checks every manifest again, independently of the Python generator.
+Malformed JSON, unknown, missing or repeated fields, wrong types, invalid
+teams, environments, service names or issue numbers, empty resource
+selections, reserved names, over-long bucket service names, unexpected files
+and service-account collisions all fail the plan. Values are compared by their
+JSON encoding, so `"true"` or `"123"` is rejected rather than converted.
+
+### Names
+
+| Resource | Name | Limit |
+| --- | --- | --- |
+| Queue | `linkly-<service>-<env>` (dead-letter: `-dlq`) | 80 |
+| Bucket | `linkly-<service>-<env>-<account-id>` | 63 |
+| Role | `linkly-svc-<service>-<env>` | 64 |
+| Role policy | `linkly-svc-<service>-<env>-access` | 128 |
+| Service account | `<service>-service`, or `<service>` if it contains `service` | 63 |
+
+Service names are 3 to 40 characters, and at most 38 when a bucket is
+requested, because a 39-character name would make a 64-character bucket name.
+Names are never truncated. The longest names are tested: 38 characters with a
+bucket, 40 for a queue only.
+
+Bucket names start with `linkly-` and end with the account ID, so they cannot
+match S3's reserved prefixes (`xn--`, `sthree-`, `amzn-s3-demo-`) or suffixes
+(`-s3alias`, `--ol-s3`, `.mrap`, `--x-s3`, `--table-s3`). The account ID makes
+a clash with another AWS account's bucket very unlikely, but S3 names are
+global: if a name is taken, the apply fails and nothing else is changed.
+
+Service names are unique across squads because each service is also a
+repository in the organisation, and repository creation refuses a name that
+belongs to another request. `access-test` and `hello-worker` own identities
+outside the manifests and are reserved.
+
+### Service accounts
+
+The shared chart's `service.fullname` helper uses the release name alone when
+it contains the chart name `service`, otherwise `<release>-service`. The
+ApplicationSets name each release after its service directory
+(`releaseName: "{{ .path.basename }}"`), and generated values set no name
+overrides. `tests/provisioning/test_service_account_names.sh` renders the chart
+for the cases in `terraform/resources/tests/fixtures/service-account-names.json`
+and compares the result with the Terraform and Python rules.
+
+Because of this rule, `payments` and `payments-service` in one squad would
+both render `payments-service`. Terraform refuses such manifests, and the
+GitOps checks already refuse the duplicate Kubernetes resources.
+
+## Independent approval
+
+The apply job runs `scripts/verify-resource-approval.sh` (#76). It finds the
+merged pull request whose merge commit is the commit being applied, and
+requires an approval on that pull request's final commit from a member of
+`SERVICE_REQUEST_APPROVERS` who is not the pull request author, a commit author
+or committer, or the requester of any service manifest the pull request
+changed. The requester is read from the API for the `request_issue` in the
+merged manifest, never from editable text. Each reviewer's latest decisive
+review counts, and approvals on earlier commits do not.
+
+**Still open: applies that follow a refused apply.** The check covers only the
+pull request of the commit being applied, while Terraform applies everything on
+main. If a resource pull request is merged and its own apply is refused, the
+next apply that passes includes its manifest anyway:
+
+- a later push apply for another approved resource pull request; or
+- a manual recovery run (`workflow_dispatch`), whose check covers only the pull
+  request of main's head commit.
+
+A fail-closed correction is proposed to Rowaida separately and is not part of
+this change: find the commit of the last fully successful apply, require it to
+be an ancestor of the commit being applied, and run the existing check for
+every commit in between that changed `terraform/resources/`. Until that is
+agreed and merged, a successful apply is not evidence that every manifest it
+applied was independently approved, and automated resource pull requests stay
+disabled.
+
+## Ticket 78: exposing the resources to the service (PR C)
+
+PR C extends `gitops_values.py`. For a service whose manifest requests a
+queue or bucket, each environment's values gain:
+
+```yaml
+env:
+  - name: AWS_REGION
+    value: eu-west-2
+  - name: QUEUE_URL
+    value: https://sqs.eu-west-2.amazonaws.com/<account-id>/linkly-<service>-<env>
+  - name: BUCKET_NAME
+    value: linkly-<service>-<env>-<account-id>
+```
+
+The account ID is taken from the validated ECR repository URL that
+`gitops_values.py` already checks. These values are names, not secrets.
+Credentials come only from EKS Pod Identity: the agent provides them to pods
+using the associated service account. No IRSA annotations, access keys or
+Secrets are added.
+
+### Ordering
+
+A worker must not be deployed before its queue and Pod Identity association
+exist. The worker template reads `QUEUE_URL` at startup, and a pod started
+before its association exists gets no credentials until it is restarted. PR C
+must therefore open the GitOps pull request only after the resource pull
+request is merged **and** the resource apply for its merge commit has
+succeeded.
+
+## Decisions
+
+- Authentication for automation: resource PRs are opened with the existing
+  `linkly-platform-requests` App (#80), as ECR request PRs are. No new App is
+  needed. Tests use a mock.
+- The current Go worker template needs a queue: `resource_request.py` rejects
+  a Go worker request without one. Other or future worker types are not
+  assumed to need SQS. Adding this check to the request form validation is to
+  be agreed with Marwa and Rowaida.
+- Resource pull requests are merged only during an agreed testing window when
+  EKS is running, because Pod Identity associations need the cluster.

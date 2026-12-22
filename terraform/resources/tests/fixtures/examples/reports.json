@@ -1,0 +1,10 @@
+{
+  "team": "analytics",
+  "environments": [
+    "dev",
+    "prod"
+  ],
+  "queue": false,
+  "bucket": true,
+  "request_issue": 102
+}

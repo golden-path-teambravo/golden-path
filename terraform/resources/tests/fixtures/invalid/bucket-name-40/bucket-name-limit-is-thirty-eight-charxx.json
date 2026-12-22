@@ -1,0 +1,9 @@
+{
+  "team": "growth",
+  "environments": [
+    "dev"
+  ],
+  "queue": false,
+  "bucket": true,
+  "request_issue": 101
+}
