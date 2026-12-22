@@ -35,7 +35,8 @@ jobs:
     permissions:
       contents: read
 
-    uses: ./.github/workflows/reusable-build.yml
+   # Full path so service repositories can call this workflow. Pinned to the commit behind workflows-v0.1.0.
+    uses: golden-path-teambravo/golden-path/.github/workflows/reusable-build.yml@c4f74ea792ee767c661af8f2e3edacf98e4b99ed
     with:
       test_command: ${{ inputs.test_command }}
       dockerfile_path: ${{ inputs.dockerfile_path }}
