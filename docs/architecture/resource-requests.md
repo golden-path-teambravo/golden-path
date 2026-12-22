@@ -19,8 +19,12 @@ automatically.
    once the approval check passes.
 
 Steps 2 and 3 exist as standalone scripts. They are not yet called from the
-request workflow: that needs a GitHub App token and the approval correction
-below (PR B).
+request workflow (PR B). PR B reuses the `linkly-platform-requests` GitHub App
+(`PLATFORM_PR_APP_ID`) the way `propose_ecr_request.sh` does: the App token
+only opens the pull request, so that Terraform CI runs on it, and progress is
+recorded with the workflow token, the only author `request_progress.py`
+trusts. PR B is not enabled until the gap described under "Independent
+approval" is closed.
 
 ## Manifests and Terraform
 
@@ -77,56 +81,33 @@ Because of this rule, `payments` and `payments-service` in one squad would
 both render `payments-service`. Terraform refuses such manifests, and the
 GitOps checks already refuse the duplicate Kubernetes resources.
 
-## Approval gap in terraform-resources.yml
+## Independent approval
 
-The apply job runs only for changes merged through a pull request with an
-approval on the final commit from someone other than the **pull request
-author**. When automation opens the pull request, the author is the
-automation's bot account. Nothing excludes the person who **filed the service
-request**, so the requester could approve the infrastructure for their own
-request. CODEOWNERS alone does not close this gap.
+The apply job runs `scripts/verify-resource-approval.sh` (#76). It finds the
+merged pull request whose merge commit is the commit being applied, and
+requires an approval on that pull request's final commit from a member of
+`SERVICE_REQUEST_APPROVERS` who is not the pull request author, a commit author
+or committer, or the requester of any service manifest the pull request
+changed. The requester is read from the API for the `request_issue` in the
+merged manifest, never from editable text. Each reviewer's latest decisive
+review counts, and approvals on earlier commits do not.
 
-Further gaps on the same path:
+**Still open: applies that follow a refused apply.** The check covers only the
+pull request of the commit being applied, while Terraform applies everything on
+main. If a resource pull request is merged and its own apply is refused, the
+next apply that passes includes its manifest anyway:
 
-- Any reviewer counts. Approvals are not limited to authorised approvers.
-- People who pushed commits to the pull request branch are not excluded.
-- A manual run (`workflow_dispatch`) checks only the pull request of the
-  commit at the head of `main`. If an earlier resource change was never
-  applied, for example because `main` moved on, a later unrelated pull request
-  with any independent approval would let the recovery run apply it.
+- a later push apply for another approved resource pull request; or
+- a manual recovery run (`workflow_dispatch`), whose check covers only the pull
+  request of main's head commit.
 
-This is not changed here. The correction below is a proposal to agree with
-Rowaida before automated resource pull requests are enabled.
-
-### Proposed correction
-
-1. **Trusted requester.** Read `request_issue` from the merged manifest
-   (`git show <merge commit>:terraform/resources/services/<service>.json`),
-   never from editable issue text, pull request text or a branch name. Take the
-   requester from the GitHub API (`GET /repos/{repo}/issues/{n}`, field
-   `user.login`). A username written in the issue body or pull request body is
-   never trusted.
-2. **Matching request.** Check that the issue is in golden-path, is a service
-   request, was approved by an authorised approver, and that re-validating its
-   body gives the configuration whose digest is recorded as
-   `request_validated`. The manifest's team, environments, queue and bucket
-   must match that configuration.
-3. **Exclusions.** Exclude the requester, the pull request author, and every
-   author, committer and pusher of the pull request's commits.
-4. **Authorised approval.** Require an approval on the final commit from a
-   member of the agreed approver set (for example
-   `SERVICE_REQUEST_APPROVERS`, or a team checked through the API).
-5. **Review state.** Use each reviewer's latest review. A later dismissal or
-   change request cancels an approval. Approvals on earlier commits do not
-   count.
-6. **Recovery paths.** A manual run must verify every resource change since
-   the last successful apply, not only the head commit. Two options: record the
-   last applied commit and check every merged pull request that touched
-   `terraform/resources/**` since then, or refuse a manual run unless the head
-   commit's pull request is the only unapplied resource change.
-7. **Manifest pull requests.** For pull requests that add a manifest, also
-   check that the merged diff is exactly one manifest and that its
-   `request_issue` is the one verified above.
+A fail-closed correction is proposed to Rowaida separately and is not part of
+this change: find the commit of the last fully successful apply, require it to
+be an ancestor of the commit being applied, and run the existing check for
+every commit in between that changed `terraform/resources/`. Until that is
+agreed and merged, a successful apply is not evidence that every manifest it
+applied was independently approved, and automated resource pull requests stay
+disabled.
 
 ## Ticket 78: exposing the resources to the service (PR C)
 
@@ -160,10 +141,9 @@ succeeded.
 
 ## Decisions
 
-- Authentication for automation: a dedicated GitHub App installed only on
-  golden-path, with Contents and Pull requests read/write and Metadata read,
-  and no Workflows or Administration permission. Creating it needs separate
-  organisation-owner approval. Tests use a mock.
+- Authentication for automation: resource PRs are opened with the existing
+  `linkly-platform-requests` App (#80), as ECR request PRs are. No new App is
+  needed. Tests use a mock.
 - The current Go worker template needs a queue: `resource_request.py` rejects
   a Go worker request without one. Other or future worker types are not
   assumed to need SQS. Adding this check to the request form validation is to
