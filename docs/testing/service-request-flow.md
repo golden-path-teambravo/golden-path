@@ -60,8 +60,8 @@ Pass means every item in "Expected" is true. Record the run link and the result.
 
 | ID | Test | How | Expected | Result |
 |---|---|---|---|---|
-| T12 | Cancel halfway | Open a new web request named `test-resume` and approve it; cancel the run from the Actions page after "Create Service Repository" finishes and before "Propose ECR Infrastructure" finishes | The status comment shows setup done and ECR not done | |
-| T13 | Resume | An approver comments `/retry` on the same request | The run reuses the repository and saved progress (no new repository, no regenerated code) and completes the ECR step | |
+| T12 | Real failure halfway | Before approving a new web request named `test-resume`, push a branch `feat/ecr-request-test-resume` from `main` with one extra file, `docs/testing/blocker.txt`. Then approve the request | Run fails in "Propose ECR Infrastructure" because the branch has a change other than the service's ECR file. `test-resume` is created with its code and topics. The status comment shows setup done, the ECR step failed with its reason and next step, and the run link. No ECR PR exists | |
+| T13 | Retry completes it | Delete the `feat/ecr-request-test-resume` branch. An approver comments `/retry` on the request | Run is green. The repository is reused (still only its first commit) and code is not regenerated. One ECR PR is opened. The same status comment is updated to show the ECR step done (no second comment). The progress record still holds the original repository step | |
 
 ## Defects found
 
@@ -69,7 +69,7 @@ Track each as its own ticket and link it here.
 
 | ID | Defect | Ticket |
 |---|---|---|
-| D1 | Generated service repositories cannot publish images. The ECR push role still only trusts `golden-path` (`terraform/foundation/main.tf`, `ecr_publishers`), and the templates' CI only builds and scans | |
+| D1 | Generated service repositories cannot publish images. The ECR push role still only trusts `golden-path` (`terraform/foundation/main.tf`, `ecr_publishers`), and the templates' CI only builds and scans |[TEAMBRAVO-108](https://pilot-program.coderco.io/production-simulation/browse/TEAMBRAVO-108/) |
 | D2 | The ECR PR is opened with `GITHUB_TOKEN`, so it may not trigger Terraform CI (raised by Feras on PR #67) | |
 
 ## Clean-up
@@ -77,6 +77,7 @@ Track each as its own ticket and link it here.
 - Close the test ECR PRs and delete their branches.
 - An org owner deletes the `test-worker`, `test-web` and `test-resume` repositories.
 - Close the test issues.
+- Delete the `feat/ecr-request-test-resume` branch if T13 was not run.
 
 ## Results summary
 
