@@ -288,14 +288,15 @@ data "aws_iam_policy_document" "terraform_apply_permissions" {
     }
   }
 
-  # Allow passing the worker role to Pod Identity only
+  # Allow passing Pod Identity roles to EKS Pod Identity only
   statement {
-    sid     = "PassWorkerRole"
+    sid     = "PassPodIdentityRoles"
     effect  = "Allow"
     actions = ["iam:PassRole"]
 
     resources = [
-      aws_iam_role.worker.arn
+      aws_iam_role.worker.arn,
+      aws_iam_role.load_balancer_controller.arn
     ]
 
     condition {

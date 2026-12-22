@@ -77,6 +77,16 @@ output "worker_role_arn" {
   ]
 }
 
+# AWS Load Balancer Controller Pod Identity role ARN
+output "load_balancer_controller_role_arn" {
+  description = "ARN of the AWS Load Balancer Controller Pod Identity IAM role"
+  value       = aws_iam_role.load_balancer_controller.arn
+
+  depends_on = [
+    aws_iam_role_policy.load_balancer_controller
+  ]
+}
+
 # Resource request pipeline role and boundary ARNs
 output "resources_plan_role_arn" {
   description = "ARN of the resource request plan role"
