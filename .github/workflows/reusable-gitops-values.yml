@@ -69,6 +69,33 @@ jobs:
           "$RUNNER_TEMP/gitops-venv/bin/pip" install \
             -r scripts/requirements-gitops.txt
 
+      - name: Install Helm
+        env:
+          HELM_VERSION: v4.0.5
+          HELM_SHA256: 730e4e9fbff94168249ddd0b9b1b8c357b7f64815462dd88c6b39f09bf18b814
+        run: |
+          set -euo pipefail
+
+          curl -fsSL --retry 3 \
+            "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" \
+            -o "$RUNNER_TEMP/helm.tar.gz"
+
+          printf '%s  %s\n' "$HELM_SHA256" "$RUNNER_TEMP/helm.tar.gz" |
+            sha256sum --check
+
+          mkdir -p "$RUNNER_TEMP/helm-install" "$RUNNER_TEMP/helm-bin"
+
+          tar -xzf "$RUNNER_TEMP/helm.tar.gz" \
+            -C "$RUNNER_TEMP/helm-install"
+
+          install -m 0755 \
+            "$RUNNER_TEMP/helm-install/linux-amd64/helm" \
+            "$RUNNER_TEMP/helm-bin/helm"
+
+          "$RUNNER_TEMP/helm-bin/helm" version --short
+
+          echo "$RUNNER_TEMP/helm-bin" >> "$GITHUB_PATH"
+
       - name: Generate Expected Values
         env:
           REQUEST_JSON: ${{ inputs.request_json }}
@@ -206,9 +233,9 @@ jobs:
 
           git diff --check origin/main
 
-          # Check the GitOps layout and values before pushing.
-          "$PYTHON" tools/service-validator/validate_services.py \
-            --no-render .
+          # Run full GitOps validation, including Helm rendering.
+          # Reject resource collisions before committing or pushing.
+          "$PYTHON" tools/service-validator/validate_services.py .
 
           if ! git diff --cached --quiet; then
             git commit -m "feat(gitops): register ${SERVICE}"

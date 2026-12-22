@@ -169,3 +169,68 @@ grep -Fx "pr_url=https://example.invalid/pull/1" \
   "$TEST_DIR/second-output"
 
 echo "PASS: Repeated runs reused the same branch and pull request."
+# Regression: reject conflicting Helm resource names.
+echo "Testing Helm resource name collision..."
+
+mv "$GITHUB_WORKSPACE/gitops" "$TEST_DIR/second-checkout"
+
+cat > "$TEST_DIR/existing-web.json" <<'EOF'
+{
+  "service": "web",
+  "team": "links",
+  "type": "web",
+  "environments": ["dev"],
+  "size": "small"
+}
+EOF
+
+python3 -m scripts.provisioning.gitops_values \
+  --request "$TEST_DIR/existing-web.json" \
+  --gitops-dir "$TEST_DIR/seed" \
+  --image-repository "123456789012.dkr.ecr.eu-west-2.amazonaws.com/linkly/web" \
+  --image-digest "$IMAGE_DIGEST"
+
+git -C "$TEST_DIR/seed" add services/links/web
+
+git -C "$TEST_DIR/seed" commit -qm \
+  "test: register existing web service"
+
+git -C "$TEST_DIR/seed" push --quiet \
+  "$TEST_DIR/remote.git" main
+
+cat > "$RUNNER_TEMP/service.json" <<'EOF'
+{
+  "service": "web-service",
+  "team": "links",
+  "type": "web",
+  "environments": ["dev"],
+  "size": "small"
+}
+EOF
+
+export IMAGE_REPOSITORY="123456789012.dkr.ecr.eu-west-2.amazonaws.com/linkly/web-service"
+export MOCK_PR="$TEST_DIR/collision-pr.json"
+export GITHUB_OUTPUT="$TEST_DIR/collision-output"
+
+python3 -m scripts.provisioning.gitops_values \
+  --request "$RUNNER_TEMP/service.json" \
+  --gitops-dir "$RUNNER_TEMP/expected-values" \
+  --image-repository "$IMAGE_REPOSITORY" \
+  --image-digest "$IMAGE_DIGEST"
+
+if run_workflow > "$TEST_DIR/collision.log" 2>&1; then
+  cat "$TEST_DIR/collision.log"
+  echo "FAIL: Conflicting service resources were accepted."
+  exit 1
+fi
+
+grep -F "ERROR [duplicate-resource]" "$TEST_DIR/collision.log"
+
+[[ ! -e "$MOCK_PR" ]]
+
+if git -C "$TEST_DIR/remote.git" show-ref --verify --quiet "refs/heads/feat/initial-values-links-web-service"; then
+  echo "FAIL: Conflicting branch was pushed."
+  exit 1
+fi
+
+echo "PASS: Resource collision rejected before branch push or PR creation."
