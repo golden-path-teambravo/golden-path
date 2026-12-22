@@ -109,9 +109,10 @@ jobs:
     # The GitOps App key is only available in this protected environment.
     environment: gitops-update
 
+    # issues: write saves the verified image as the request's image_published step.
     permissions:
       contents: read
-      issues: read
+      issues: write
 
     outputs:
       initial: ${{ steps.plan.outputs.initial }}

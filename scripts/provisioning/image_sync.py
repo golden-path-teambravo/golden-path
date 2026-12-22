@@ -14,7 +14,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from scripts.provisioning.request_progress import read_progress
+from scripts.provisioning.request_progress import read_progress, record_success
 from scripts.provisioning.service_request import NAME_PATTERN, TEAMS, validate
 
 PLATFORM_REPO = "golden-path-teambravo/golden-path"
@@ -109,6 +109,23 @@ def approved_request(item, token):
     return config
 
 
+def record_image(item):
+    """Save the verified image as image_published before the initial GitOps PR.
+
+    If an image is already saved for this request, propose that one, so the
+    initial PR always matches the recorded image.
+    """
+    published = f"{item['repository']}@{item['digest']}"
+    recorded = read_progress(item["issue"])["steps"]["image_published"]["reference"]
+    if recorded is None:
+        record_success(item["issue"], "image_published", published)
+        return item
+    repository, digest = recorded.rsplit("@", 1)
+    if repository != item["repository"]:
+        raise ValueError(f"Request #{item['issue']} recorded an image for another repository")
+    return {**item, "digest": digest}
+
+
 def plan(images, gitops_token, platform_token):
     initial, updates, skipped = [], [], []
     for item in images:
@@ -122,7 +139,8 @@ def plan(images, gitops_token, platform_token):
             updates.append(item)
         elif action == "initial":
             config = approved_request(item, platform_token)
-            initial.append({**item, "request_json": json.dumps(config)})
+            image = record_image(item)
+            initial.append({**image, "request_json": json.dumps(config)})
         else:
             skipped.append({"service": item["service"], "initial_pr": state})
     return initial, updates, skipped
