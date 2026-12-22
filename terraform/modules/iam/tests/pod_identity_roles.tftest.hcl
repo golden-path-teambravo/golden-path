@@ -303,6 +303,65 @@ run "load_balancer_controller_role" {
     ])
     error_message = "Delete actions must be limited to resources tagged for linkly-eks."
   }
+
+  # EC2 authorises CreateSecurityGroup against the VPC and against the new
+  # group. Request tags exist only for the group, so the VPC needs a statement
+  # without any aws:RequestTag condition, limited to VPCs in this account and
+  # region.
+  assert {
+    condition = length([
+      for s in jsondecode(aws_iam_role_policy.load_balancer_controller.policy).Statement : s
+      if contains(flatten([s.Action]), "ec2:CreateSecurityGroup") &&
+      length(flatten([s.Resource])) == 1 &&
+      flatten([s.Resource])[0] == "arn:aws:ec2:eu-west-2:111122223333:vpc/*" &&
+      length([
+        for k in flatten([for op, m in try(s.Condition, {}) : keys(m)]) : k
+        if startswith(k, "aws:RequestTag/")
+      ]) == 0
+    ]) == 1
+    error_message = "CreateSecurityGroup must be allowed on this account's eu-west-2 VPCs without a request-tag condition."
+  }
+
+  # A request-tag condition on CreateSecurityGroup may only cover security
+  # groups: on a VPC it can never match (the TEAMBRAVO-83 deployment failure).
+  assert {
+    condition = alltrue([
+      for s in jsondecode(aws_iam_role_policy.load_balancer_controller.policy).Statement :
+      alltrue([
+        for r in flatten([s.Resource]) : r == "arn:aws:ec2:eu-west-2:111122223333:security-group/*"
+      ])
+      if contains(flatten([s.Action]), "ec2:CreateSecurityGroup") && length([
+        for k in flatten([for op, m in try(s.Condition, {}) : keys(m)]) : k
+        if startswith(k, "aws:RequestTag/")
+      ]) > 0
+    ])
+    error_message = "A request-tag condition on CreateSecurityGroup must apply to security groups only, never to a VPC."
+  }
+
+  # Every new security group must carry this cluster's tag
+  assert {
+    condition = length([
+      for s in jsondecode(aws_iam_role_policy.load_balancer_controller.policy).Statement : s
+      if contains(flatten([s.Action]), "ec2:CreateSecurityGroup") &&
+      anytrue([for r in flatten([s.Resource]) : strcontains(r, ":security-group/")])
+      ]) > 0 && alltrue([
+      for s in jsondecode(aws_iam_role_policy.load_balancer_controller.policy).Statement :
+      try(s.Condition.StringEquals["aws:RequestTag/elbv2.k8s.aws/cluster"], "") == "linkly-eks"
+      if contains(flatten([s.Action]), "ec2:CreateSecurityGroup") &&
+      anytrue([for r in flatten([s.Resource]) : r == "*" || strcontains(r, ":security-group/")])
+    ])
+    error_message = "Creating a security group must require the elbv2.k8s.aws/cluster tag set to linkly-eks."
+  }
+
+  # The VPC grant is for CreateSecurityGroup only
+  assert {
+    condition = alltrue([
+      for s in jsondecode(aws_iam_role_policy.load_balancer_controller.policy).Statement :
+      length(flatten([s.Action])) == 1 && flatten([s.Action])[0] == "ec2:CreateSecurityGroup"
+      if anytrue([for r in flatten([s.Resource]) : strcontains(r, ":vpc/")])
+    ])
+    error_message = "Statements on VPC resources may only allow ec2:CreateSecurityGroup."
+  }
 }
 
 override_resource {

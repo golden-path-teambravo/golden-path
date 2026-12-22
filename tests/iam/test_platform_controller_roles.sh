@@ -17,6 +17,7 @@ NLB="${ELB}:loadbalancer/net/k8s-traefik-traefik-0123456789/0123456789abcdef"
 ALB="${ELB}:loadbalancer/app/k8s-other-0123456789/0123456789abcdef"
 TG="${ELB}:targetgroup/k8s-traefik-traefik-0123456789/0123456789abcdef"
 SG="arn:aws:ec2:${REGION}:${ACCOUNT}:security-group/sg-0123456789abcdef0"
+VPC="arn:aws:ec2:${REGION}:${ACCOUNT}:vpc/vpc-0123456789abcdef0"
 
 failures=0
 
@@ -40,13 +41,15 @@ report() {
 }
 
 # check ROLE <allowed|denied> <description> <action> <resource> [context entries...]
+# Every real request carries aws:RequestedRegion, and the organisation denies
+# requests outside the approved regions. Without it the simulator reports that
+# denial for every check, so allowed checks fail and denied checks pass for the
+# wrong reason.
 check() {
   local role="$1" expected="$2" description="$3" action="$4" resource="$5"
   shift 5
-  local args=(--policy-source-arn "$role" --action-names "$action" --resource-arns "$resource")
-  if [[ $# -gt 0 ]]; then
-    args+=(--context-entries "$@")
-  fi
+  local args=(--policy-source-arn "$role" --action-names "$action" --resource-arns "$resource"
+    --context-entries "ContextKeyName=aws:RequestedRegion,ContextKeyValues=${REGION},ContextKeyType=string" "$@")
   report "$expected" "$description" "$(aws iam simulate-principal-policy "${args[@]}" \
     --query 'EvaluationResults[0].EvalDecision' --output text)"
 }
@@ -75,6 +78,16 @@ check "$LBC_ROLE" denied "Add an ingress rule to an unrelated security group" \
   ec2:AuthorizeSecurityGroupIngress "$SG"
 check "$LBC_ROLE" denied "Delete a security group it does not own" \
   ec2:DeleteSecurityGroup "$SG"
+# CreateSecurityGroup is authorised against the VPC and against the new group.
+# EC2 sends request tags only for the group, so the VPC is checked without them.
+check "$LBC_ROLE" allowed "Create a security group in a VPC (checked without request tags)" \
+  ec2:CreateSecurityGroup "$VPC"
+check "$LBC_ROLE" allowed "Create a security group tagged for ${CLUSTER}" \
+  ec2:CreateSecurityGroup "$SG" "$(tag RequestTag elbv2.k8s.aws/cluster "$CLUSTER")"
+check "$LBC_ROLE" denied "Create a security group without the cluster tag" \
+  ec2:CreateSecurityGroup "$SG"
+check "$LBC_ROLE" denied "Create a security group tagged for another cluster" \
+  ec2:CreateSecurityGroup "$SG" "$(tag RequestTag elbv2.k8s.aws/cluster other-eks)"
 check "$LBC_ROLE" denied "Attach a web ACL (ALB only)" \
   wafv2:AssociateWebACL "$ALB"
 check "$LBC_ROLE" denied "Create an IAM user" \

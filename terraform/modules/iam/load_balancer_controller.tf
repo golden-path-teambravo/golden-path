@@ -142,12 +142,24 @@ data "aws_iam_policy_document" "load_balancer_controller" {
     }
   }
 
-  # The controller's own security groups (NLB frontend and shared backend)
+  # The controller's own security groups (NLB frontend and shared backend).
+  # EC2 authorises CreateSecurityGroup twice: once for the VPC the group is
+  # created in, and once for the new group. Request tags are only present when
+  # the new group is checked, so a request-tag condition on the VPC can never
+  # match. The two resources therefore have separate statements. Both must
+  # allow the call, so every new group still needs this cluster's tag.
+  statement {
+    sid       = "CreateSecurityGroupInVpc"
+    effect    = "Allow"
+    actions   = ["ec2:CreateSecurityGroup"]
+    resources = ["arn:aws:ec2:${var.aws_region}:${local.lbc_account}:vpc/*"]
+  }
+
   statement {
     sid       = "CreateSecurityGroup"
     effect    = "Allow"
     actions   = ["ec2:CreateSecurityGroup"]
-    resources = [local.lbc_sg_arn, "arn:aws:ec2:${var.aws_region}:${local.lbc_account}:vpc/*"]
+    resources = [local.lbc_sg_arn]
 
     condition {
       test     = "StringEquals"
