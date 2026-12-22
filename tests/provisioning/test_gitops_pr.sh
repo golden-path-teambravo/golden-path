@@ -13,6 +13,7 @@ export REAL_PYTHON="$(command -v python3)"
 
 export GITOPS_REPO="golden-path-teambravo/golden-path-gitops"
 export ISSUE_NUMBER=68
+export PROGRESS_TOKEN="mock-platform-token"
 
 export IMAGE_REPOSITORY="123456789012.dkr.ecr.eu-west-2.amazonaws.com/linkly/ticket68-pr-test"
 export IMAGE_DIGEST="sha256:$(printf 'a%.0s' {1..64})"
@@ -62,8 +63,21 @@ case "$1 $2" in
       exit 1
     fi
 
-    jq -cn --arg url "$EXPECTED_PR_URL" '{url: $url, state: "OPEN"}' \
-      > "$MOCK_PR"
+    body=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --body)
+          body="$2"
+          shift 2
+          ;;
+        *)
+          shift
+          ;;
+      esac
+    done
+
+    jq -cn --arg url "$EXPECTED_PR_URL" --arg body "$body" \
+      '{url: $url, state: "OPEN", body: $body}' > "$MOCK_PR"
 
     echo "$EXPECTED_PR_URL"
     ;;
@@ -315,3 +329,52 @@ if git -C "$TEST_DIR/remote.git" show-ref --verify --quiet "refs/heads/feat/init
 fi
 
 echo "PASS: Resource collision rejected before branch push or PR creation."
+
+# A previously recorded PR must never be recreated if it becomes inaccessible.
+mv "$GITHUB_WORKSPACE/gitops" "$TEST_DIR/collision-checkout"
+
+cat > "$RUNNER_TEMP/service.json" <<'EOF'
+{
+  "service": "ticket68-pr-test",
+  "team": "links",
+  "type": "web",
+  "environments": ["dev", "prod"],
+  "size": "small"
+}
+EOF
+
+export IMAGE_REPOSITORY="123456789012.dkr.ecr.eu-west-2.amazonaws.com/linkly/ticket68-pr-test"
+export MOCK_PROGRESS="$TEST_DIR/mock-progress.json"
+export MOCK_PROGRESS_WRITES="$TEST_DIR/mock-progress-writes.log"
+export MOCK_PR="$TEST_DIR/missing-pr.json"
+export GITHUB_OUTPUT="$TEST_DIR/missing-pr-output"
+
+if run_workflow > "$TEST_DIR/missing-pr.log" 2>&1; then
+  cat "$TEST_DIR/missing-pr.log"
+  echo "FAIL: Missing recorded PR was not rejected."
+  exit 1
+fi
+
+grep -F "Previously recorded GitOps PR is missing or does not match." "$TEST_DIR/missing-pr.log"
+[[ ! -e "$MOCK_PR" ]]
+echo "PASS: Missing previously recorded GitOps PR rejected."
+
+# Do not reuse an open GitOps PR belonging to another service request.
+mv "$GITHUB_WORKSPACE/gitops" "$TEST_DIR/missing-pr-checkout"
+export MOCK_PROGRESS="$TEST_DIR/other-request-progress.json"
+export MOCK_PROGRESS_WRITES="$TEST_DIR/other-request-writes.log"
+export MOCK_PR="$TEST_DIR/other-request-pr.json"
+export GITHUB_OUTPUT="$TEST_DIR/other-request-output"
+
+jq -cn --arg url "$EXPECTED_PR_URL" \
+  '{url: $url, state: "OPEN", body: "Service request: golden-path-teambravo/golden-path#999."}' > "$MOCK_PR"
+
+if run_workflow > "$TEST_DIR/other-request.log" 2>&1; then
+  cat "$TEST_DIR/other-request.log"
+  echo "FAIL: PR belonging to another request was accepted."
+  exit 1
+fi
+
+grep -F "Existing GitOps PR belongs to a different request." "$TEST_DIR/other-request.log"
+[[ ! -e "$MOCK_PROGRESS" ]]
+echo "PASS: GitOps PR belonging to another request rejected."

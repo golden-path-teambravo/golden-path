@@ -34,6 +34,10 @@ jobs:
       contents: read
       issues: write
 
+    outputs:
+      service: ${{ steps.request.outputs.service }}
+      team: ${{ steps.request.outputs.team }}
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
@@ -127,8 +131,52 @@ jobs:
       - name: Create Repository
         env:
           TOKEN: ${{ steps.create-token.outputs.token }}
+          PROGRESS_TOKEN: ${{ github.token }}
           SERVICE: ${{ steps.request.outputs.service }}
         run: |
+          set -euo pipefail
+
+          SAVED_REPO=$(GH_TOKEN="$PROGRESS_TOKEN" python3 -m scripts.provisioning.request_progress read "$ISSUE" |
+            jq -r '.steps.repository_created.reference // empty')
+
+          EXPECTED_REPO="https://github.com/$ORG/$SERVICE"
+
+          if [[ -n "$SAVED_REPO" && "$SAVED_REPO" != "$EXPECTED_REPO" ]]; then
+            echo "::error::Saved repository reference does not match this request."
+            exit 1
+          fi
+
+          # Check existing resources before attempting creation.
+          status=$(curl -sS -o "$RUNNER_TEMP/existing-repo.json" -w '%{http_code}' \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "$API/repos/$ORG/$SERVICE")
+
+          case "$status" in
+            200)
+              description=$(jq -r '.description // ""' "$RUNNER_TEMP/existing-repo.json")
+
+              if [[ "$description" != "Created by service request #$ISSUE" ]]; then
+                echo "::error::Existing repository belongs to a different request."
+                exit 1
+              fi
+
+              echo "Reusing existing repository $ORG/$SERVICE"
+              exit 0
+              ;;
+            404)
+              if [[ -n "$SAVED_REPO" ]]; then
+                echo "::error::Previously recorded repository is missing or inaccessible."
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error::Repository lookup failed (HTTP $status)."
+              exit 1
+              ;;
+          esac
+
           body=$(jq -nc --arg n "$SERVICE" --arg d "Created by service request #$ISSUE" \
             '{name: $n, description: $d, private: true}')
 
@@ -164,20 +212,44 @@ jobs:
         id: repo
         env:
           GH_TOKEN: ${{ steps.publish-token.outputs.token }}
+          PROGRESS_TOKEN: ${{ github.token }}
           SERVICE: ${{ steps.request.outputs.service }}
         run: |
+          set -euo pipefail
+
           description=$(gh api "repos/$ORG/$SERVICE" --jq '.description // ""')
           if [[ "$description" != "Created by service request #$ISSUE" ]]; then
             echo "::error::$ORG/$SERVICE was not created by request #$ISSUE. Nothing was changed."
             exit 1
           fi
 
-          if gh api "repos/$ORG/$SERVICE/branches/main" --silent 2>/dev/null; then
-            echo "published=true" >> "$GITHUB_OUTPUT"
-            echo "$ORG/$SERVICE already has code on main; it will not be overwritten."
-          else
-            echo "published=false" >> "$GITHUB_OUTPUT"
-          fi
+          status=$(curl -sS -o "$RUNNER_TEMP/main-branch.json" -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "$API/repos/$ORG/$SERVICE/branches/main")
+
+          case "$status" in
+            200)
+              echo "published=true" >> "$GITHUB_OUTPUT"
+              echo "$ORG/$SERVICE already has code on main; it will not be overwritten."
+              ;;
+            404)
+              SAVED_SOURCE=$(GH_TOKEN="$PROGRESS_TOKEN" python3 -m scripts.provisioning.request_progress read "$ISSUE" |
+                jq -r '.steps.source_published.reference // empty')
+
+              if [[ -n "$SAVED_SOURCE" ]]; then
+                echo "::error::Previously recorded source is missing; refusing to regenerate."
+                exit 1
+              fi
+
+              echo "published=false" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "::error::Repository branch lookup failed (HTTP $status)."
+              exit 1
+              ;;
+          esac
 
       - name: Record Repository Progress
         env:
@@ -293,3 +365,38 @@ jobs:
         run: |
           gh issue comment "$ISSUE" --repo "$GITHUB_REPOSITORY" --body \
             "**Service repository setup failed.** See the run for details: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+  request-ecr:
+    name: Propose ECR Infrastructure
+    needs: create
+    if: >-
+      github.repository == 'golden-path-teambravo/golden-path' &&
+      github.ref == 'refs/heads/main' &&
+      needs.create.result == 'success'
+    runs-on: ubuntu-24.04
+    environment: self-service
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    env:
+      SERVICE: ${{ needs.create.outputs.service }}
+      TEAM: ${{ needs.create.outputs.team }}
+    steps:
+      - name: Checkout Platform Automation
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+
+      - name: Checkout Platform Main for ECR PR
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          ref: main
+          path: ecr-platform
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Propose ECR Request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/provisioning/propose_ecr_request.sh "$ISSUE" "$SERVICE" "$TEAM"

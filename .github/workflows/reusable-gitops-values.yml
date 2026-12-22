@@ -140,6 +140,7 @@ jobs:
         working-directory: gitops
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PROGRESS_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
@@ -170,11 +171,32 @@ jobs:
             --head "$BRANCH" \
             --base main \
             --state all \
-            --json url,state \
+            --json url,state,body \
             --jq '.[0] // empty')
 
           PR_URL=$(jq -r '.url // empty' <<< "$EXISTING_PR")
           PR_STATE=$(jq -r '.state // empty' <<< "$EXISTING_PR")
+
+          SAVED_PR=$(
+            cd "$GITHUB_WORKSPACE"
+            GH_TOKEN="$PROGRESS_TOKEN" "$PYTHON" -m scripts.provisioning.request_progress \
+              read "$ISSUE_NUMBER" | jq -r '.steps.gitops_pr_created.reference // empty'
+          )
+
+          if [[ -n "$SAVED_PR" && "$SAVED_PR" != "$PR_URL" ]]; then
+            echo "::error::Previously recorded GitOps PR is missing or does not match."
+            exit 1
+          fi
+
+          if [[ -n "$PR_URL" ]]; then
+            PR_BODY=$(jq -r '.body // ""' <<< "$EXISTING_PR")
+            MARKER="Service request: golden-path-teambravo/golden-path#${ISSUE_NUMBER}."
+
+            if [[ "$PR_BODY" != *"$MARKER"* ]]; then
+              echo "::error::Existing GitOps PR belongs to a different request."
+              exit 1
+            fi
+          fi
 
           # Do not recreate a service after its initial PR was merged.
           if [[ "$PR_STATE" == "MERGED" ]]; then
