@@ -244,7 +244,7 @@ The CI/CD owner uses the plan and apply role ARN outputs as `role-to-assume` in 
 
 ### Project DNS zone
 
-Foundation also holds the project's public Route 53 hosted zone (`modules/dns_zone`). It is created only when `project_domain` is set; the default, `null`, creates nothing. Its outputs are `project_zone_id`, `project_zone_arn`, `project_zone_name` and `project_zone_name_servers`. Ownership, delegation and adopting an existing zone are described in [DNS](../docs/architecture/dns.md).
+Foundation also holds the project's public Route 53 hosted zone (`modules/dns_zone`). Its domain is `project-hub.click`, the default of `project_domain` (a null domain creates no zone). Its outputs are `project_zone_id`, `project_zone_arn`, `project_zone_name` and `project_zone_name_servers`. Ownership, delegation and adopting an existing zone are described in [DNS](../docs/architecture/dns.md).
 
 ## ECR repositories
 

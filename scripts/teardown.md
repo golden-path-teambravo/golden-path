@@ -88,7 +88,7 @@ A successful inventory does not prove zero remaining costs. Review the output an
 | Deliberately retained or potentially remaining | Cost |
 |---|---|
 | IAM roles, policies, boundaries and GitHub OIDC | No direct IAM charge |
-| Route 53 hosted zone for the project domain (foundation, once a domain is set) | Monthly hosted zone and query charges |
+| Route 53 hosted zone for `project-hub.click` (foundation) | Monthly hosted zone and query charges |
 | S3 state, versions and requests | Storage and request charges |
 | Retained EBS volumes and snapshots | Storage charges |
 | ECR images and CloudWatch logs | Storage and applicable service charges |

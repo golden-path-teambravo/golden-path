@@ -1,7 +1,6 @@
-# Offline check that foundation creates nothing for DNS while project_domain is
-# unset (TEAMBRAVO-84). Plan only, with fake credentials: the account lookup is
-# overridden, so a plan that read any other AWS resource would fail. Run from
-# terraform/foundation:
+# Offline checks of the project domain in foundation (TEAMBRAVO-84). Plan only,
+# with fake credentials: the account lookup is overridden, so a plan that read
+# any other AWS resource would fail. Run from terraform/foundation:
 #   terraform init -backend=false && terraform test
 
 provider "aws" {
@@ -19,8 +18,25 @@ override_data {
   values = { account_id = "111122223333" }
 }
 
+run "agreed_domain_plans_its_zone" {
+  command = plan
+
+  assert {
+    condition     = var.project_domain == "project-hub.click"
+    error_message = "project_domain must stay the agreed domain, project-hub.click, unless changed through a reviewed PR."
+  }
+  assert {
+    condition     = output.project_zone_name == "project-hub.click"
+    error_message = "Foundation must plan the hosted zone for the agreed domain."
+  }
+}
+
 run "no_domain_creates_no_zone" {
   command = plan
+
+  variables {
+    project_domain = null
+  }
 
   assert {
     condition = (
