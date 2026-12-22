@@ -47,6 +47,16 @@ AWS side (Terraform):
      ./scripts/bootstrap-platform.sh
    ```
 
+   The script needs Bash 4 or newer and stops with an error, before contacting AWS or the cluster, on an older shell. macOS ships Bash 3.2, so on a Mac install Homebrew Bash and run the script with it, keeping the same variables:
+
+   ```bash
+   brew install bash
+   export AWS_PROFILE=linkly
+   aws login --profile linkly
+   AWS_ACCOUNT_ID=264724983119 CLUSTER_NAME=linkly-eks AWS_REGION=eu-west-2 \
+     "$(brew --prefix bash)/bin/bash" scripts/bootstrap-platform.sh
+   ```
+
    The script refuses to run if `kubernetes/platform/` or the script has uncommitted changes. It downloads both charts and checks their SHA-256 before contacting AWS. It then checks the account, that the cluster is `ACTIVE` and that the controller's Pod Identity association exists, and installs into a private kubeconfig. It installs in order: namespaces, the controller, then Traefik. Finally it waits for the NLB address. It deletes nothing and can be run again.
 4. **Argo CD bootstrap** (`scripts/bootstrap-argocd.sh`), so services with an Ingress are synced after Traefik exists.
 

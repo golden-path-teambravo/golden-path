@@ -22,6 +22,22 @@
 #   CHART_DIR        optional folder that already holds the chart files; they
 #                    are still checked against charts.lock
 # AWS credentials come from the environment, for example AWS_PROFILE=linkly.
+#
+# Needs Bash 4 or newer (associative arrays). macOS ships Bash 3.2, so Mac
+# users run it with Homebrew Bash; see kubernetes/platform/README.md.
+
+# Checked first, before anything else runs. Uses only syntax that Bash 3.2 and
+# POSIX sh can parse, so an older shell reaches this message, not a syntax error.
+if [ -z "${BASH_VERSION:-}" ] || [ "${BASH_VERSINFO:-0}" -lt 4 ]; then
+  echo "error: bootstrap-platform.sh needs Bash 4 or newer; this shell is Bash ${BASH_VERSION:-(not Bash)}." >&2
+  echo "On macOS, which ships Bash 3.2, install Homebrew Bash and run the script with it:" >&2
+  echo "  brew install bash" >&2
+  # shellcheck disable=SC2016 # the command is printed for the user, not run
+  echo '  "$(brew --prefix bash)/bin/bash" scripts/bootstrap-platform.sh' >&2
+  echo "Nothing was changed." >&2
+  exit 1
+fi
+
 set -euo pipefail
 
 : "${AWS_ACCOUNT_ID:?AWS_ACCOUNT_ID must be set}"
