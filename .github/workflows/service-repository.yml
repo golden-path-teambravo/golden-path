@@ -261,6 +261,16 @@ jobs:
           python3 -m scripts.provisioning.request_progress record \
             "$ISSUE" repository_created "https://github.com/$ORG/$SERVICE"
 
+      - name: Record Repository Progress
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SERVICE: ${{ steps.request.outputs.service }}
+        run: |
+          set -euo pipefail
+
+          python3 -m scripts.provisioning.request_progress record \
+            "$ISSUE" repository_created "https://github.com/$ORG/$SERVICE"
+
       - name: Generate Service Code
         if: steps.repo.outputs.published == 'false'
         env:
