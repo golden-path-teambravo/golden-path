@@ -29,6 +29,10 @@ case "$1 $2" in
     ;;
   "pr create")
     [[ ! -e "$MOCK_PR" ]]
+    if [[ "${MOCK_FAIL_PR:-false}" == true ]]; then
+      echo "Simulated ECR PR creation failure" >&2
+      exit 1
+    fi
     body=""
     while [[ $# -gt 0 ]]; do
       if [[ "$1" == "--body" ]]; then
@@ -53,6 +57,13 @@ case "$1 $2" in
         jq -ce '[{id:1,user:{login:"github-actions[bot]"},body:.body}]' > "$MOCK_PROGRESS"
         jq '.[0]' "$MOCK_PROGRESS"
         echo POST >> "$MOCK_PROGRESS_WRITES"
+        ;;
+      PATCH)
+        [[ "$4" == "repos/golden-path-teambravo/golden-path/issues/comments/1" ]]
+        [[ -e "$MOCK_PROGRESS" ]]
+        jq -ce '[{id:1,user:{login:"github-actions[bot]"},body:.body}]' > "$MOCK_PROGRESS"
+        jq '.[0]' "$MOCK_PROGRESS"
+        echo PATCH >> "$MOCK_PROGRESS_WRITES"
         ;;
       *) echo "Unexpected progress operation" >&2; exit 1 ;;
     esac
@@ -131,3 +142,63 @@ fi
 grep -F 'Previously recorded ECR request is missing or does not match' "$TEST_DIR/missing.log"
 [[ ! -e "$MOCK_PR" ]]
 echo "PASS: Missing previously recorded ECR PR rejected."
+
+# Simulate /retry after successful repository setup and failed ECR PR creation.
+# Reuse the real progress tracker and ECR script from the workflow.
+SERVICE=ticket71-ecr-retry
+BRANCH="feat/ecr-request-$SERVICE"
+export MOCK_PR="$TEST_DIR/recovery-pr.json"
+export MOCK_PROGRESS="$TEST_DIR/recovery-progress.json"
+export MOCK_PROGRESS_WRITES="$TEST_DIR/recovery-writes"
+REPO_URL="https://github.com/golden-path-teambravo/$SERVICE"
+(
+  cd "$ROOT"
+  python3 -m scripts.provisioning.request_progress record 70 repository_created "$REPO_URL"
+)
+export MOCK_FAIL_PR=true
+if run_once > "$TEST_DIR/failure.log" 2>&1; then
+  echo "FAIL: Deliberate PR creation failure was not propagated." >&2
+  exit 1
+fi
+grep -F 'Simulated ECR PR creation failure' "$TEST_DIR/failure.log"
+(
+  cd "$ROOT"
+  python3 -m scripts.provisioning.request_progress read 70
+) | jq -e --arg repo "$REPO_URL" '
+  .steps.repository_created.reference == $repo and
+  .steps.ecr_request_created.status == "pending"
+' >/dev/null
+[[ ! -e "$MOCK_PR" ]]
+FAILED_SHA=$(git -C "$TEST_DIR/remote.git" rev-parse "refs/heads/$BRANCH")
+
+# Exercise the /retry authorisation CLI with an approved current issue.
+cat > "$RUNNER_TEMP/current-issue.json" <<'EOF'
+{"number":70,"state":"open","user":{"login":"developer"},"labels":[{"name":"approved"},{"name":"service-request"}],"body":"Synthetic request"}
+EOF
+cat > "$RUNNER_TEMP/retry-event.json" <<'EOF'
+{"repository":{"full_name":"golden-path-teambravo/golden-path"},"action":"created","issue":{"number":70,"user":{"login":"developer"},"body":"Synthetic request"},"sender":{"login":"reviewer"},"comment":{"user":{"login":"reviewer"},"body":"/retry"}}
+EOF
+(
+  cd "$ROOT"
+  ISSUE=70 APPROVERS=reviewer GITHUB_EVENT_NAME=issue_comment \
+    GITHUB_EVENT_PATH="$RUNNER_TEMP/retry-event.json" \
+    GITHUB_OUTPUT="$RUNNER_TEMP/retry-auth-output" \
+    python3 -m scripts.provisioning.request_retry
+)
+grep -Fx 'requester=developer' "$RUNNER_TEMP/retry-auth-output"
+
+# The next authorised invocation runs the same idempotent setup step.
+export MOCK_FAIL_PR=false
+run_once
+RECOVERED_SHA=$(git -C "$TEST_DIR/remote.git" rev-parse "refs/heads/$BRANCH")
+[[ "$FAILED_SHA" == "$RECOVERED_SHA" ]]
+(
+  cd "$ROOT"
+  python3 -m scripts.provisioning.request_progress read 70
+) | jq -e --arg repo "$REPO_URL" --arg pr "$EXPECTED_PR_URL" '
+  .steps.repository_created.reference == $repo and
+  .steps.ecr_request_created.reference == $pr and
+  .steps.ecr_request_created.status == "succeeded"
+' >/dev/null
+[[ "$(cat "$MOCK_PROGRESS_WRITES")" == "$(printf 'POST\nPATCH')" ]]
+echo "PASS: Failed ECR step resumed; completed repository progress and original ECR branch preserved."
