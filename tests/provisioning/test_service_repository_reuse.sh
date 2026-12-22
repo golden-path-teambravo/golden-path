@@ -68,7 +68,12 @@ case "$method" in
     printf '%s\n' "$body" > "$MOCK_REPO"
     cp "$MOCK_REPO" "$output"
     echo POST >> "$MOCK_POSTS"
-    echo 201
+    if [[ "${MOCK_AMBIGUOUS_POST:-false}" == true ]]; then
+      # GitHub created the repository, but the response reports a server error.
+      echo 503
+    else
+      echo 201
+    fi
     ;;
   *) exit 1 ;;
 esac
@@ -91,3 +96,12 @@ fi
 grep -F 'Existing repository belongs to a different request' "$TEST_DIR/conflict.log"
 [[ "$(cat "$MOCK_POSTS")" == "POST" ]]
 echo "PASS: Repository belonging to another request rejected."
+
+# A transient POST error may conceal successful creation. Recheck before retry.
+export ISSUE=70 SERVICE=ticket71-ambiguous-test
+export MOCK_REPO="$TEST_DIR/ambiguous-repo.json"
+export MOCK_POSTS="$TEST_DIR/ambiguous-posts"
+export MOCK_AMBIGUOUS_POST=true
+bash "$TEST_DIR/create.sh"
+[[ "$(cat "$MOCK_POSTS")" == "POST" ]]
+echo "PASS: Ambiguous repository creation recovered without a second POST."
