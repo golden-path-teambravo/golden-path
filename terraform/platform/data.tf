@@ -17,3 +17,7 @@ data "aws_iam_role" "worker" {
 data "aws_iam_role" "sqs_monitoring" {
   name = "${local.project_name}-sqs-monitoring-role"
 }
+
+data "aws_iam_role" "load_balancer_controller" {
+  name = "${local.project_name}-aws-load-balancer-controller-role"
+}

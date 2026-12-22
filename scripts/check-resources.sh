@@ -96,6 +96,8 @@ check "EC2 instances" aws ec2 describe-instances --filters 'Name=instance-state-
 check "NAT gateways" aws ec2 describe-nat-gateways --filter 'Name=state,Values=pending,available,deleting' --query 'NatGateways[].{ID:NatGatewayId,State:State,VPC:VpcId}' --output json
 check "Application and network load balancers" aws elbv2 describe-load-balancers --query 'LoadBalancers[].{Name:LoadBalancerName,Type:Type,VPC:VpcId}' --output json
 check "Classic load balancers" aws elb describe-load-balancers --query 'LoadBalancerDescriptions[].{Name:LoadBalancerName,VPC:VPCId}' --output json
+check "Target groups" aws elbv2 describe-target-groups --query 'TargetGroups[].{Name:TargetGroupName,VPC:VpcId}' --output json
+check "AWS Load Balancer Controller security groups" aws ec2 describe-security-groups --filters 'Name=tag-key,Values=elbv2.k8s.aws/cluster' --query 'SecurityGroups[].{ID:GroupId,Name:GroupName,VPC:VpcId}' --output json
 check "Elastic IP addresses" aws ec2 describe-addresses --query 'Addresses[].{IP:PublicIp,Allocation:AllocationId}' --output json
 check "VPC endpoints" aws ec2 describe-vpc-endpoints --query 'VpcEndpoints[].{ID:VpcEndpointId,Type:VpcEndpointType,State:State}' --output json
 check "VPCs" aws ec2 describe-vpcs --query 'Vpcs[].{ID:VpcId,Default:IsDefault}' --output json
@@ -142,6 +144,10 @@ for role in eks_cluster eks_node vpc_cni terraform_plan terraform_apply; do
     check_iam "IAM role: $ROLE_NAME" aws_iam_role "$role" \
         aws iam get-role --role-name "$ROLE_NAME" --query 'Role.{ARN:Arn,Boundary:PermissionsBoundary.PermissionsBoundaryArn}' --output json
 done
+
+# Platform controller roles use different resource and role names.
+check_iam "IAM role: linkly-aws-load-balancer-controller-role" aws_iam_role load_balancer_controller \
+    aws iam get-role --role-name linkly-aws-load-balancer-controller-role --query 'Role.{ARN:Arn,Boundary:PermissionsBoundary.PermissionsBoundaryArn}' --output json
 
 # Verify the Terraform automation permissions boundaries.
 for boundary in plan_boundary foundation_boundary; do

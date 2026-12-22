@@ -1,0 +1,184 @@
+"""Render checks for the platform controllers (TEAMBRAVO-83).
+
+Renders the pinned charts with the values in kubernetes/platform/ using real
+`helm template`, then checks what Kubernetes would receive.
+Usage: test_render.py REPO_ROOT CHART_DIR
+"""
+import os
+import subprocess
+import sys
+import tarfile
+
+import yaml
+
+REPO, CHARTS = sys.argv[1:3]
+PLATFORM = os.path.join(REPO, "kubernetes", "platform")
+passed = failed = 0
+
+
+def expect(name, ok, detail=""):
+    global passed, failed
+    if ok:
+        passed += 1
+        print(f"PASS  {name}")
+    else:
+        failed += 1
+        print(f"FAIL  {name}" + (f"  -> {detail}" if detail else ""))
+
+
+def lock():
+    entries = {}
+    for line in open(os.path.join(PLATFORM, "charts.lock"), encoding="utf-8"):
+        if line.strip() and not line.startswith("#"):
+            release, namespace, chart, version, repo, sha = line.split()
+            entries[release] = dict(namespace=namespace, chart=chart, version=version, repo=repo, sha=sha)
+    return entries
+
+
+LOCK = lock()
+
+
+def render(release, *extra):
+    e = LOCK[release]
+    out = subprocess.run(
+        ["helm", "template", release, os.path.join(CHARTS, f"{e['chart']}-{e['version']}.tgz"),
+         "--namespace", e["namespace"], "--values", os.path.join(PLATFORM, release, "values.yaml"), *extra],
+        check=True, capture_output=True, text=True).stdout
+    return [d for d in yaml.safe_load_all(out) if d]
+
+
+def one(docs, kind):
+    found = [d for d in docs if d["kind"] == kind]
+    return found[0] if len(found) == 1 else None
+
+
+def kinds(docs):
+    return sorted({d["kind"] for d in docs})
+
+
+def restricted(pod_spec):
+    pod = pod_spec.get("securityContext") or {}
+    for c in pod_spec["containers"]:
+        sc = c.get("securityContext") or {}
+        seccomp = (sc.get("seccompProfile") or pod.get("seccompProfile") or {}).get("type")
+        if not (sc.get("allowPrivilegeEscalation") is False and "ALL" in (sc.get("capabilities") or {}).get("drop", [])
+                and (sc.get("runAsNonRoot") or pod.get("runAsNonRoot")) and seccomp == "RuntimeDefault"
+                and not sc.get("privileged")):
+            return False
+    return not pod_spec.get("hostNetwork") and not any("hostPath" in v for v in pod_spec.get("volumes", []))
+
+
+print("== charts.lock")
+expect("two charts, controller first", list(LOCK) == ["aws-load-balancer-controller", "traefik"], list(LOCK))
+for release, e in LOCK.items():
+    path = os.path.join(CHARTS, f"{e['chart']}-{e['version']}.tgz")
+    with tarfile.open(path) as t:
+        meta = yaml.safe_load(t.extractfile(f"{e['chart']}/Chart.yaml"))
+    expect(f"{release}: chart file is {e['chart']} {e['version']}", meta["name"] == e["chart"] and meta["version"] == e["version"])
+    expect(f"{release}: https repository", e["repo"].startswith("https://"))
+    expect(f"{release}: release namespace has its own values folder", os.path.isfile(os.path.join(PLATFORM, release, "values.yaml")))
+
+print("== namespaces")
+ns = {d["metadata"]["name"]: d for d in yaml.safe_load_all(open(os.path.join(PLATFORM, "namespaces.yaml"), encoding="utf-8")) if d}
+expect("namespaces for both releases", set(ns) == {e["namespace"] for e in LOCK.values()}, sorted(ns))
+for name, d in ns.items():
+    labels = d["metadata"].get("labels", {})
+    expect(f"{name}: Pod Security restricted (enforce, audit, warn)",
+           all(labels.get(f"pod-security.kubernetes.io/{m}") == "restricted" for m in ("enforce", "audit", "warn")))
+
+print("== Traefik")
+t = render("traefik")
+expect("only the expected kinds (no CRD routes, Gateway, dashboard route or Secret)",
+       kinds(t) == ["ClusterRole", "ClusterRoleBinding", "Deployment", "IngressClass", "PodDisruptionBudget",
+                    "Role", "RoleBinding", "Service", "ServiceAccount"], kinds(t))
+svc = one(t, "Service")
+dep = one(t, "Deployment")
+pod = dep["spec"]["template"]["spec"]
+c = pod["containers"][0]
+args = c["args"]
+ann = svc["metadata"].get("annotations", {})
+expect("one Service, type LoadBalancer", svc is not None and svc["spec"]["type"] == "LoadBalancer")
+expect("Service is handled by the AWS Load Balancer Controller (NLB class)",
+       svc["spec"].get("loadBalancerClass") == "service.k8s.aws/nlb")
+expect("internet-facing NLB with IP targets",
+       ann.get("service.beta.kubernetes.io/aws-load-balancer-scheme") == "internet-facing"
+       and ann.get("service.beta.kubernetes.io/aws-load-balancer-nlb-target-type") == "ip")
+ports = {p["port"]: p for p in svc["spec"]["ports"]}
+expect("Service exposes exactly 80 (web) and 443 (websecure), TCP",
+       sorted(ports) == [80, 443] and ports[80]["targetPort"] == "web" and ports[443]["targetPort"] == "websecure"
+       and all(p.get("protocol", "TCP") == "TCP" for p in ports.values()), sorted(ports))
+cports = {p["name"]: p["containerPort"] for p in c["ports"]}
+expect("web and websecure target container ports 8000 and 8443",
+       cports.get("web") == 8000 and cports.get("websecure") == 8443, cports)
+expect("entry points listen on the container ports",
+       "--entryPoints.web.address=:8000/tcp" in args and "--entryPoints.websecure.address=:8443/tcp" in args)
+# Health check: the NLB calls the same endpoint as the pod's readiness probe
+hc_port = ann.get("service.beta.kubernetes.io/aws-load-balancer-healthcheck-port")
+hc_path = ann.get("service.beta.kubernetes.io/aws-load-balancer-healthcheck-path")
+expect("NLB health check is HTTP",
+       ann.get("service.beta.kubernetes.io/aws-load-balancer-healthcheck-protocol") == "HTTP")
+expect("health check port is the traefik entry point's container port",
+       hc_port is not None and int(hc_port) == cports.get("traefik") and f"--entryPoints.traefik.address=:{hc_port}/tcp" in args,
+       (hc_port, cports.get("traefik")))
+expect("ping is enabled and served on the traefik entry point (the default)",
+       "--ping=true" in args and not any(a.startswith("--ping.entrypoint") for a in args))
+rp = c["readinessProbe"]["httpGet"]
+expect("health check path and port match the readiness probe (/ping)",
+       hc_path == "/ping" and rp["path"] == hc_path and str(rp["port"]) == str(hc_port), (hc_path, rp))
+expect("the health check port is not exposed on the NLB", int(hc_port) not in [p["port"] for p in svc["spec"]["ports"]]
+       and "traefik" not in [p["targetPort"] for p in svc["spec"]["ports"]])
+expect("no dashboard or insecure API",
+       "--api.dashboard=false" in args and not any(a.startswith("--api.insecure") for a in args)
+       and not any(a.startswith("--api.debug") for a in args))
+expect("Kubernetes Ingress provider only (no CRD or Gateway provider)",
+       "--providers.kubernetesingress" in args
+       and not any(a.startswith(("--providers.kubernetescrd", "--providers.kubernetesgateway")) for a in args))
+expect("ExternalName Services not allowed",
+       not any(a.startswith("--providers.kubernetesingress.allowexternalnameservices") for a in args))
+expect("Ingress status publishes the Traefik Service address",
+       "--providers.kubernetesingress.ingressendpoint.publishedservice=traefik/traefik" in args)
+expect("no HTTP to HTTPS redirect (keeps port 80 open for HTTP-01)",
+       not any("redirect" in a.lower() for a in args))
+expect("no version check or usage reporting",
+       "--global.checkNewVersion=false" in args and not any(a.startswith("--global.sendanonymoususage=true") for a in args))
+ic = one(t, "IngressClass")
+expect("IngressClass traefik, not the default class",
+       ic["metadata"]["name"] == "traefik" and ic["spec"]["controller"] == "traefik.io/ingress-controller"
+       and ic["metadata"].get("annotations", {}).get("ingressclass.kubernetes.io/is-default-class") == "false")
+expect("two replicas with a disruption budget",
+       dep["spec"]["replicas"] == 2 and one(t, "PodDisruptionBudget")["spec"].get("maxUnavailable") == 1)
+expect("pods meet Pod Security restricted", restricted(pod))
+expect("resource requests set", bool((c.get("resources") or {}).get("requests")))
+
+print("== AWS Load Balancer Controller")
+lbc = render("aws-load-balancer-controller", "--set-string", "clusterName=linkly-eks",
+             "--set-string", "region=eu-west-2", "--set-string", "vpcId=vpc-0123456789abcdef0")
+ld = one(lbc, "Deployment")
+lpod = ld["spec"]["template"]["spec"]
+largs = lpod["containers"][0]["args"]
+expect("cluster, region and VPC come from the bootstrap",
+       {"--cluster-name=linkly-eks", "--aws-region=eu-west-2", "--aws-vpc-id=vpc-0123456789abcdef0"} <= set(largs))
+expect("only watches the traefik namespace", "--watch-namespace=traefik" in largs)
+expect("ignores the ingress class annotation", "--disable-ingress-class-annotation=true" in largs)
+expect("no IngressClass or IngressClassParams created",
+       not any(d["kind"] in ("IngressClass", "IngressClassParams") for d in lbc))
+hooks = [h["name"] for d in lbc if d["kind"].endswith("WebhookConfiguration") for h in d["webhooks"]]
+expect("no Service mutator webhook (never claims other LoadBalancer Services)",
+       not any(h.startswith("mservice") for h in hooks), hooks)
+expect("no Ingress validation webhook (Ingress changes never depend on the controller)",
+       "vingress.elbv2.k8s.aws" not in hooks, hooks)
+expect("default scheme for unannotated Services is internal", "--default-load-balancer-scheme=internal" in largs)
+expect("Shield and WAF calls are off",
+       {"--enable-shield=false", "--enable-waf=false", "--enable-wafv2=false"} <= set(largs))
+tags = next((a.split("=", 1)[1] for a in largs if a.startswith("--default-tags=")), "")
+expect("the four mandatory tags on everything it creates",
+       {kv.split("=")[0] for kv in tags.split(",") if kv} >= {"team", "service", "environment", "cost-centre"}, tags)
+sa = one(lbc, "ServiceAccount")
+expect("service account aws-load-balancer-controller, Pod Identity (no IRSA annotation)",
+       sa["metadata"]["name"] == "aws-load-balancer-controller"
+       and "eks.amazonaws.com/role-arn" not in (sa["metadata"].get("annotations") or {}))
+expect("pods meet Pod Security restricted", restricted(lpod))
+
+print()
+print(f"{passed} passed, {failed} failed")
+sys.exit(1 if failed else 0)

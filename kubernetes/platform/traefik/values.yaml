@@ -1,0 +1,100 @@
+# Traefik chart 43.3.1 (Traefik v3.8.2), installed by scripts/bootstrap-platform.sh
+# (TEAMBRAVO-83). Only settings that differ from the chart defaults are listed.
+#
+# Traffic: internet -> one NLB (TCP 80 and 443, IP targets) -> Traefik pods
+# (container ports 8000 and 8443) -> Ingresses with class "traefik".
+# The NLB health check calls /ping on Traefik's internal "traefik" entry point
+# (container port 8080), which the chart also uses for its own probes. Port
+# 8080 is not part of the Service, so it is never exposed on the NLB.
+
+deployment:
+  replicas: 2
+
+podDisruptionBudget:
+  enabled: true
+  maxUnavailable: 1
+
+# Spread the two replicas over different nodes when possible
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+    labelSelector:
+      matchLabels:
+        app.kubernetes.io/name: traefik
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    memory: 256Mi
+
+# Squad Ingresses must name the class; Traefik is not the default class
+ingressClass:
+  enabled: true
+  isDefaultClass: false
+  name: traefik
+
+# No dashboard or API, on any entry point
+api:
+  dashboard: false
+ingressRoute:
+  dashboard:
+    enabled: false
+
+global:
+  checkNewVersion: false
+  sendAnonymousUsage: false
+
+# Kubernetes Ingress only: no IngressRoute (CRD) or Gateway API routing
+providers:
+  kubernetesCRD:
+    enabled: false
+  kubernetesIngress:
+    enabled: true
+    allowExternalNameServices: false
+    # Ingress status carries the NLB address (used later by ExternalDNS)
+    publishedService:
+      enabled: true
+  kubernetesGateway:
+    enabled: false
+gateway:
+  enabled: false
+gatewayClass:
+  enabled: false
+
+# HTTP stays plain HTTP: no redirect to HTTPS, so the HTTP-01 challenge
+# (TEAMBRAVO-86) can reach port 80.
+ports:
+  traefik:
+    port: 8080
+    expose:
+      default: false
+  web:
+    port: 8000
+    exposedPort: 80
+    expose:
+      default: true
+  websecure:
+    port: 8443
+    exposedPort: 443
+    expose:
+      default: true
+  metrics:
+    expose:
+      default: false
+
+service:
+  annotations:
+    # Created by the AWS Load Balancer Controller: internet-facing NLB in the
+    # public subnets (kubernetes.io/role/elb), traffic sent to pod IPs in the
+    # private subnets
+    service.beta.kubernetes.io/aws-load-balancer-scheme: internet-facing
+    service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip
+    service.beta.kubernetes.io/aws-load-balancer-healthcheck-protocol: HTTP
+    service.beta.kubernetes.io/aws-load-balancer-healthcheck-port: "8080"
+    service.beta.kubernetes.io/aws-load-balancer-healthcheck-path: /ping
+  spec:
+    type: LoadBalancer
+    loadBalancerClass: service.k8s.aws/nlb

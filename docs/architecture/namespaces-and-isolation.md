@@ -34,7 +34,7 @@ We would choose separate clusters only for compliance needs, a larger budget, or
 | Namespace | Purpose |
 |---|---|
 | `<squad>-dev`, `<squad>-prod` | Squad services. Squads: links, analytics, accounts, growth, integrations, mobile (12 namespaces) |
-| `argocd`, `traefik`, `cert-manager`, `external-dns`, `monitoring` | Platform tools, owned by the platform team |
+| `argocd`, `traefik`, `aws-load-balancer-controller`, `cert-manager`, `external-dns`, `monitoring` | Platform tools, owned by the platform team. `traefik` and `aws-load-balancer-controller` are created by the platform bootstrap with Pod Security `restricted` (see [platform ingress](../../kubernetes/platform/README.md)) |
 | `kube-system` | EKS add-ons (VPC CNI, CoreDNS, kube-proxy, Pod Identity agent) |
 
 Every squad namespace is labelled `team: <squad>` and `environment: dev|prod`. These match the shared Helm chart's pod labels and the Alertmanager routing by `team` label.
@@ -102,6 +102,8 @@ The three t3.medium workers give about 6 vCPU and 12 GiB in total, before the sy
 
 Squads can't create LoadBalancer or NodePort services: all public traffic comes through the shared NLB and Traefik.
 
+**Until TEAMBRAVO-46 is applied, nothing in the cluster enforces this.** A Service of type `LoadBalancer` in a squad namespace, for example through the shared chart's `service.type` in a GitOps PR, would get a Classic Load Balancer from EKS. The AWS Load Balancer Controller does not handle it: it only watches the `traefik` namespace. Until then, GitOps reviewers must reject any `service.type` other than `ClusterIP`, and **TEAMBRAVO-46 is a prerequisite before squads get cluster access.**
+
 **LimitRange defaults per namespace,** for pods that don't set their own (same as the shared Helm chart defaults):
 
 | | CPU | Memory |
@@ -114,6 +116,8 @@ The squad request ceilings add up to about 4.5 vCPU. With the platform tools tha
 ### 5. Ingress hostnames
 
 - Developers can't create Ingresses by hand. Ingresses come from the shared Helm chart through GitOps PRs, where reviewers check the hostname.
+- Ingresses use the IngressClass `traefik` (not the default class). Traefik also serves Ingresses with no class, so reviewers reject those.
+- Hosts are under the project domain `project-hub.click` (for example `hello-web.links.dev.project-hub.click`). Until a DNS record exists, they are tested with a `Host` header against the shared NLB.
 - **Proposed:** a ValidatingAdmissionPolicy (built into Kubernetes) automatically rejects any Ingress in a squad namespace whose host isn't under that squad's approved domain. This needs the project domain decided first and gets its own ticket.
 
 ### 6. Settings and secrets
@@ -153,6 +157,6 @@ None of this is proven until the cluster is running. TEAMBRAVO-34 should record:
 - A squad identity using its own dev namespace, and denied in another squad's namespace and in prod
 - The same identity denied when reading Secrets or changing a NetworkPolicy
 - A privileged pod and a `hostPath` pod rejected in a squad namespace
-- A LoadBalancer service rejected in a squad namespace
+- A LoadBalancer service rejected in a squad namespace (also in the [platform integration checklist](../testing/platform-integration-checklist.md))
 - A workload over its quota rejected
 - Cross-squad traffic blocked
