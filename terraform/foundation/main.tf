@@ -1,11 +1,17 @@
 locals {
   project_name = "linkly"
 
+  # One reviewed manifest per service keeps concurrent requests independent.
+  ecr_services = {
+    for filename in fileset("${path.module}/ecr-services", "*.json") :
+    trimsuffix(filename, ".json") => jsondecode(file("${path.module}/ecr-services/${filename}"))
+  }
+
   ecr_repositories = {
-    test-service = {
-      team         = "platform"
-      cost_centre  = "platform"
-      force_delete = true
+    for service, request in local.ecr_services : service => {
+      team         = request.team
+      cost_centre  = request.cost_centre
+      force_delete = request.force_delete
     }
   }
 }
@@ -28,10 +34,10 @@ module "iam" {
   }
 
   ecr_publishers = {
-    test-service = {
-      team        = "platform"
-      cost_centre = "platform"
-      environment = "ecr-test-service"
+    for service, request in local.ecr_services : service => {
+      team        = request.team
+      cost_centre = request.cost_centre
+      environment = "ecr-${service}"
     }
   }
 }
