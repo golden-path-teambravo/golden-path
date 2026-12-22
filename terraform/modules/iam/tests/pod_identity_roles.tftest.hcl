@@ -302,3 +302,12 @@ run "load_balancer_controller_role" {
     error_message = "Delete actions must be limited to resources tagged for linkly-eks."
   }
 }
+
+override_resource {
+  target = aws_iam_role.ecr_image_reader
+  values = { arn = "arn:aws:iam::111122223333:role/linkly-ecr-image-reader" }
+}
+
+override_resource {
+  target = aws_iam_role_policy.ecr_image_reader
+}
