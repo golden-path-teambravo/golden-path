@@ -110,6 +110,7 @@ jobs:
           case "$language-$type" in
             go-web) template=templates/go-web ;;
             go-worker) template=templates/go-worker ;;
+            python-web) template=templates/python-web ;;
             *)
               echo "::error::No template is available yet for a $language $type service."
               exit 1
