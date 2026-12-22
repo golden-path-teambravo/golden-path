@@ -1,0 +1,258 @@
+name: Reusable GitOps Values
+
+on:
+  workflow_call:
+    inputs:
+      request_json:
+        description: Validated service request
+        required: true
+        type: string
+
+      issue_number:
+        description: Approved service request issue number
+        required: true
+        type: number
+
+      image_repository:
+        description: Published ECR image repository
+        required: true
+        type: string
+
+      image_digest:
+        description: Published immutable image digest
+        required: true
+        type: string
+
+    outputs:
+      pr_url:
+        description: GitOps pull request URL
+        value: ${{ jobs.propose.outputs.pr_url }}
+
+permissions:
+  contents: read
+
+jobs:
+  propose:
+    name: Propose Initial GitOps Values
+
+    if: >-
+      github.repository == 'golden-path-teambravo/golden-path' &&
+      github.ref == 'refs/heads/main'
+
+    runs-on: ubuntu-24.04
+
+    environment: self-service
+
+    concurrency:
+      group: initial-gitops-${{ fromJSON(inputs.request_json).team }}-${{ fromJSON(inputs.request_json).service }}
+      cancel-in-progress: false
+
+    outputs:
+      pr_url: ${{ steps.propose.outputs.pr_url }}
+
+    env:
+      GITOPS_REPO: golden-path-teambravo/golden-path-gitops
+      IMAGE_REPOSITORY: ${{ inputs.image_repository }}
+      IMAGE_DIGEST: ${{ inputs.image_digest }}
+      ISSUE_NUMBER: ${{ inputs.issue_number }}
+
+    steps:
+      - name: Checkout Platform Repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          persist-credentials: false
+
+      - name: Install YAML Dependency
+        run: |
+          python3 -m venv "$RUNNER_TEMP/gitops-venv"
+
+          "$RUNNER_TEMP/gitops-venv/bin/pip" install \
+            -r scripts/requirements-gitops.txt
+
+      - name: Install Helm
+        env:
+          HELM_VERSION: v4.0.5
+          HELM_SHA256: 730e4e9fbff94168249ddd0b9b1b8c357b7f64815462dd88c6b39f09bf18b814
+        run: |
+          set -euo pipefail
+
+          curl -fsSL --retry 3 \
+            "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" \
+            -o "$RUNNER_TEMP/helm.tar.gz"
+
+          printf '%s  %s\n' "$HELM_SHA256" "$RUNNER_TEMP/helm.tar.gz" |
+            sha256sum --check
+
+          mkdir -p "$RUNNER_TEMP/helm-install" "$RUNNER_TEMP/helm-bin"
+
+          tar -xzf "$RUNNER_TEMP/helm.tar.gz" \
+            -C "$RUNNER_TEMP/helm-install"
+
+          install -m 0755 \
+            "$RUNNER_TEMP/helm-install/linux-amd64/helm" \
+            "$RUNNER_TEMP/helm-bin/helm"
+
+          "$RUNNER_TEMP/helm-bin/helm" version --short
+
+          echo "$RUNNER_TEMP/helm-bin" >> "$GITHUB_PATH"
+
+      - name: Generate Expected Values
+        env:
+          REQUEST_JSON: ${{ inputs.request_json }}
+        run: |
+          set -euo pipefail
+
+          printf '%s' "$REQUEST_JSON" > "$RUNNER_TEMP/service.json"
+
+          mkdir -p "$RUNNER_TEMP/expected-values"
+
+          "$RUNNER_TEMP/gitops-venv/bin/python" \
+            -m scripts.provisioning.gitops_values \
+            --request "$RUNNER_TEMP/service.json" \
+            --gitops-dir "$RUNNER_TEMP/expected-values" \
+            --image-repository "$IMAGE_REPOSITORY" \
+            --image-digest "$IMAGE_DIGEST"
+
+      - name: Generate GitHub App Token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
+        with:
+          app-id: ${{ vars.GITOPS_APP_ID }}
+          private-key: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}
+          owner: golden-path-teambravo
+          repositories: golden-path-gitops
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Checkout GitOps Repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          repository: golden-path-teambravo/golden-path-gitops
+          ref: main
+          token: ${{ steps.app-token.outputs.token }}
+          path: gitops
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Propose GitOps Values
+        id: propose
+        working-directory: gitops
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+
+          REQUEST="$RUNNER_TEMP/service.json"
+          PYTHON="$RUNNER_TEMP/gitops-venv/bin/python"
+
+          TEAM=$(jq -r '.team' "$REQUEST")
+          SERVICE=$(jq -r '.service' "$REQUEST")
+
+          BRANCH="feat/initial-values-${TEAM}-${SERVICE}"
+          TARGET="services/${TEAM}/${SERVICE}"
+
+          gh auth setup-git
+
+          git config user.name "Linkly GitOps Automation"
+          git config user.email "linkly-gitops@users.noreply.github.com"
+
+          git fetch origin --prune
+
+          FILES=()
+
+          while IFS= read -r environment; do
+            FILES+=("$TARGET/values-${environment}.yaml")
+          done < <(jq -r '.environments[]' "$REQUEST")
+
+          EXISTING_PR=$(gh pr list \
+            --repo "$GITOPS_REPO" \
+            --head "$BRANCH" \
+            --base main \
+            --state all \
+            --json url,state \
+            --jq '.[0] // empty')
+
+          PR_URL=$(jq -r '.url // empty' <<< "$EXISTING_PR")
+          PR_STATE=$(jq -r '.state // empty' <<< "$EXISTING_PR")
+
+          # Do not recreate a service after its initial PR was merged.
+          if [[ "$PR_STATE" == "MERGED" ]]; then
+            for file in "${FILES[@]}"; do
+              git cat-file -e "origin/main:$file"
+            done
+
+            echo "Service values already merged: $PR_URL"
+            echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Do not automatically reopen rejected pull requests.
+          if [[ "$PR_STATE" == "CLOSED" ]]; then
+            echo "::error::The existing GitOps PR was closed: $PR_URL"
+            exit 1
+          fi
+
+          # Never overwrite a service already present on main.
+          if git cat-file -e "origin/main:$TARGET" 2>/dev/null; then
+            echo "::error::Service values already exist on main."
+            exit 1
+          fi
+
+          # Reuse the same branch on repeated runs.
+          if git show-ref --verify --quiet \
+            "refs/remotes/origin/$BRANCH"; then
+
+            git switch -c "$BRANCH" --track "origin/$BRANCH"
+            git merge --no-edit origin/main
+
+          else
+            git switch -c "$BRANCH" origin/main
+          fi
+
+          (
+            cd "$GITHUB_WORKSPACE"
+
+            "$PYTHON" -m scripts.provisioning.gitops_values \
+              --request "$REQUEST" \
+              --gitops-dir "$GITHUB_WORKSPACE/gitops" \
+              --image-repository "$IMAGE_REPOSITORY" \
+              --image-digest "$IMAGE_DIGEST"
+          )
+
+          # Ensure the generated values match the expected content.
+          for file in "${FILES[@]}"; do
+            cmp "$RUNNER_TEMP/expected-values/$file" "$file"
+          done
+
+          git add -- "${FILES[@]}"
+
+          # Reject changes outside the requested values files.
+          diff -u \
+            <(printf '%s\n' "${FILES[@]}" | sort) \
+            <(git diff --name-only origin/main | sort)
+
+          git diff --check origin/main
+
+          # Run full GitOps validation, including Helm rendering.
+          # Reject resource collisions before committing or pushing.
+          "$PYTHON" tools/service-validator/validate_services.py .
+
+          if ! git diff --cached --quiet; then
+            git commit -m "feat(gitops): register ${SERVICE}"
+          fi
+
+          git push origin "HEAD:refs/heads/$BRANCH"
+
+          if [[ "$PR_STATE" == "OPEN" ]]; then
+            echo "Reusing existing PR: $PR_URL"
+          else
+            PR_URL=$(gh pr create \
+              --repo "$GITOPS_REPO" \
+              --base main \
+              --head "$BRANCH" \
+              --title "feat(gitops): register ${SERVICE}" \
+              --body "Proposes initial GitOps values for ${TEAM}/${SERVICE}. Service request: golden-path-teambravo/golden-path#${ISSUE_NUMBER}. Review before merging.")
+          fi
+
+          echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
+          echo "GitOps PR: $PR_URL"
