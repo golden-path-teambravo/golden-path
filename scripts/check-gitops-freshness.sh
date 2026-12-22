@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Fail closed unless this invocation explicitly proves it is current. The caller
+# uses this output to gate the GitOps write step; a superseded run is a no-op.
+: "${GITHUB_OUTPUT:?GITHUB_OUTPUT is required}"
+echo "fresh=false" >> "$GITHUB_OUTPUT"
+
 # Reject builds from an outdated source commit.
 MAIN_SHA=$(gh api \
   "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" \
@@ -24,9 +29,17 @@ LATEST_RUN=$(gh api --paginate \
   --jq '.workflow_runs[].run_number' |
   jq -es 'max // 0')
 
+[[ "$GITHUB_RUN_NUMBER" =~ ^[0-9]+$ && "$LATEST_RUN" =~ ^[0-9]+$ ]]
+
+if (( GITHUB_RUN_NUMBER < LATEST_RUN )); then
+  echo "::notice::A newer sync run exists; skipping this run's GitOps update"
+  exit 0
+fi
+
 if [[ "$GITHUB_RUN_NUMBER" != "$LATEST_RUN" ]]; then
-  echo "::error::A newer workflow run exists or freshness could not be verified"
+  echo "::error::Build freshness could not be verified"
   exit 1
 fi
 
+echo "fresh=true" >> "$GITHUB_OUTPUT"
 echo "Build freshness verified"

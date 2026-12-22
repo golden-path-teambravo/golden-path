@@ -98,11 +98,13 @@ jobs:
           persist-credentials: false
 
       - name: Check Build Freshness
+        id: freshness
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/check-gitops-freshness.sh
 
       - name: Update Service Image and Pull Request
+        if: steps.freshness.outputs.fresh == 'true'
         working-directory: gitops
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
