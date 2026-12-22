@@ -289,6 +289,7 @@ jobs:
           python3 -m scripts.provisioning.request_progress record "$ISSUE_NUMBER" gitops_pr_created "$PR_URL"
 
       - name: Report GitOps Result
+        continue-on-error: true
         if: always() && !cancelled() && github.repository == 'golden-path-teambravo/golden-path'
         env:
           GH_TOKEN: ${{ github.token }}

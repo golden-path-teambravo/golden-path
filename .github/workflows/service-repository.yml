@@ -415,6 +415,7 @@ jobs:
             "$ISSUE" team_recorded "team:$TEAM"
 
       - name: Report Setup Result
+        continue-on-error: true
         if: always() && !cancelled() && steps.approval.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -480,6 +481,7 @@ jobs:
         run: bash scripts/provisioning/propose_ecr_request.sh "$ISSUE" "$SERVICE" "$TEAM"
 
       - name: Report ECR Result
+        continue-on-error: true
         if: always() && !cancelled() && steps.ecr-checkout.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
