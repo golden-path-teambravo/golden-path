@@ -15,6 +15,7 @@ import subprocess
 from pathlib import Path
 
 from scripts.provisioning.request_progress import read_progress, record_success
+from scripts.provisioning.resource_readiness import ready as resources_ready
 from scripts.provisioning.service_request import NAME_PATTERN, TEAMS, validate
 
 PLATFORM_REPO = "golden-path-teambravo/golden-path"
@@ -139,6 +140,9 @@ def plan(images, gitops_token, platform_token):
             updates.append(item)
         elif action == "initial":
             config = approved_request(item, platform_token)
+            if config.get("aws_resources") and not resources_ready(config, item["issue"]):
+                skipped.append({"service": item["service"], "initial_pr": "waiting for Resources Apply"})
+                continue
             image = record_image(item)
             initial.append({**image, "request_json": json.dumps(config)})
         else:

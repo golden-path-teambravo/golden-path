@@ -58,6 +58,7 @@ jobs:
       service: ${{ steps.request.outputs.service }}
       team: ${{ steps.request.outputs.team }}
       github_repository: ${{ steps.repo.outputs.github_repository }}
+      request_json: ${{ steps.request.outputs.request_json }}
 
     steps:
       - name: Checkout repository
@@ -102,6 +103,8 @@ jobs:
           python3 -m scripts.provisioning.service_request \
             "$RUNNER_TEMP/request.md" "$REQUESTED_BY" > "$RUNNER_TEMP/service.json"
 
+          python3 -c 'import json,os; from pathlib import Path; from scripts.provisioning.resource_request import build_manifest; build_manifest(json.loads((Path(os.environ["RUNNER_TEMP"])/"service.json").read_text()), int(os.environ["ISSUE"]))'
+
           service=$(jq -r '.service' "$RUNNER_TEMP/service.json")
           team=$(jq -r '.team' "$RUNNER_TEMP/service.json")
           language=$(jq -r '.language' "$RUNNER_TEMP/service.json")
@@ -128,6 +131,7 @@ jobs:
             echo "service=$service"
             echo "team=$team"
             echo "template=$template"
+            echo "request_json=$(jq -c . "$RUNNER_TEMP/service.json")"
           } >> "$GITHUB_OUTPUT"
 
       - name: Record Validated Request
@@ -545,3 +549,61 @@ jobs:
           ARGOCD_DASHBOARD_URL: ${{ vars.ARGOCD_DASHBOARD_URL }}
           STATUS_OUTCOME: ${{ job.status }}
         run: python3 -m scripts.provisioning.request_status "$ISSUE" ecr "$STATUS_OUTCOME" ecr
+
+
+  request-resources:
+    name: Propose Optional AWS Resources
+    # Run after ECR progress has been saved, avoiding concurrent progress writes.
+    needs: [create, request-ecr]
+    if: >-
+      needs.create.result == 'success' && needs.request-ecr.result == 'success' &&
+      toJSON(fromJSON(needs.create.outputs.request_json).aws_resources) != '[]'
+    runs-on: ubuntu-24.04
+    environment: self-service
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout Platform Automation
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          persist-credentials: false
+
+      - name: Write Validated Resource Request
+        env:
+          REQUEST_JSON: ${{ needs.create.outputs.request_json }}
+        run: printf '%s' "$REQUEST_JSON" > "$RUNNER_TEMP/service.json"
+
+      - name: Checkout Main for Resource PR
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          ref: main
+          path: resource-platform
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Create Resource Request Token
+        id: resource-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
+        with:
+          app-id: ${{ vars.PLATFORM_PR_APP_ID }}
+          private-key: ${{ secrets.PLATFORM_PR_PRIVATE_KEY }}
+          owner: ${{ env.ORG }}
+          repositories: golden-path
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Propose Resource Request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_TOKEN: ${{ steps.resource-token.outputs.token }}
+        run: bash scripts/provisioning/propose_resource_request.sh "$ISSUE" "$RUNNER_TEMP/service.json"
+
+      - name: Report Resource Request Result
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STATUS_OUTCOME: ${{ job.status }}
+          ARGOCD_DASHBOARD_URL: ${{ vars.ARGOCD_DASHBOARD_URL }}
+        run: python3 -m scripts.provisioning.request_status "$ISSUE" resources "$STATUS_OUTCOME" resources

@@ -131,12 +131,15 @@ These parts are still being finished. The status comment shows how far your requ
 
 - **Python:** web services use the Python template. There is no Python worker
   template yet, so a Python worker request stops with a clear message.
-- **Images:** a newly generated repository's CI builds and scans the image,
-  but does not publish it or update GitOps yet. This is being finished in
-  [TEAMBRAVO-108](https://pilot-program.coderco.io/production-simulation/browse/TEAMBRAVO-108/).
-  Until then, its first deployment needs the platform team.
-- **AWS resources:** queue and bucket requests are being connected to the
-  request flow. Until then, the platform team raises the Terraform pull request.
+- **Images:** CI publishes accepted images after the ECR foundation resources
+  exist. The platform team applies foundation; rerun publishing if its first
+  attempt happened before ECR existed. Image sync proposes the GitOps PR.
+- **AWS resources:** selecting SQS/S3 opens a separate reviewed Terraform PR.
+  Initial GitOps deployment waits for its Resources Apply to succeed. Each
+  environment receives its own resource names and Pod Identity access.
+  The current Go worker template requires SQS. Live access tests are described
+  in [the resource connection checklist](../testing/service-resource-connection.md).
+  New queues also need adding to the approved YACE monitoring configuration.
 - **HTTPS addresses:** public hostnames are set up by the platform team.
 
 ## Feedback
