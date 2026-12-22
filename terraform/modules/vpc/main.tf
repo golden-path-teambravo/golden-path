@@ -64,7 +64,7 @@ resource "aws_nat_gateway" "this" {
 }
 
 
-# Public route table 
+# Public route table
 resource "aws_route_table" "public" {
   vpc_id = aws_vpc.this.id
 
@@ -109,3 +109,20 @@ resource "aws_route_table_association" "private" {
   route_table_id = aws_route_table.private.id
 }
 
+# S3 gateway endpoint
+data "aws_vpc_endpoint_service" "s3" {
+  service      = "s3"
+  service_type = "Gateway"
+}
+
+resource "aws_vpc_endpoint" "s3" {
+  vpc_id            = aws_vpc.this.id
+  service_name      = data.aws_vpc_endpoint_service.s3.service_name
+  vpc_endpoint_type = "Gateway"
+
+  route_table_ids = [aws_route_table.private.id]
+
+  tags = merge(var.tags, {
+    Name = "${var.name}-s3-endpoint"
+  })
+}
