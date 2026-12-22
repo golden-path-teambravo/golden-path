@@ -18,6 +18,7 @@ LABELS = {
     "source_published": "Starter source published",
     "team_recorded": "Team ownership",
     "ecr_request_created": "ECR infrastructure request",
+    "resource_request_created": "Optional AWS resource request",
     "image_published": "Initial image published",
     "gitops_pr_created": "Initial GitOps PR",
 }
@@ -25,10 +26,15 @@ LABELS = {
 PHASES = {
     "setup": "Service repository setup",
     "ecr": "ECR infrastructure request",
+    "resources": "Optional AWS resource request",
     "gitops": "Initial GitOps proposal",
 }
 
 FAILURES = {
+    "resources": (
+        "The optional AWS resource request could not be proposed or verified.",
+        "Check the resource workflow step. An authorised approver can use /retry after correction. Review and merge the resource PR, then wait for Resources Apply before deployment.",
+    ),
     "validation": (
         "The service request did not pass validation.",
         "Check the service request form. Ask an authorised approver to retry after correction; do not change an already validated request.",
@@ -152,6 +158,8 @@ def render_status(issue, progress, phase, outcome, reason, run_id, dashboard="")
         "| --- | --- | --- |",
     ]
     for step, label in LABELS.items():
+        if step == "resource_request_created" and step not in done:
+            continue
         reference = done.get(step)
         if reference is None:
             lines.append(f"| {label} | Pending | — |")

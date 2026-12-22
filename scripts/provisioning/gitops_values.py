@@ -10,6 +10,8 @@ from pathlib import Path
 
 import yaml
 
+from scripts.provisioning.resource_request import build_manifest
+
 from scripts.provisioning.service_request import (
     NAME_PATTERN,
     SIZES,
@@ -50,6 +52,16 @@ def generate_values(config, image_repository, image_digest):
         image_repository,
     ) or image_repository.rsplit("/", 1)[-1] != service:
         raise ValueError("Invalid service image repository")
+
+    # Validate the optional resource contract before generating deployment settings.
+    resource_config = {**config, "aws_resources": config.get("aws_resources", [])}
+    resources = resource_config["aws_resources"]
+    if resources:
+        build_manifest(resource_config, 1)
+    account = image_repository.split(".", 1)[0]
+    region = image_repository.split(".")[3]
+    if resources and region != "eu-west-2":
+        raise ValueError("Service resources are provisioned only in eu-west-2")
 
     generated = {}
 
@@ -101,6 +113,16 @@ def generate_values(config, image_repository, image_digest):
                     },
                 },
             })
+
+        if resources:
+            entries = values.setdefault("env", [])
+            entries.append({"name": "AWS_REGION", "value": region})
+            if "queue" in resources:
+                entries.append({"name": "QUEUE_URL", "value":
+                    f"https://sqs.{region}.amazonaws.com/{account}/linkly-{service}-{environment}"})
+            if "bucket" in resources:
+                entries.append({"name": "BUCKET_NAME", "value":
+                    f"linkly-{service}-{environment}-{account}"})
 
         generated[environment] = values
 

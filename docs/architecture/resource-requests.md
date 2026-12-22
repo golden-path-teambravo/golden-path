@@ -18,14 +18,14 @@ automatically.
 4. `terraform-resources.yml` plans on the pull request and applies after merge,
    once the approval check passes.
 
-Steps 2 and 3 exist as standalone scripts. They are not yet called from the
-request workflow (PR B). `propose_resource_request.sh` uses two tokens, as
-`propose_ecr_request.sh` does (#80): `PR_TOKEN`, the `linkly-platform-requests`
-App token (`PLATFORM_PR_APP_ID`), for Git and pull request operations, so
-Terraform CI runs on the pull request; and `GH_TOKEN`, the workflow token, for
-every progress read and write, because `request_progress.py` trusts only
-`github-actions[bot]`. It stops if either is missing. PR B is not enabled until
-the gap described under "Independent approval" is closed.
+Steps 2 and 3 run in the optional resource job after repository and ECR setup.
+Requests without extra resources skip it. `propose_resource_request.sh` uses
+two tokens, as `propose_ecr_request.sh` does (#80): `PR_TOKEN`, the scoped
+`linkly-platform-requests` App token, for Git and pull request operations;
+`GH_TOKEN`, the workflow token, for progress reads and writes trusted as
+`github-actions[bot]`. `/retry` reuses existing progress and the resource PR.
+The approval-range gate below prevents a later apply bypassing an earlier
+refused resource change.
 
 ## Manifests and Terraform
 
@@ -93,26 +93,21 @@ changed. The requester is read from the API for the `request_issue` in the
 merged manifest, never from editable text. Each reviewer's latest decisive
 review counts, and approvals on earlier commits do not.
 
-**Still open: applies that follow a refused apply.** The check covers only the
-pull request of the commit being applied, while Terraform applies everything on
-main. If a resource pull request is merged and its own apply is refused, the
-next apply that passes includes its manifest anyway:
+### Earlier refused applies
 
-- a later push apply for another approved resource pull request; or
-- a manual recovery run (`workflow_dispatch`), whose check covers only the pull
-  request of main's head commit.
-
-A fail-closed correction is proposed to Rowaida separately and is not part of
-this change: find the commit of the last fully successful apply, require it to
-be an ancestor of the commit being applied, and run the existing check for
-every commit in between that changed `terraform/resources/`. Until that is
-agreed and merged, a successful apply is not evidence that every manifest it
-applied was independently approved, and automated resource pull requests stay
-disabled.
+Before applying, `resource_approval_range.py` finds the last successful
+**Resources Apply job** on main, not a PR plan or a run whose apply was
+skipped. It checks every resource-changing first-parent commit after that
+baseline with the existing independent-review check, as well as the current
+head. A later approved PR cannot carry an earlier unapproved manifest into
+an apply. API errors, missing history, a non-ancestor baseline or no successful
+baseline stop deployment. The apply checkout therefore fetches full history.
+The search is deliberately bounded to the latest 100 successful workflow
+runs; if no apply baseline is found, stop for administrator investigation.
 
 ## Ticket 78: exposing the resources to the service (PR C)
 
-PR C extends `gitops_values.py`. For a service whose manifest requests a
+`gitops_values.py` now includes these settings. For a service whose manifest requests a
 queue or bucket, each environment's values gain:
 
 ```yaml
@@ -135,10 +130,21 @@ Secrets are added.
 
 A worker must not be deployed before its queue and Pod Identity association
 exist. The worker template reads `QUEUE_URL` at startup, and a pod started
-before its association exists gets no credentials until it is restarted. PR C
-must therefore open the GitOps pull request only after the resource pull
-request is merged **and** the resource apply for its merge commit has
-succeeded.
+before its association exists gets no credentials until it is restarted. Image sync and the reusable initial-values workflow both check
+`resource_readiness.py` before opening the initial GitOps PR. They require the
+recorded resource PR to be merged, its only changed file to be the exact
+expected manifest, and a successful **Resources Apply job** at that merge
+commit or a descendant containing the same manifest. A successful plan or
+skipped/failed apply does not count. API errors fail closed. Scheduled sync
+waits while resources are pending; run it manually after apply to continue.
+
+The live acceptance test is still required: from the generated worker, read a
+message from its own queue, verify another service/environment is denied,
+and check the Pod Identity association and projected credentials. Historical
+workflow success cannot prove that an administrator has not subsequently
+deleted a queue or recreated the cluster. Repeat Resources Apply after a
+cluster rebuild before admitting workers; remove/recreate existing worker pods
+after restoring their associations if credentials were not injected.
 
 ## Decisions
 
@@ -147,7 +153,7 @@ succeeded.
   needed. Tests use a mock.
 - The current Go worker template needs a queue: `resource_request.py` rejects
   a Go worker request without one. Other or future worker types are not
-  assumed to need SQS. Adding this check to the request form validation is to
-  be agreed with Marwa and Rowaida.
+  assumed to need SQS. Repository setup validates this contract before creating
+  a repository or publishing starter code.
 - Resource pull requests are merged only during an agreed testing window when
   EKS is running, because Pod Identity associations need the cluster.

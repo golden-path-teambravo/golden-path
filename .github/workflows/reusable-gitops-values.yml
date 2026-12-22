@@ -31,6 +31,8 @@ on:
 permissions:
   contents: read
   issues: write
+  actions: read
+  pull-requests: read
 
 jobs:
   propose:
@@ -113,6 +115,13 @@ jobs:
             --gitops-dir "$RUNNER_TEMP/expected-values" \
             --image-repository "$IMAGE_REPOSITORY" \
             --image-digest "$IMAGE_DIGEST"
+
+      - name: Verify Requested AWS Resources Are Applied
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          "$RUNNER_TEMP/gitops-venv/bin/python" -m scripts.provisioning.resource_readiness \
+            --request "$RUNNER_TEMP/service.json" --issue "$ISSUE_NUMBER"
 
       - name: Generate GitHub App Token
         id: app-token
