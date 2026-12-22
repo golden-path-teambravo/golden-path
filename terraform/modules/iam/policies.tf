@@ -299,6 +299,7 @@ data "aws_iam_policy_document" "terraform_apply_permissions" {
 
     resources = [
       aws_iam_role.worker.arn,
+      aws_iam_role.sqs_monitoring.arn,
       aws_iam_role.load_balancer_controller.arn
     ]
 

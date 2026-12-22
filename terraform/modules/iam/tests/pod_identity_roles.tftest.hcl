@@ -33,6 +33,7 @@ variables {
   # Pod Identity roles that may be passed to EKS Pod Identity
   expected_pod_identity_roles = [
     "arn:aws:iam::111122223333:role/linkly-hello-worker-role",
+    "arn:aws:iam::111122223333:role/linkly-sqs-monitoring-role",
     "arn:aws:iam::111122223333:role/linkly-aws-load-balancer-controller-role",
   ]
 
@@ -42,6 +43,7 @@ variables {
     "arn:aws:iam::111122223333:role/linkly-eks-node-role",
     "arn:aws:iam::111122223333:role/linkly-vpc-cni-role",
     "arn:aws:iam::111122223333:role/linkly-hello-worker-role",
+    "arn:aws:iam::111122223333:role/linkly-sqs-monitoring-role",
     "arn:aws:iam::111122223333:role/linkly-aws-load-balancer-controller-role",
   ]
 }
@@ -301,4 +303,22 @@ run "load_balancer_controller_role" {
     ])
     error_message = "Delete actions must be limited to resources tagged for linkly-eks."
   }
+}
+
+override_resource {
+  target = aws_iam_role.sqs_monitoring
+  values = { arn = "arn:aws:iam::111122223333:role/linkly-sqs-monitoring-role" }
+}
+
+override_resource {
+  target = aws_iam_role_policy.sqs_monitoring
+}
+
+override_resource {
+  target = aws_iam_role.ecr_image_reader
+  values = { arn = "arn:aws:iam::111122223333:role/linkly-ecr-image-reader" }
+}
+
+override_resource {
+  target = aws_iam_role_policy.ecr_image_reader
 }
