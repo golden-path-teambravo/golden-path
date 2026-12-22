@@ -21,7 +21,7 @@ data "aws_iam_policy_document" "ecr_publish_trust" {
       test     = "StringEquals"
       variable = "token.actions.githubusercontent.com:sub"
       values = [
-        "repo:${var.github_repository}:environment:${each.value.environment}"
+        "repo:${coalesce(each.value.github_repository, var.github_repository)}:environment:${each.value.environment}"
       ]
     }
   }
