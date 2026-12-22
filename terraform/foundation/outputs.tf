@@ -43,6 +43,11 @@ output "worker_role_arn" {
   value       = module.iam.worker_role_arn
 }
 
+output "load_balancer_controller_role_arn" {
+  description = "ARN of the AWS Load Balancer Controller Pod Identity IAM role"
+  value       = module.iam.load_balancer_controller_role_arn
+}
+
 output "resources_plan_role_arn" {
   description = "ARN of the resource request plan role"
   value       = module.iam.resources_plan_role_arn
