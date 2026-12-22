@@ -34,18 +34,30 @@ Avoid names that differ from another service in your squad only by `-service`
 ## 2. Get it approved
 
 Someone on the platform team's approver list must add the **approved** label.
-You can't approve your own request. Once it is approved, the platform:
+You can't approve your own request. Then:
 
-1. creates your private repository `golden-path-teambravo/<service>` from the
-   template, with CI already set up;
-2. opens a reviewed pull request for your service's image registry (ECR);
-3. opens a reviewed pull request in `golden-path-gitops` with your dev (and prod)
-   settings;
-4. if you ticked AWS resources, opens a reviewed Terraform pull request for them.
-   Its plan is posted on the pull request, and nothing is created until someone
-   else approves and merges it.
+1. **Your repository is created:** `golden-path-teambravo/<service>`, private,
+   from the template, with CI set up. Its first CI run tests, builds and scans
+   your code.
+2. **An ECR pull request is proposed** for your service's image registry. After
+   it is reviewed and merged, a platform admin applies the foundation
+   Terraform, which creates the registry and its publishing access.
+3. **Your first image is published.** Once the registry exists, your CI
+   publishes the scanned image from `main`. Re-run your CI once if its first run
+   happened before the registry existed.
+4. **The initial GitOps pull request is proposed** in `golden-path-gitops`, with
+   your dev (and prod) settings and that image. After review and merge, Argo CD
+   deploys your service to dev.
+5. **If you ticked AWS resources,** a Terraform pull request is proposed for
+   them. Its plan is posted on the pull request, and nothing is created until
+   someone else approves and merges it.
+
+Steps 3 and 4 are being connected automatically in
+[TEAMBRAVO-108](https://pilot-program.coderco.io/production-simulation/browse/TEAMBRAVO-108/).
+See [Current limits](#current-limits).
 
 Nothing is applied or deployed without a reviewed pull request.
+
 
 ## 3. Check progress
 
@@ -91,7 +103,8 @@ changes wait until a platform admin syncs them.
 
 | Do not change | Why |
 |---|---|
-| `image.digest` | Your CI updates it through a pull request after each build. The same image moves from dev to prod |
+| `image.digest` | The intended flow: after each build on `main`, the platform proposes the new digest in a pull request, and the same image moves from dev to prod. For newly generated repositories this is pending [TEAMBRAVO-108](https://pilot-program.coderco.io/production-simulation/browse/TEAMBRAVO-108/) |
+  Until then, its first deployment needs the platform team.
 | `nameOverride`, `fullnameOverride`, `serviceAccount.name` | Refused: they could take another service's name or AWS access |
 | `podLabels` `service`, `team`, `environment` | Used for ownership, dashboards and cost reports |
 | Worker settings (`service.enabled: false`, no ports or probes) | A worker has no web endpoint |
@@ -117,8 +130,10 @@ environment. Names follow this pattern:
 These parts are still being finished. The status comment shows how far your request got.
 
 - **Python:** only the Go templates are live. A Python request stops with a clear message.
-- **Images:** a new service repository can't publish its image yet, so its
-  first deployment needs the platform team.
+- **Images:** a newly generated repository's CI builds and scans the image,
+  but does not publish it or update GitOps yet. This is being finished in
+  [TEAMBRAVO-108](https://pilot-program.coderco.io/production-simulation/browse/TEAMBRAVO-108/).
+  Until then, its first deployment needs the platform team.
 - **AWS resources:** queue and bucket requests are being connected to the
   request flow. Until then, the platform team raises the Terraform pull request.
 - **HTTPS addresses:** public hostnames are set up by the platform team.
