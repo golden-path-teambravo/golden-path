@@ -1,3 +1,8 @@
+locals {
+  # Retain the shared allowlist supplied by CI and include Eid's current home IP.
+  eks_public_access_cidrs = distinct(concat(var.public_access_cidrs, ["80.7.197.223/32"]))
+}
+
 module "vpc" {
   source = "../modules/vpc"
 
@@ -16,7 +21,7 @@ module "eks" {
   project_name        = local.project_name
   kubernetes_version  = var.kubernetes_version
   private_subnet_ids  = module.vpc.private_subnet_ids
-  public_access_cidrs = var.public_access_cidrs
+  public_access_cidrs = local.eks_public_access_cidrs
 
   eks_cluster_role_arn = data.aws_iam_role.eks_cluster.arn
   eks_node_role_arn    = data.aws_iam_role.eks_node.arn
