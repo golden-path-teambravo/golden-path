@@ -240,6 +240,7 @@ jobs:
           permission-contents: write
           permission-workflows: write
           permission-administration: write
+          permission-actions: read
 
       # Continue only with a repository created by this same request.
       - name: Check Repository Ownership
