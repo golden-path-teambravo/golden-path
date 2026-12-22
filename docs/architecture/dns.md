@@ -2,24 +2,34 @@
 
 TEAMBRAVO-84. How the project domain's public DNS zone is owned and delegated. It also covers adopting a zone that already exists.
 
-**Status:** the agreed domain is `project-hub.click` (confirmed by the team on 22 December 2026). The next foundation apply from `main` creates its hosted zone; the registrant then points the domain at the zone's four name servers. No domain was bought for this change.
+**Status:** `project_domain` is set to `project-hub.click`, the domain the team agreed on 22 December 2026. **The next foundation apply from `main` creates a chargeable public hosted zone** (see [Cost](#cost)); the registrant then points the domain at the zone's four name servers. No domain was bought for this change.
+
+Before that apply, the registrant must confirm the three items in [Confirmations before the apply](#confirmations-before-the-apply).
 
 ## The domain
 
-Checked on 22 December 2026 from the registry (RDAP), public resolvers and the shared AWS account:
+Checked on 22 December 2026 from the registry (RDAP), public resolvers and the shared AWS account. These checks cannot see inside another AWS account, so they do not prove who owns the domain or what records exist:
 
 | Item | Value |
 |---|---|
 | Domain | `project-hub.click` |
-| Registrar | Amazon Registrar (Route 53 Domains), in a team member's own AWS account. It is **not** registered in the shared account `264724983119` |
+| Registrar | Amazon Registrar (Route 53 Domains). It is **not** registered in the shared account `264724983119`; the team member who will update the name servers reports that it is in their AWS account |
 | Registered / expires | 7 January 2026 / **7 January 2027** |
 | DNSSEC | Not signed: the registry holds no DS record, so changing name servers cannot break validation |
-| Delegation before this change | Four Route 53 name servers with no zone behind them. They refuse every query (a lame delegation), so public resolvers return SERVFAIL and no record resolves |
+| Delegation before this change | Four Route 53 name servers that refuse every query (a lame delegation), so public resolvers return SERVFAIL and nothing resolves publicly. This does not show that no records exist: a hosted zone with records may still exist elsewhere, for example in the registrant's account |
 | Shared account before this change | No hosted zones, no reusable delegation sets, no registered domains |
 
-The registrant keeps the registration, its renewal and the name server setting. Renewal (auto-renew or a manual renewal) must be confirmed before the expiry date, or every project hostname stops resolving.
+The registrant keeps the registration, its renewal and the name server setting.
 
-An earlier attempt to register `linklybravo.click` in the shared account failed on 20 December 2026 (Route 53 Domains operation status `FAILED`), and an AWS Support case was raised about it. Nothing was registered in the shared account; `project-hub.click` replaces that name.
+An earlier attempt to register `linklybravo.click` in the shared account failed on 20 December 2026 (Route 53 Domains operation status `FAILED`). An AWS Support case was opened about it and was last reported as pending. Nothing was registered in the shared account; `project-hub.click` replaces that name.
+
+### Confirmations before the apply
+
+The registrant confirms, and the confirmation is recorded in the PR or ticket:
+
+1. **Ownership:** the domain is in their AWS account and may be used for the project (for example `aws route53domains get-domain-detail --region us-east-1 --domain-name project-hub.click --query '{NS:Nameservers[].Name,AutoRenew:AutoRenew,Expiry:ExpirationDate}'`, which leaves out contact details).
+2. **Renewal:** auto-renew is on, or the domain is renewed, before 7 January 2027. Otherwise every project hostname stops resolving.
+3. **Existing records:** whether any hosted zone for the domain exists in their account (`aws route53 list-hosted-zones-by-name --dns-name project-hub.click`) and which of its records, if any, must be kept. Records to keep are added to the new zone through a reviewed change before the name servers are switched.
 
 ## What Terraform manages
 
