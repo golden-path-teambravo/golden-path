@@ -487,9 +487,9 @@ jobs:
       needs.create.result == 'success'
     runs-on: ubuntu-24.04
     environment: self-service
+    # The workflow token only reads code and records progress; the App token opens the PR.
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
       issues: write
     env:
       SERVICE: ${{ needs.create.outputs.service }}
@@ -517,9 +517,23 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # A PR opened by a GitHub App triggers Terraform CI; one opened with GITHUB_TOKEN does not,
+      # and the repository does not allow GITHUB_TOKEN to open PRs.
+      - name: Create ECR Request Token
+        id: ecr-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.PLATFORM_PR_APP_ID }}
+          private-key: ${{ secrets.PLATFORM_PR_PRIVATE_KEY }}
+          owner: ${{ env.ORG }}
+          repositories: golden-path
+          permission-contents: write
+          permission-pull-requests: write
+
       - name: Propose ECR Request
         env:
           GH_TOKEN: ${{ github.token }}
+          PR_TOKEN: ${{ steps.ecr-token.outputs.token }}
         run: bash scripts/provisioning/propose_ecr_request.sh "$ISSUE" "$SERVICE" "$TEAM" "$REPOSITORY"
 
       - name: Report ECR Result
