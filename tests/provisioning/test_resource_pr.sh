@@ -89,14 +89,18 @@ reset() {
   config "$TEST_DIR/configs/long-607.json" bucket-name-limit-is-thirty-eight-chars growth web '["bucket"]'
 }
 
-# propose NAME ISSUE CONFIG: run the script in its own fresh workspace.
+# propose NAME ISSUE CONFIG [REPOSITORY]: run the script in its own fresh
+# workspace. REPOSITORY defaults to the config's own service repository.
 propose() {
   local workspace="$TEST_DIR/ws/$1"
+  local service repository
+  service=$(jq -r .service "$TEST_DIR/configs/$3.json")
+  repository=${4:-"golden-path-teambravo@363236741/$service@1"}
   rm -rf -- "$workspace"
   mkdir -p "$workspace"
   ln -s "$ROOT/scripts" "$workspace/scripts"
   git clone --quiet "$MOCK_REMOTE" "$workspace/resource-platform"
-  GITHUB_WORKSPACE="$workspace" bash "$SCRIPT" "$2" "$TEST_DIR/configs/$3.json"
+  GITHUB_WORKSPACE="$workspace" bash "$SCRIPT" "$2" "$TEST_DIR/configs/$3.json" "$repository"
 }
 
 # A helper clone for changing the remote outside the script.
@@ -232,6 +236,7 @@ race_propose() {
 }
 
 expected_manifest='{
+  "github_repository": "golden-path-teambravo@363236741/orders@1",
   "team": "links",
   "environments": [
     "dev"
@@ -241,12 +246,17 @@ expected_manifest='{
   "request_issue": 101
 }'
 
-echo "# requests that need no PR or are invalid"
+echo "# image-only requests and invalid requests"
 
 reset
-expect "request without resources succeeds" runs ok a 404 web-404
-expect "request without resources makes no GitHub call" no_gh_calls
-expect "request without resources creates no branch" test -z "$(remote_sha feat/resource-request-plain-web)"
+expect "request without SQS/S3 still proposes its ECR infrastructure" runs ok a 404 web-404
+expect "image-only request opens one PR" test "$(pr_count)" = 1
+expect "image-only manifest has no queue or bucket" test "$(git --git-dir "$MOCK_REMOTE" show refs/heads/feat/resource-request-plain-web:terraform/resources/services/plain-web.json | jq -c '[.queue, .bucket, .github_repository]')" = '[false,false,"golden-path-teambravo@363236741/plain-web@1"]'
+
+reset
+expect "another service's repository is rejected" runs fails a 101 orders-101 "golden-path-teambravo@363236741/payments@1"
+expect "wrong repository: refusal explains" log_has "Invalid service repository"
+expect "wrong repository makes no GitHub call" no_gh_calls
 
 reset
 expect "worker template without a queue is rejected" runs fails a 505 worker-505
@@ -294,7 +304,7 @@ expect "one PR exists" test "$(pr_count)" = 1
 expect "progress records the PR" test "$(recorded 101)" = "$REPO_URL/pull/1"
 expect "branch changes only the manifest" test "$(branch_files "$BRANCH")" = "$TARGET"
 expect "manifest content is exact" test "$(git --git-dir "$MOCK_REMOTE" show "refs/heads/$BRANCH:$TARGET")" = "$expected_manifest"
-expect "commit message has no trailers" test "$(git --git-dir "$MOCK_REMOTE" log -1 --format=%B "refs/heads/$BRANCH")" = "feat(resources): request AWS resources for orders"
+expect "commit message has no trailers" test "$(git --git-dir "$MOCK_REMOTE" log -1 --format=%B "refs/heads/$BRANCH")" = "feat(resources): set up AWS infrastructure for orders"
 expect "commit uses the automation identity" test "$(git --git-dir "$MOCK_REMOTE" log -1 --format='%an <%ae>' "refs/heads/$BRANCH")" = "Linkly Resource Automation <linkly-resources@users.noreply.github.com>"
 expect "PR body names the request and the EKS window" bash -c "jq -e '.[0].body | contains(\"Service request: golden-path-teambravo/golden-path#101.\") and contains(\"EKS is running\")' '$MOCK_STATE/prs.json' >/dev/null"
 expect "tokens are never printed" no_token_values "$TEST_DIR/last.log" "$MOCK_STATE/tokens.log" "$MOCK_STATE/git-tokens.log"

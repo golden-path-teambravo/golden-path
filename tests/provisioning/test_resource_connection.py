@@ -13,6 +13,7 @@ from scripts.provisioning.resource_request import build_manifest
 CONFIG = {"service": "demo-worker", "team": "links", "language": "go", "type": "worker",
           "environments": ["dev", "prod"], "size": "small", "aws_resources": ["queue", "bucket"]}
 IMAGE = "264724983119.dkr.ecr.eu-west-2.amazonaws.com/linkly/demo-worker"
+REPOSITORY = "golden-path-teambravo@363236741/demo-worker@1507000001"
 DIGEST = "sha256:" + "a" * 64
 
 
@@ -48,7 +49,7 @@ class ResourceReadiness(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.path = self.root / "manifest.json"
-        self.manifest = build_manifest(CONFIG, 88)[1]
+        self.manifest = build_manifest(CONFIG, 88, REPOSITORY)[1]
         self.path.write_text(json.dumps(self.manifest))
         self.progress = {"steps": {"resource_request_created": {"reference":
             "https://github.com/golden-path-teambravo/golden-path/pull/91"}}}
@@ -84,10 +85,17 @@ class ResourceReadiness(unittest.TestCase):
     def test_matching_successful_apply_is_ready(self):
         self.assertTrue(self.ready())
 
-    def test_no_resources_needs_no_api(self):
-        with mock.patch.object(readiness, "github_api") as api:
-            self.assertTrue(readiness.ready({**CONFIG, "type": "web", "aws_resources": []}, 88))
-            api.assert_not_called()
+    def test_no_resources_still_waits_for_the_apply_that_creates_ecr(self):
+        image_only = {**CONFIG, "type": "web", "aws_resources": []}
+        self.manifest = build_manifest(image_only, 88, REPOSITORY)[1]
+        self.path.write_text(json.dumps(self.manifest))
+        self.applied = self.manifest
+        with mock.patch.object(readiness, "read_progress", return_value=self.progress), \
+             mock.patch.object(readiness, "github_api", side_effect=self.api), \
+             mock.patch.object(readiness, "Path", return_value=self.path):
+            self.assertTrue(readiness.ready(image_only, 88))
+            self.jobs["jobs"][0]["conclusion"] = "skipped"
+            self.assertFalse(readiness.ready(image_only, 88))
 
     def test_unmerged_pr_waits(self):
         self.pr["merged_at"] = None
@@ -118,6 +126,17 @@ class ResourceReadiness(unittest.TestCase):
         self.path.write_text(json.dumps({**self.manifest, "team": "analytics"}))
         with self.assertRaises(ValueError):
             self.ready()
+
+    def test_another_services_repository_fails_closed(self):
+        other = "golden-path-teambravo@363236741/payments@1507000002"
+        self.path.write_text(json.dumps({**self.manifest, "github_repository": other}))
+        with self.assertRaises(ValueError):
+            self.ready()
+
+    def test_applied_manifest_with_another_repository_does_not_count(self):
+        self.applied = {**self.manifest,
+                        "github_repository": "golden-path-teambravo@363236741/demo-worker@9"}
+        self.assertFalse(self.ready())
 
     def test_api_failure_fails_closed(self):
         with mock.patch.object(readiness, "read_progress", side_effect=RuntimeError("API failed")), self.assertRaises(RuntimeError):

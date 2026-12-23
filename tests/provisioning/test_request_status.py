@@ -8,7 +8,7 @@ class TestRequestStatus(unittest.TestCase):
     def setUp(self):
         self.issue = 72
         self.repository = "https://github.com/golden-path-teambravo/example-service"
-        self.ecr = "https://github.com/golden-path-teambravo/golden-path/pull/123"
+        self.infra = "https://github.com/golden-path-teambravo/golden-path/pull/123"
         self.gitops = "https://github.com/golden-path-teambravo/golden-path-gitops/pull/456"
         self.progress = {
             "version": 1,
@@ -18,20 +18,21 @@ class TestRequestStatus(unittest.TestCase):
                 "repository_created": {"status": "succeeded", "reference": self.repository},
                 "source_published": {"status": "succeeded", "reference": self.repository + "/commit/" + "a" * 40},
                 "team_recorded": {"status": "succeeded", "reference": "team:links"},
-                "ecr_request_created": {"status": "succeeded", "reference": self.ecr},
+                "resource_request_created": {"status": "succeeded", "reference": self.infra},
                 "image_published": {"status": "pending", "reference": None},
                 "gitops_pr_created": {"status": "pending", "reference": None},
             },
         }
 
     def render(self, outcome="success", reason="setup", dashboard="https://argocd.example.net"):
-        return status.render_status(self.issue, self.progress, "ecr", outcome, reason, 12345, dashboard)
+        return status.render_status(self.issue, self.progress, "resources", outcome, reason, 12345, dashboard)
 
     def test_waiting_for_initial_image(self):
         body = self.render()
         self.assertIn(self.repository, body)
-        self.assertIn(self.ecr, body)
-        self.assertIn("ECR infrastructure request, arrange the approved foundation apply", body)
+        self.assertIn(self.infra, body)
+        self.assertIn("wait for Resources Apply to create ECR", body)
+        self.assertNotIn("foundation apply", body)
         self.assertIn("Initial image published | Pending", body)
         self.assertIn("https://argocd.example.net/applications", body)
         self.assertIn("links-example-service-dev", body)
@@ -49,10 +50,19 @@ class TestRequestStatus(unittest.TestCase):
         self.assertIn("After merge", body)
         self.assertIn("not proof of a synced or healthy application", body)
 
+    def test_requests_from_before_the_combined_pipeline_still_render(self):
+        # Older progress records hold a separate ECR request step.
+        self.progress["steps"]["ecr_request_created"] = {
+            "status": "succeeded",
+            "reference": "https://github.com/golden-path-teambravo/golden-path/pull/90",
+        }
+        body = self.render()
+        self.assertIn("Initial image published | Pending", body)
+
     def test_failure_has_reason_and_safe_retry_action(self):
-        body = self.render("failure", "ecr")
+        body = self.render("failure", "resources")
         self.assertIn("Action required", body)
-        self.assertIn("ECR infrastructure request could not be proposed or verified", body)
+        self.assertIn("AWS infrastructure request could not be proposed or verified", body)
         self.assertIn("/retry", body)
         self.assertIn(self.repository, body)
 
@@ -89,7 +99,7 @@ class TestRequestStatus(unittest.TestCase):
             {"id": 2, "user": {"login": "developer"}, "body": status.MARKER + "\nspoof"},
         ]
         with patch.object(status, "github_api", side_effect=[other, {}]) as api, patch.object(status, "read_progress", return_value=self.progress):
-            status.update_status(self.issue, "ecr", "success", "ecr", 12345)
+            status.update_status(self.issue, "resources", "success", "resources", 12345)
         self.assertEqual(api.call_args_list[-1].kwargs["method"], "POST")
         self.assertTrue(api.call_args_list[-1].kwargs["payload"]["body"].startswith(status.MARKER + "\n"))
         self.assertEqual(api.call_args_list[-1].args[0], f"repos/{status.REPOSITORY}/issues/{self.issue}/comments")
@@ -97,12 +107,12 @@ class TestRequestStatus(unittest.TestCase):
     def test_updates_existing_comment_and_reuses_unchanged_status(self):
         original = {"id": 10, "user": {"login": "github-actions[bot]"}, "body": status.MARKER + "\nold"}
         with patch.object(status, "github_api", side_effect=[[original], {}]) as api, patch.object(status, "read_progress", return_value=self.progress):
-            body = status.update_status(self.issue, "ecr", "success", "ecr", 12345)
+            body = status.update_status(self.issue, "resources", "success", "resources", 12345)
         self.assertEqual(api.call_args_list[-1].args[0], f"repos/{status.REPOSITORY}/issues/comments/10")
         self.assertEqual(api.call_args_list[-1].kwargs["method"], "PATCH")
         original["body"] = body
         with patch.object(status, "github_api", return_value=[original]) as api, patch.object(status, "read_progress", return_value=self.progress):
-            status.update_status(self.issue, "ecr", "success", "ecr", 12345)
+            status.update_status(self.issue, "resources", "success", "resources", 12345)
         self.assertEqual(api.call_count, 1)
 
     def test_gitops_cannot_report_against_unverified_issue(self):
@@ -116,7 +126,7 @@ class TestRequestStatus(unittest.TestCase):
         comment = {"id": 10, "user": {"login": "github-actions[bot]"}, "body": status.MARKER + "\nold"}
         with patch.object(status, "github_api", return_value=[comment, dict(comment, id=11)]) as api:
             with self.assertRaises(ValueError):
-                status.update_status(self.issue, "ecr", "success", "ecr", 12345)
+                status.update_status(self.issue, "resources", "success", "resources", 12345)
         self.assertEqual(api.call_count, 1)
 
     def test_finds_status_on_second_page(self):

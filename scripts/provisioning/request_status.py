@@ -17,23 +17,21 @@ LABELS = {
     "repository_created": "Service repository",
     "source_published": "Starter source published",
     "team_recorded": "Team ownership",
-    "ecr_request_created": "ECR infrastructure request",
-    "resource_request_created": "Optional AWS resource request",
+    "resource_request_created": "AWS infrastructure request (ECR and any SQS/S3)",
     "image_published": "Initial image published",
     "gitops_pr_created": "Initial GitOps PR",
 }
 
 PHASES = {
     "setup": "Service repository setup",
-    "ecr": "ECR infrastructure request",
-    "resources": "Optional AWS resource request",
+    "resources": "AWS infrastructure request",
     "gitops": "Initial GitOps proposal",
 }
 
 FAILURES = {
     "resources": (
-        "The optional AWS resource request could not be proposed or verified.",
-        "Check the resource workflow step. An authorised approver can use /retry after correction. Review and merge the resource PR, then wait for Resources Apply before deployment.",
+        "The AWS infrastructure request could not be proposed or verified.",
+        "Check the resource workflow step. An authorised approver can use `/retry` after correction.",
     ),
     "validation": (
         "The service request did not pass validation.",
@@ -58,10 +56,6 @@ FAILURES = {
     "setup": (
         "Service repository setup did not complete.",
         "Check the failed workflow step, then ask an authorised approver to use `/retry`.",
-    ),
-    "ecr": (
-        "The ECR infrastructure request could not be proposed or verified.",
-        "Check the workflow run, existing infrastructure request and scoped access. Ask an authorised approver to use `/retry` after correction.",
     ),
     "gitops": (
         "The initial GitOps proposal could not be created or verified.",
@@ -120,10 +114,11 @@ def next_action(done):
         return "Complete and approve the service request."
     if not {"repository_created", "source_published", "team_recorded"} <= done.keys():
         return "Wait for repository setup to finish. If it fails, an authorised approver can use `/retry`."
-    if "ecr_request_created" not in done:
-        return "Wait for the ECR infrastructure request to be proposed."
     if "image_published" not in done:
-        return "Review the ECR infrastructure request, arrange the approved foundation apply and publish the initial accepted image. PR creation alone does not create ECR."
+        # Requests from before TEAMBRAVO-109 recorded a separate ECR request step.
+        if not {"resource_request_created", "ecr_request_created"} & done.keys():
+            return "Wait for the AWS infrastructure request to be proposed."
+        return "Review and merge the AWS infrastructure PR and wait for Resources Apply to create ECR, then publish the initial accepted image. PR creation alone does not create ECR."
     if "gitops_pr_created" not in done:
         return "Propose initial GitOps values using the verified image digest."
     return "Review the initial GitOps PR if still open. After merge, use Argo CD to check sync and health. PR creation alone does not confirm deployment."

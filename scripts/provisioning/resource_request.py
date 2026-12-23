@@ -2,16 +2,21 @@
 """Generate the Terraform resource manifest for an approved service request.
 
 Reads the normalised configuration printed by service_request.py and writes
-terraform/resources/services/<service>.json when the request includes an SQS
-queue or S3 bucket. A request without AWS resources produces no manifest.
-An existing manifest is reused only if it is byte-for-byte identical; a
-manifest from another request is never overwritten.
+terraform/resources/services/<service>.json for every approved request. The
+manifest always gives the service its ECR repository and publishing role;
+queue and bucket add the optional SQS queue and S3 bucket. An existing
+manifest is reused only if it is byte-for-byte identical; a manifest from
+another request is never overwritten.
 
-Usage: resource_request.py --config FILE --issue N --directory DIR
+Usage: resource_request.py --config FILE --issue N --repository REPO --directory DIR
+
+REPO is the service repository in the immutable OIDC format
+golden-path-teambravo@<org id>/<service>@<repository id>.
 """
 
 import argparse
 import json
+import re
 from pathlib import Path
 
 from scripts.provisioning.service_request import (
@@ -20,6 +25,9 @@ from scripts.provisioning.service_request import (
 
 ENVIRONMENTS = (["dev"], ["dev", "prod"])
 AWS_RESOURCES = ("queue", "bucket")
+
+# Only repositories in the platform's organisation may publish images.
+ORGANISATION = "golden-path-teambravo@363236741"
 
 # Names owned by GitHub repositories or by identities managed outside the
 # manifests: access-test in terraform/resources/main.tf and the platform
@@ -67,8 +75,21 @@ def validate_service(service, bucket):
         )
 
 
-def build_manifest(config, issue):
-    """Return (service, manifest) for the request, or None without resources."""
+def validate_repository(repository, service):
+    """The publishing repository must be the service's own, by immutable ID."""
+    if not isinstance(repository, str) or not re.fullmatch(
+        rf"{re.escape(ORGANISATION)}/{re.escape(service)}@[1-9][0-9]*", repository
+    ):
+        raise ValueError("Invalid service repository")
+
+
+def build_manifest(config, issue, repository=None):
+    """Return (service, manifest) for the request.
+
+    Without repository the request is only validated: the manifest omits
+    github_repository, so callers that check the resource contract alone
+    (GitOps values, readiness) need no repository ID.
+    """
     if not isinstance(config, dict):
         raise ValueError("Invalid service configuration")
     if not isinstance(issue, int) or isinstance(issue, bool) or issue < 1:
@@ -106,31 +127,32 @@ def build_manifest(config, issue):
         if (team, environment, service_account_name(service)) in RESERVED_SERVICE_ACCOUNTS:
             raise ValueError("Service account is already in use")
 
-    if not resources:
-        return None
-
-    return service, {
+    manifest = {
         "team": team,
         "environments": list(environments),
         "queue": queue,
         "bucket": bucket,
         "request_issue": issue,
     }
+    if repository is None:
+        return service, manifest
+
+    validate_repository(repository, service)
+    return service, {"github_repository": repository, **manifest}
 
 
 def render(manifest):
     return json.dumps(manifest, indent=2) + "\n"
 
 
-def write_manifest(directory, config, issue):
+def write_manifest(directory, config, issue, repository):
     """Write or reuse the service's manifest; never overwrite a conflict.
 
-    Returns the manifest path, or None when no AWS resources were requested.
+    Returns the manifest path.
     """
-    result = build_manifest(config, issue)
-    if result is None:
-        return None
-    service, manifest = result
+    if repository is None:
+        raise ValueError("Invalid service repository")
+    service, manifest = build_manifest(config, issue, repository)
 
     directory = Path(directory)
     if directory.is_symlink() or not directory.is_dir():
@@ -173,20 +195,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--config", required=True)
     parser.add_argument("--issue", required=True, type=int)
+    parser.add_argument("--repository", required=True)
     parser.add_argument("--directory", required=True)
     args = parser.parse_args()
 
     try:
         with open(args.config, encoding="utf-8") as file:
             config = json.load(file)
-        path = write_manifest(args.directory, config, args.issue)
+        path = write_manifest(args.directory, config, args.issue, args.repository)
     except (ValueError, OSError) as error:
         parser.exit(1, f"Error: {error}\n")
 
-    if path is None:
-        print("No AWS resources requested; no manifest needed.")
-    else:
-        print(f"Verified resource manifest: {path.name}")
+    print(f"Verified resource manifest: {path.name}")
 
 
 if __name__ == "__main__":
