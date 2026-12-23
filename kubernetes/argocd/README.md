@@ -44,7 +44,7 @@ Eid approved this approach on 12 December 2026: the ApplicationSets stay in the 
 - Anonymous access and the pod terminal are off; users without a role get no access.
 - ApplicationSet controller limits (`configs.params`): SCM provider and pull request generators off, token references limited to `scm-creds` Secrets, and policy `create-update` with per-ApplicationSet overrides off, so no ApplicationSet can delete Applications. Stricter Git file matching is on (`applicationsetcontroller.enable.new.git.file.globbing`): `*` matches exactly one folder, and symlinks pointing outside the repository are ignored. Argo CD's default passes the pattern to `git ls-files`, where `*` also matches `/`.
 - Resource tracking is Argo CD v3.6.6's default, the `argocd.argoproj.io/tracking-id` annotation (`application.resourceTrackingMethod` is not set). `FailOnSharedResource` relies on it.
-- Small resource requests (250m CPU and 640Mi memory in total) sized for 3 x t3.medium nodes.
+- Small resource requests (250m CPU and 896Mi memory in total, after #62 raised the application controller to 512Mi) sized for 3 x t3.medium nodes.
 
 ## 1. Initial EKS deployment
 
