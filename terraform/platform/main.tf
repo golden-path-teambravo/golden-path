@@ -77,3 +77,19 @@ resource "aws_eks_pod_identity_association" "load_balancer_controller" {
     service = "aws-load-balancer-controller"
   })
 }
+
+# ExternalDNS role for its service account (TEAMBRAVO-85). Off by default:
+# enable only after the foundation creates the project zone and role. The
+# release itself is installed by scripts/enable-external-dns.sh.
+resource "aws_eks_pod_identity_association" "external_dns" {
+  count = var.enable_external_dns ? 1 : 0
+
+  cluster_name    = module.eks.cluster_name
+  namespace       = "external-dns"
+  service_account = "external-dns"
+  role_arn        = data.aws_iam_role.external_dns[0].arn
+
+  tags = merge(local.common_tags, {
+    service = "external-dns"
+  })
+}
