@@ -1,10 +1,3 @@
-# Offline check that the platform neither looks up the ExternalDNS role nor
-# associates it when explicitly disabled, and checks the enabled association.
-# This is what lets Platform Plan pass before the role exists. Plan only, with
-# fake credentials: only the roles that must already exist are overridden, so a
-# lookup of the ExternalDNS role would fail. Run from terraform/platform:
-#   terraform init -backend=false && terraform test
-
 provider "aws" {
   region                      = "eu-west-2"
   access_key                  = "offline-test"
