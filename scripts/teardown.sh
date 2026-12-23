@@ -30,6 +30,23 @@ done
 if env | grep -E '^TF_(CLI_ARGS[^=]*|WORKSPACE|DATA_DIR|REATTACH_PROVIDERS)=' >/dev/null; then
     fail "Unset Terraform CLI, workspace and data directory overrides before teardown."
 fi
+
+# Terraform needs every platform variable that has no default, even to plan a
+# destroy. Check them before signing in, so a missing value fails before
+# anything starts. The values are approved access lists: never print them.
+REQUIRED_PLATFORM_VARS=(public_access_cidrs)
+for name in "${REQUIRED_PLATFORM_VARS[@]}"; do
+    [ -n "$(printenv "TF_VAR_$name" || true)" ] ||
+        fail "Set TF_VAR_$name to the value used for deployment (repository variable EKS_PUBLIC_ACCESS_CIDRS)."
+done
+# Same rule as the variable's validation: a non-empty JSON list of unique IPv4 /32s.
+jq -en 'env.TF_VAR_public_access_cidrs | try fromjson catch null |
+    type == "array" and length > 0 and length == (unique | length) and
+    all(.[]; type == "string" and
+        (capture("^(?<a>[0-9]{1,3})\\.(?<b>[0-9]{1,3})\\.(?<c>[0-9]{1,3})\\.(?<d>[0-9]{1,3})/32$") // null |
+         . != null and all(.[]; (. | length == 1 or (startswith("0") | not)) and tonumber <= 255)))
+' >/dev/null 2>&1 || fail "TF_VAR_public_access_cidrs must be a JSON list of unique IPv4 /32 CIDRs. The value is not shown."
+
 unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_SECURITY_TOKEN
 aws login --profile "$AWS_PROFILE"
 ACCOUNT=$(aws sts get-caller-identity --query Account --output text)

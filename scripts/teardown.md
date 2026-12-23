@@ -31,7 +31,8 @@ See the [Terraform README](../terraform/README.md) for backend configuration, st
 - Install Bash, AWS CLI v2, Terraform, jq and kubectl (only needed when EKS exists).
 - Use authorised temporary AWS credentials and, for EKS, Kubernetes access permitting the required cleanup.
 - Obtain team approval, stop concurrent Terraform operations and pause deployment pipelines. Once every confirmation has been given, the script records the replica counts of the Argo CD application and ApplicationSet controllers and scales them to 0, so nothing recreates Ingresses, Services or claims while they are deleted. Storage and load balancer controllers keep running until cleanup completes.
-- Back up required application data and make the same required platform input variables available as during deployment. Never commit credentials, sensitive variables or state.
+- Back up required application data. Never commit credentials, sensitive variables or state.
+- Export the platform variables that have no default, with the values used for deployment. Today that is only `public_access_cidrs`, taken from the repository variable `EKS_PUBLIC_ACCESS_CIDRS` (CI sets it the same way). Terraform needs it even to plan a destroy. The script checks it before signing in: it must be a JSON list of unique IPv4 `/32` CIDRs. The value is never printed, and the script does not read it from state.
 
 ## Run teardown
 
@@ -59,6 +60,8 @@ A live run longer than 15 minutes is still needed to confirm the refresh works e
 ### Standard teardown
 
 ```bash
+# Paste the value of the EKS_PUBLIC_ACCESS_CIDRS repository variable; read -s keeps it off the screen and out of shell history.
+read -rs TF_VAR_public_access_cidrs && export TF_VAR_public_access_cidrs
 ./scripts/teardown.sh
 ```
 

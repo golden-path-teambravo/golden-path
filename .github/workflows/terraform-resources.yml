@@ -274,3 +274,57 @@ jobs:
         run: |
           rm -f "$RUNNER_TEMP/resources.tfplan"
           rm -f "$RUNNER_TEMP/resources.tfplan.enc"
+
+  # After a successful apply, carry each applied service request on to its first
+  # image publish, with no /retry or manual run (TEAMBRAVO-112). Safe to repeat:
+  # requests already continued are skipped, so a manual run retries only failures.
+  continue-requests:
+    name: Continue Service Requests
+    runs-on: ubuntu-latest
+    needs: apply
+    if: needs.apply.result == 'success'
+
+    # The repository App key lives in the self-service environment.
+    environment: self-service
+
+    # The workflow token only reads code and records progress on request issues.
+    permissions:
+      contents: read
+      issues: write
+
+    defaults:
+      run:
+        working-directory: ${{ github.workspace }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+
+      # The applied commit's manifests are exactly what this run's apply created.
+      - name: List Applied Services
+        id: services
+        run: echo "list=$(python3 -m scripts.provisioning.continue_requests --list)" >> "$GITHUB_OUTPUT"
+
+      # Scoped to the applied service repositories only: start CI, set PUBLISH_READY.
+      - name: Create Service Repository Token
+        id: repo-token
+        if: steps.services.outputs.list != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.REPO_PUBLISHER_APP_ID }}
+          private-key: ${{ secrets.REPO_PUBLISHER_PRIVATE_KEY }}
+          owner: golden-path-teambravo
+          repositories: ${{ steps.services.outputs.list }}
+          permission-actions: write
+          permission-actions-variables: write
+          permission-metadata: read
+
+      - name: Continue Applied Requests
+        if: steps.services.outputs.list != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO_TOKEN: ${{ steps.repo-token.outputs.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 -m scripts.provisioning.continue_requests

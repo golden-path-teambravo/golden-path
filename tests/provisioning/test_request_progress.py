@@ -210,6 +210,21 @@ class TestRequestProgress(unittest.TestCase):
             "succeeded",
         )
 
+    def test_infrastructure_applied_accepts_only_a_platform_run(self):
+        progress.validate_reference(
+            "infrastructure_applied",
+            "https://github.com/golden-path-teambravo/golden-path/actions/runs/777",
+        )
+        for reference in (
+            "https://github.com/golden-path-teambravo/orders/actions/runs/777",
+            "https://github.com/someone/golden-path/actions/runs/777",
+            "https://github.com/golden-path-teambravo/golden-path/actions/runs/0",
+            "https://github.com/golden-path-teambravo/golden-path/pull/7",
+        ):
+            with self.subTest(reference=reference):
+                with self.assertRaises(ValueError):
+                    progress.validate_reference("infrastructure_applied", reference)
+
 
 if __name__ == "__main__":
     unittest.main()

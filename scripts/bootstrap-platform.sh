@@ -2,9 +2,11 @@
 # Installs the platform controllers on the Linkly EKS cluster from pinned,
 # checksum-verified Helm charts (TEAMBRAVO-83, 86), in this order:
 #   1. platform namespaces          kubernetes/platform/namespaces.yaml
-#   2. AWS Load Balancer Controller kubernetes/platform/aws-load-balancer-controller/
-#   3. Traefik and its public NLB   kubernetes/platform/traefik/
-#   4. cert-manager and its CRDs    kubernetes/platform/cert-manager/
+#   2. admission policies           kubernetes/platform/admission/ (Ingress
+#      hostname ownership, no squad load balancers)
+#   3. AWS Load Balancer Controller kubernetes/platform/aws-load-balancer-controller/
+#   4. Traefik and its public NLB   kubernetes/platform/traefik/
+#   5. cert-manager and its CRDs    kubernetes/platform/cert-manager/
 #      (no issuers: scripts/activate-cluster-issuers.sh adds them later)
 # Chart versions and SHA-256 hashes are in kubernetes/platform/charts.lock.
 #
@@ -139,6 +141,12 @@ echo "==> Applying platform namespaces"
 # Not forced: if someone else changed these fields, stop instead of overwriting.
 kc apply --server-side --field-manager="$FIELD_MANAGER" --request-timeout=60s \
   -f "${PLATFORM_DIR}/namespaces.yaml" >/dev/null
+
+# Before anything can be exposed: squads may only route the hosts they own and
+# may not create load balancers. Argo CD cannot change these policies.
+echo "==> Applying admission policies"
+kc apply --server-side --field-manager="$FIELD_MANAGER" --request-timeout=60s \
+  -f "${PLATFORM_DIR}/admission/" >/dev/null
 
 install_release() { # RELEASE [helm arguments...]
   local release="$1"; shift

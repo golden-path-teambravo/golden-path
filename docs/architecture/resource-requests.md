@@ -180,3 +180,29 @@ after restoring their associations if credentials were not injected.
 - The test repositories from before this change (`test-service`, `test-web`,
   `eid-python-demo`) were deleted rather than migrated between states; new
   test services are created through the combined pipeline.
+
+## Continuing a request after Resources Apply (TEAMBRAVO-112)
+
+A new service repository's first CI run cannot publish: its ECR repository and
+publishing role only exist once its infrastructure PR is merged and applied.
+The request now carries on by itself instead of waiting for a person:
+
+1. The service templates publish only when the repository variable
+   `PUBLISH_READY` is `true`, so the starter code's first run builds, tests and
+   scans, skips publishing and passes.
+2. After a successful Resources Apply, the **Continue Service Requests** job in
+   `terraform-resources.yml` runs `scripts/provisioning/continue_requests.py`.
+   For every manifest on the applied commit whose request has not yet been
+   continued, it checks the service repository still matches the manifest's
+   immutable `github_repository`, sets `PUBLISH_READY=true`, starts the
+   repository's CI on `main` (`workflow_dispatch`), and records
+   `infrastructure_applied` (the apply run) in the request's progress.
+3. CI publishes the first image; Sync Service Images then proposes the initial
+   GitOps values as before.
+
+The job uses the `linkly-repo-publisher` App, scoped to the applied service
+repositories with Actions and Variables write only. Progress and status are
+written with the workflow token. Requests already continued, or whose image is
+already published, are skipped, so a manual run of Terraform Resources from
+`main` retries only what failed. The independent-approval and permissions
+boundary checks on the apply itself are unchanged.

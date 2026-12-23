@@ -74,7 +74,10 @@ case "$1" in
   state) echo '{"version":4,"lineage":"l","resources":[
     {"mode":"managed","type":"aws_eks_cluster","instances":[{"attributes":{"name":"linkly-eks","arn":"arn:aws:eks:eu-west-2:264724983119:cluster/linkly-eks"}}]},
     {"mode":"managed","type":"aws_vpc","instances":[{"attributes":{"id":"vpc-0abc"}}]}]}' ;;
-  plan) args="$*"; touch "${args##*-out=}"; echo x >>"${CALLS}.plans" ;;
+  plan) args="$*"; touch "${args##*-out=}"; echo x >>"${CALLS}.plans"
+    # Record whether Terraform got the approved CIDRs, never the value itself.
+    if [[ "${TF_VAR_public_access_cidrs:-}" == "$FAKE_EXPECT_CIDRS" ]]; then echo "plan cidrs=approved" >>"$CALLS"
+    else echo "plan cidrs=other" >>"$CALLS"; fi ;;
   show)
     extra=""
     if [[ "$FAKE_PLAN_DRIFT" == yes && "$(wc -l <"${CALLS}.plans")" -ge 2 ]]; then
@@ -124,12 +127,19 @@ mkdir -p "${TMP}/home/.aws"
 printf '[profile linkly]\nlogin_session = arn:aws:iam::264724983119:user/tester\nregion = eu-west-2\n' >"${TMP}/home/.aws/config"
 cp "${TMP}/home/.aws/config" "${TMP}/config.orig"
 
+# A documentation-range address: it must never appear in any output.
+CANARY_IP="198.51.100.77"
+APPROVED_CIDRS='["'"${CANARY_IP}"'/32","203.0.113.10/32"]'
 # Runs teardown with the given answers on stdin and VAR=value overrides.
+# NO_CIDRS=yes runs it without TF_VAR_public_access_cidrs at all.
 run() { # ANSWERS [VAR=value...]
   local answers="$1"; shift
+  local cidrs=(TF_VAR_public_access_cidrs="$APPROVED_CIDRS")
+  [[ "${NO_CIDRS:-}" == yes ]] && cidrs=()
   CALLS="${TMP}/calls"; OUT="${TMP}/out"
   : >"$CALLS"; : >"${CALLS}.plans"; rm -f "${CALLS}.service-deleted" "${CALLS}.pvc-deleted"
-  printf '%b' "$answers" | env -u AWS_CONFIG_FILE -u AWS_PROFILE PATH="${BIN}:${PATH}" HOME="${TMP}/home" \
+  printf '%b' "$answers" | env -u AWS_CONFIG_FILE -u AWS_PROFILE -u TF_VAR_public_access_cidrs \
+    PATH="${BIN}:${PATH}" HOME="${TMP}/home" "${cidrs[@]}" FAKE_EXPECT_CIDRS="$APPROVED_CIDRS" \
     CALLS="$CALLS" FAKE_TF_CREDENTIALS=ok FAKE_ARGOCD=present FAKE_ARGO_PODS=gone FAKE_LBC_SGS='[]' \
     FAKE_APPLY_RC=0 FAKE_PLAN_DRIFT=no FAKE_STORAGE=none "$@" \
     bash "${REPO}/scripts/teardown.sh" ${RUN_ARGS:+"$RUN_ARGS"} >"$OUT" 2>&1
@@ -156,6 +166,31 @@ expect "load balancers, target groups and controller SGs checked before apply" \
   "ec2 describe-security-groups --filters Name=vpc-id,Values=vpc-0abc Name=tag-key,Values=elbv2.k8s.aws/cluster" "terraform \[teardown-terraform\] apply"
 expect "AWS checks only read (no AWS delete calls)" bash -c "! grep -Eq '^aws .*(delete|terminate|revoke)' '$CALLS'"
 expect "reports the empty VPC" output_has "No load balancers, target groups or controller security groups remain in vpc-0abc"
+expect "both plans receive the approved CIDRs" test "$(grep -c 'plan cidrs=approved' "$CALLS")" -eq 2
+expect "CIDR value never printed or logged" bash -c "! grep -q '${CANARY_IP}' '$OUT' '$CALLS'"
+
+echo "== public_access_cidrs input"
+NO_CIDRS=yes run "$APPROVE"
+expect "missing: refused" output_has "Set TF_VAR_public_access_cidrs to the value used for deployment"
+expect "missing: refused before aws login" test ! -s "$CALLS"
+bad_cidrs=(
+  '' '[]' 'not json' '"198.51.100.77/32"' '{"a":"198.51.100.77/32"}' '[198]'
+  '["198.51.100.77/24"]' '["198.51.100.77"]' '["2001:db8::1/128"]' '["198.51.100.256/32"]'
+  '["198.51.100.077/32"]' '["198.51.100.77/32","198.51.100.77/32"]' '["198.51.100.77/32",""]'
+  '["198.51.100.77/32 "]' '["x198.51.100.77/32"]'
+)
+for bad in "${bad_cidrs[@]}"; do
+  run "$APPROVE" TF_VAR_public_access_cidrs="$bad"
+  if [[ -z "$bad" ]]; then want="Set TF_VAR_public_access_cidrs"; else want="must be a JSON list of unique IPv4 /32 CIDRs"; fi
+  expect "malformed ${bad:-<empty>}: refused before aws login, value not shown" \
+    bash -c "[ $RC -ne 0 ] && grep -q '$want' '$OUT' && [ ! -s '$CALLS' ] && ! grep -q '${CANARY_IP}' '$OUT'"
+done
+# Every platform variable without a default must be checked by the script.
+no_default="$(awk '/^variable "/ { if (name != "" && !d) print name; name = $2; gsub(/"/, "", name); d = 0 }
+  /^[[:space:]]*default[[:space:]]*=/ { d = 1 }
+  END { if (name != "" && !d) print name }' "${SRC}/terraform/platform/variables.tf" | sort)"
+listed="$(sed -n 's/^REQUIRED_PLATFORM_VARS=(\(.*\))$/\1/p' "${SRC}/scripts/teardown.sh" | tr ' ' '\n' | sort)"
+expect "required platform variables match variables.tf (${no_default//$'\n'/ })" test -n "$no_default" -a "$no_default" = "$listed"
 
 echo "== controller security group never goes away"
 run "$APPROVE" FAKE_LBC_SGS='["sg-0123"]'
