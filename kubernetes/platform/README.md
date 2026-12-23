@@ -109,8 +109,8 @@ ExternalDNS 0.24.0 (chart 1.24.0, pinned in [`external-dns/chart.lock`](external
 
 1. The project zone exists (TEAMBRAVO-84: `project-hub.click`, applied and delegated) and the ExternalDNS IAM change (the foundation PR for TEAMBRAVO-85) is merged and applied, which creates `linkly-external-dns-role`. Until then no role exists and the role is not passable.
 2. The platform is applied with `enable_external_dns = true`, which creates the Pod Identity association for `external-dns/external-dns`. The default is `false`.
-3. The **Ingress hostname-ownership policy** (its own ticket, not part of this change) is enforced.
-4. [`external-dns/config.env`](external-dns/config.env) sets `PROJECT_DOMAIN`, `ZONE_ID`, `HOSTNAME_POLICY` and `HOSTNAME_POLICY_BINDING` in a reviewed PR. They are committed empty.
+3. The **Ingress hostname-ownership policy** is enforced: `ingress-hostnames` with binding `ingress-hostnames-squads` ([`admission/ingress-hostnames.yaml`](admission/ingress-hostnames.yaml)), applied by the bootstrap.
+4. [`external-dns/config.env`](external-dns/config.env) sets `PROJECT_DOMAIN` and `ZONE_ID` in a reviewed PR. `HOSTNAME_POLICY` and `HOSTNAME_POLICY_BINDING` already name that policy and binding. The script refuses to run while any value is empty.
 
 Then `scripts/enable-external-dns.sh` (with `AWS_ACCOUNT_ID`, `CLUSTER_NAME`, `AWS_REGION`) installs it. First it checks:
 

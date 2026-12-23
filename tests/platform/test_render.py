@@ -224,8 +224,22 @@ expect("namespace external-dns is restricted",
        ens["metadata"]["name"] == "external-dns" and ens["metadata"]["labels"]["pod-security.kubernetes.io/enforce"] == "restricted")
 econfig = dict(l.split("=", 1) for l in open(os.path.join(EDNS_DIR, "config.env"), encoding="utf-8").read().splitlines()
                if l and not l.startswith("#"))
-expect("config committed empty (ExternalDNS disabled)",
-       econfig == {"PROJECT_DOMAIN": "", "ZONE_ID": "", "HOSTNAME_POLICY": "", "HOSTNAME_POLICY_BINDING": ""}, econfig)
+expect("config names the hostname policy and binding; domain and zone empty (ExternalDNS disabled)",
+       econfig == {"PROJECT_DOMAIN": "", "ZONE_ID": "", "HOSTNAME_POLICY": "ingress-hostnames",
+                   "HOSTNAME_POLICY_BINDING": "ingress-hostnames-squads"}, econfig)
+hostname_docs = [d for d in yaml.safe_load_all(open(os.path.join(PLATFORM, "admission", "ingress-hostnames.yaml"),
+                                                    encoding="utf-8")) if d]
+hpolicy = one(hostname_docs, "ValidatingAdmissionPolicy")
+hbinding = one(hostname_docs, "ValidatingAdmissionPolicyBinding")
+expect("config names the committed admission policy and binding",
+       hpolicy["metadata"]["name"] == econfig.get("HOSTNAME_POLICY")
+       and hbinding["metadata"]["name"] == econfig.get("HOSTNAME_POLICY_BINDING"))
+expect("that binding enforces that policy (Deny) and the policy fails closed, as the gate requires",
+       hbinding["spec"]["policyName"] == hpolicy["metadata"]["name"]
+       and "Deny" in hbinding["spec"].get("validationActions", [])
+       and hpolicy["spec"].get("failurePolicy", "Fail") == "Fail")
+expect("the binding exempts the external-dns namespace (ExternalDNS creates no Ingresses)",
+       "external-dns" in str(hbinding["spec"].get("matchResources", {})))
 
 print()
 print(f"{passed} passed, {failed} failed")

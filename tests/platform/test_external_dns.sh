@@ -42,7 +42,7 @@ case "$*" in
   *"get validatingadmissionpolicy ingress-hostnames -o json")
     [[ "$FAKE_POLICY" == missing ]] && { echo 'Error from server (NotFound)' >&2; exit 1; }
     printf '{"spec":{"failurePolicy":"%s"}}\n' "$FAKE_FAILURE_POLICY" ;;
-  *"get validatingadmissionpolicybinding ingress-hostnames-binding -o json")
+  *"get validatingadmissionpolicybinding ingress-hostnames-squads -o json")
     printf '{"spec":{"policyName":"%s","validationActions":%s}}\n' "$FAKE_BINDING_POLICY" "$FAKE_ACTIONS" ;;
   *"get namespaces -l team,environment -o json")
     [[ "$FAKE_NO_SQUADS" == yes ]] && { echo '{"items":[]}'; exit 0; }
@@ -99,20 +99,22 @@ run() { # [VAR=value...]
   env PATH="${BIN}:${PATH}" CALLS="$CALLS" AWS_ACCOUNT_ID=111122223333 CLUSTER_NAME=linkly-eks AWS_REGION=eu-west-2 \
     CHART_DIR="$CHARTS" PYTHON="${PYTHON:-python3}" FAKE_ZONE_NAME=linkly-project.co.uk. FAKE_ZONE_PRIVATE=false FAKE_ASSOC=1 \
     FAKE_POLICY=present FAKE_FAILURE_POLICY=Fail FAKE_ACTIONS='["Deny"]' FAKE_GAP=none FAKE_OTHER=no FAKE_REJECT_OWN=no \
-    FAKE_WEAK=none FAKE_NO_SQUADS=no FAKE_ODD_NS=no FAKE_BINDING_POLICY=ingress-hostnames FAKE_BINDING_NAME=ingress-hostnames-binding \
+    FAKE_WEAK=none FAKE_NO_SQUADS=no FAKE_ODD_NS=no FAKE_BINDING_POLICY=ingress-hostnames FAKE_BINDING_NAME=ingress-hostnames-squads \
     "$@" bash "${REPO}/scripts/enable-external-dns.sh" >"$OUT" 2>&1
   RC=$?
 }
 
 echo "== disabled until configured (the committed state)"
+expect "committed config names the merged policy and binding" grep -qx 'HOSTNAME_POLICY_BINDING=ingress-hostnames-squads' "$CONFIG"
+expect "committed config leaves the domain and zone empty" grep -qx 'ZONE_ID=' "$CONFIG"
 run
-expect "empty config: refused" refused "ExternalDNS stays disabled"
-expect "empty config: no AWS, cluster or helm call" test ! -s "$CALLS"
+expect "committed config: refused" refused "ExternalDNS stays disabled"
+expect "committed config: no AWS, cluster or helm call" test ! -s "$CALLS"
 
 printf 'PROJECT_DOMAIN=linkly-project.co.uk\nZONE_ID=Z0123456789ABCDEFGHIJ\nHOSTNAME_POLICY=ingress-hostnames\nHOSTNAME_POLICY_BINDING=\n' >"$CONFIG"; commit partial
 run
 expect "policy binding missing from config: refused" refused "ExternalDNS stays disabled"
-printf 'PROJECT_DOMAIN=linkly-project.co.uk\nZONE_ID=Z0123456789ABCDEFGHIJ\nHOSTNAME_POLICY=ingress-hostnames\nHOSTNAME_POLICY_BINDING=ingress-hostnames-binding\n' >"$CONFIG"; commit configured
+printf 'PROJECT_DOMAIN=linkly-project.co.uk\nZONE_ID=Z0123456789ABCDEFGHIJ\nHOSTNAME_POLICY=ingress-hostnames\nHOSTNAME_POLICY_BINDING=ingress-hostnames-squads\n' >"$CONFIG"; commit configured
 
 echo "== configured and enforced"
 run
@@ -168,7 +170,7 @@ expect "no squad namespaces: nothing installed" installed_nothing
 run FAKE_BINDING_POLICY=something-else
 expect "binding for another policy: refused" refused "must bind ingress-hostnames"
 run FAKE_BINDING_NAME=another-binding
-expect "denied through another binding: refused" refused "but not by ingress-hostnames through ingress-hostnames-binding"
+expect "denied through another binding: refused" refused "but not by ingress-hostnames through ingress-hostnames-squads"
 
 echo "== a policy with one hole is refused"
 for case in "domain-only|another squad's host" "suffix-only|a lookalike squad host" "wildcard|a wildcard host inside its squad" \
@@ -190,7 +192,7 @@ expect "no Pod Identity association: nothing installed" installed_nothing
 cp -R "$CHARTS" "${TMP}/tampered"; printf 'x' >>"${TMP}/tampered/external-dns-1.24.0.tgz"
 run CHART_DIR="${TMP}/tampered"
 expect "tampered chart: refused before AWS" bash -c "grep -q 'does not match the SHA-256' '$OUT' && ! grep -q '^aws ' '$CALLS'"
-printf 'PROJECT_DOMAIN=linkly-project.co.uk\nZONE_ID=hostedzone/*\nHOSTNAME_POLICY=ingress-hostnames\nHOSTNAME_POLICY_BINDING=ingress-hostnames-binding\n' >"$CONFIG"; commit wildcard
+printf 'PROJECT_DOMAIN=linkly-project.co.uk\nZONE_ID=hostedzone/*\nHOSTNAME_POLICY=ingress-hostnames\nHOSTNAME_POLICY_BINDING=ingress-hostnames-squads\n' >"$CONFIG"; commit wildcard
 run
 expect "wildcard zone ID: refused" refused "ZONE_ID must be a Route 53 hosted zone ID"
 printf '# edit\n' >>"$CONFIG"
