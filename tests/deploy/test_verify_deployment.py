@@ -22,6 +22,7 @@ REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 SCRIPT = os.path.join(REPO, "scripts", "verify_deployment.py")
 NEW = "sha256:" + "a" * 64
 OLD = "sha256:" + "b" * 64
+NEWER = "sha256:" + "c" * 64
 REPOSITORY = "264724983119.dkr.ecr.eu-west-2.amazonaws.com/hello-web"
 
 FAKE_KUBECTL = r'''#!/usr/bin/env python3
@@ -93,7 +94,7 @@ class VerifyDeployment(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.gitops = os.path.join(self.tmp, "gitops")
-        self.git("init", "-q", self.gitops)
+        self.git("init", "-q", "-b", "main", self.gitops)
         self.old_rev = self.commit(OLD)
         self.rev = self.commit(NEW)
         self.kubectl = os.path.join(self.tmp, "kubectl")
@@ -108,8 +109,8 @@ class VerifyDeployment(unittest.TestCase):
                               env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
                                    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}).stdout.strip()
 
-    def commit(self, digest):
-        path = os.path.join(self.gitops, "services", "links", "hello-web")
+    def commit(self, digest, service="hello-web"):
+        path = os.path.join(self.gitops, "services", "links", service)
         os.makedirs(path, exist_ok=True)
         with open(os.path.join(path, "values-dev.yaml"), "w") as fh:
             fh.write(f"image:\n  repository: {REPOSITORY}\n  digest: \"{digest}\"\n")
@@ -161,7 +162,9 @@ class VerifyDeployment(unittest.TestCase):
         self.scenario["-n links-dev get deployment hello-web -o json"] = self.deployment(web=False, replicas=1)
         self.scenario["-n links-dev get pods -l app.kubernetes.io/name=service -o json"] = {"items": [pod("hello-web-1", NEW)]}
 
-    def run_verifier(self, *extra, timeout="2"):
+    def run_verifier(self, *extra, timeout="2", expected=None):
+        if expected is None:
+            expected = ["--expected-revision", self.rev]
         scenario = os.path.join(self.tmp, "scenario.json")
         with open(scenario, "w") as fh:
             json.dump(self.scenario, fh)
@@ -169,7 +172,8 @@ class VerifyDeployment(unittest.TestCase):
         open(self.calls, "w").close()
         p = subprocess.run([sys.executable, SCRIPT, "--team", "links", "--service", "hello-web", "--env", "dev",
                             "--gitops-dir", self.gitops, "--kubectl", self.kubectl, "--timeout", timeout,
-                            "--poll-interval", "0", "--worker-window", "1", *extra],
+                            "--poll-interval", "0", "--worker-window", "1", "--trusted-ref", "main",
+                            *expected, *extra],
                            capture_output=True, text=True, env={**os.environ, "FAKE_SCENARIO": scenario,
                                                                "FAKE_CALLS": self.calls})
         self.rc, self.stderr = p.returncode, p.stderr
@@ -194,22 +198,24 @@ class VerifyDeployment(unittest.TestCase):
         self.assertEqual(r["revision"], self.rev)
         self.assertTrue(r["gitops_commit"].endswith(f"/commit/{self.rev}"))
         names = [c["check"] for c in r["checks"]]
-        self.assertEqual(names, ["sync", "digest", "web: Service health", "web: Traefik route"])
-        self.assertIn("no DNS or TLS", r["checks"][3]["detail"])
+        self.assertEqual(names, ["release", "sync", "digest", "web: Service health", "web: Traefik route"])
+        self.assertIn(f"released at {self.rev}", r["checks"][0]["detail"])
+        self.assertIn("no DNS or TLS", r["checks"][4]["detail"])
 
     def test_web_without_ingress_reports_route_not_applicable(self):
         self.scenario["-n argocd get application links-hello-web-dev -o json"] = self.application(
             resources=("Deployment", "Service"))
         r = self.run_verifier()
         self.assertEqual(self.rc, 0)
-        self.assertIn("not applicable", r["checks"][3]["detail"])
+        self.assertEqual(r["checks"][4]["check"], "web: Traefik route")
+        self.assertIn("not applicable", r["checks"][4]["detail"])
 
     def test_worker_pass_is_not_described_as_queue_processing(self):
         self.worker_scenario()
         r = self.run_verifier()
         self.assertEqual(self.rc, 0, json.dumps(r, indent=1))
-        self.assertEqual(r["checks"][2]["check"], "worker: process stable")
-        self.assertIn("not proof that queue messages are processed", r["checks"][2]["detail"])
+        self.assertEqual(r["checks"][3]["check"], "worker: process stable")
+        self.assertIn("not proof that queue messages are processed", r["checks"][3]["detail"])
 
     def test_waits_for_the_rollout_then_passes(self):
         progressing = self.deployment()
@@ -254,12 +260,106 @@ class VerifyDeployment(unittest.TestCase):
         self.run_verifier()
         self.assert_fails("digest", "single-platform")
 
-    def test_digest_comes_from_git_at_the_synced_revision(self):
-        # Argo CD synced the older commit (and it is current): the expected digest is OLD.
-        self.scenario["-n argocd get application links-hello-web-dev -o json"] = self.application(rev=self.old_rev)
-        self.run_verifier()
-        self.assert_fails("digest", f"expected {REPOSITORY}@{OLD}")
-        self.assertEqual(self.report["expected_digest"], OLD)
+    # --- the expected release (Eid's review of PR #104) --------------------
+    def stale_argo(self):
+        """A newer release is in Git, but Argo CD has not refreshed: it is still
+        Synced/Healthy at self.rev and every pod runs NEW."""
+        self.release = self.commit(NEWER)
+        return self.release
+
+    def test_stale_argo_fails_for_a_newer_expected_revision(self):
+        self.run_verifier(expected=["--expected-revision", self.stale_argo()])
+        self.assert_fails("sync", "does not contain the expected release")
+        self.assertEqual(self.report["expected_digest"], NEWER)
+
+    def test_stale_argo_fails_for_a_newer_expected_digest(self):
+        self.stale_argo()
+        self.run_verifier(expected=["--expected-digest", NEWER])
+        self.assert_fails("digest", NEWER)
+
+    def test_stale_argo_fails_for_revision_and_digest(self):
+        self.run_verifier(expected=["--expected-revision", self.stale_argo(), "--expected-digest", NEWER])
+        self.assert_fails("sync", "does not contain the expected release")
+
+    def test_passes_once_argo_catches_up(self):
+        release = self.stale_argo()
+        newer = self.deployment(digest=NEWER)
+        self.scenario["-n argocd get application links-hello-web-dev -o json"] = [
+            self.application(), self.application(), self.application(rev=release)]
+        self.scenario["-n links-dev get deployment hello-web -o json"] = newer
+        self.scenario["-n links-dev get pods -l app.kubernetes.io/name=service -o json"] = \
+            {"items": [pod("hello-web-1", NEWER), pod("hello-web-2", NEWER)]}
+        r = self.run_verifier(expected=["--expected-revision", release], timeout="30")
+        self.assertEqual(self.rc, 0, json.dumps(r, indent=1))
+        self.assertEqual(r["revision"], release)
+        self.assertEqual(r["expected_digest"], NEWER)
+
+    def test_unrelated_later_commit_still_verifies_the_release(self):
+        unrelated = self.commit(OLD, service="other-web")
+        self.scenario["-n argocd get application links-hello-web-dev -o json"] = self.application(rev=unrelated)
+        r = self.run_verifier()
+        self.assertEqual(self.rc, 0, json.dumps(r, indent=1))
+        self.assertEqual(r["revision"], unrelated)
+        self.assertEqual(r["expected_revision"], self.rev)
+
+    def test_later_release_of_the_same_service_supersedes_the_expected_one(self):
+        later = self.commit(NEWER)
+        self.scenario["-n argocd get application links-hello-web-dev -o json"] = self.application(rev=later)
+        self.run_verifier(timeout="600")
+        self.assert_fails("digest", "superseded")
+        self.assertNotIn("timed out", self.report["checks"][0]["detail"])  # fails at once, no waiting
+
+    def test_older_argo_revision_with_the_same_digest_is_not_accepted(self):
+        # A release commit that only re-states the digest still has to be synced.
+        same = self.commit(NEW)
+        self.run_verifier(expected=["--expected-revision", same])
+        self.assert_fails("sync", "does not contain the expected release")
+
+    def test_expected_digest_only_passes(self):
+        r = self.run_verifier(expected=["--expected-digest", NEW])
+        self.assertEqual(self.rc, 0, json.dumps(r, indent=1))
+        self.assertEqual(r["expected_digest"], NEW)
+
+    def test_expected_revision_and_digest_must_agree(self):
+        self.run_verifier("--expected-digest", OLD, timeout="600")
+        self.assert_fails("release", "does not match")
+
+    def test_unknown_expected_revision_fails(self):
+        self.run_verifier(expected=["--expected-revision", "0" * 40], timeout="600")
+        self.assert_fails("release", "not found")
+
+    def test_expected_revision_must_be_on_the_trusted_ref(self):
+        self.git("-C", self.gitops, "checkout", "-qb", "unreviewed")
+        side = self.commit(NEWER)
+        self.git("-C", self.gitops, "checkout", "-q", "main")
+        self.run_verifier(expected=["--expected-revision", side], timeout="600")
+        self.assert_fails("release", "not on main")
+
+    def test_argo_revision_must_be_on_the_trusted_ref(self):
+        self.git("-C", self.gitops, "checkout", "-qb", "unreviewed")
+        side = self.commit(OLD, service="other-web")
+        self.git("-C", self.gitops, "checkout", "-q", "main")
+        self.scenario["-n argocd get application links-hello-web-dev -o json"] = self.application(rev=side)
+        self.run_verifier(timeout="600")
+        self.assert_fails("sync", "not on main")
+
+    def test_missing_trusted_ref_fails(self):
+        for expected in (["--expected-revision", self.rev], ["--expected-digest", NEW]):
+            self.run_verifier("--trusted-ref", "origin/nope", timeout="600", expected=expected)
+            self.assert_fails("release", "trusted ref origin/nope is not in")
+            self.assertNotIn("revision", self.report)  # stopped before reading Argo CD
+
+    def test_expected_release_is_required(self):
+        self.run_verifier(expected=[])
+        self.assertEqual(self.rc, 2)
+        self.assertIn("--expected-revision", self.stderr)
+
+    def test_malformed_expected_release_is_refused(self):
+        for bad in (["--expected-revision", "abc123"], ["--expected-revision", "G" * 40],
+                    ["--expected-digest", "sha256:abc"], ["--expected-digest", "a" * 64]):
+            self.run_verifier(expected=bad)
+            self.assertEqual(self.rc, 2, bad)
+            self.assertIsNone(self.report)
 
     def test_invalid_digest_in_values_fails(self):
         bad = self.commit("1.27")

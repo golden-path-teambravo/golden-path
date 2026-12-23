@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
-"""Checks that a service's latest GitOps change is deployed and healthy (TEAMBRAVO-116).
+"""Checks that an expected release of a service is deployed and healthy (TEAMBRAVO-116).
 
 Usage:
   python3 scripts/verify_deployment.py --team links --service hello-web --env dev \
-      --gitops-dir ../golden-path-gitops [--context linkly-eks] [--report report.json]
+      --gitops-dir ../golden-path-gitops --expected-revision <gitops commit> \
+      [--expected-digest sha256:...] [--context linkly-eks] [--report report.json]
+
+The caller says which release it expects: the GitOps commit that released it
+(--expected-revision), the image digest (--expected-digest), or both. The
+expected release is never taken from Argo CD, so an older version that is still
+Synced/Healthy cannot pass for a newer release Argo CD has not picked up yet.
 
 Run it with your own kubectl access to the cluster, after Argo CD has synced
 the change. It only reads: Argo CD Applications, Deployments, Pods, Services,
@@ -12,14 +18,22 @@ server and one through the public Traefik NLB. It never reads Secrets, pod logs
 or environment variables, and changes nothing.
 
 A pass needs all of these:
+  release    the expected revision E exists in the GitOps checkout and is on
+             --trusted-ref (default origin/main, fetched first); its
+             services/<team>/<service>/values-<env>.yaml has a valid image, and
+             --expected-digest, if also given, is that image's digest
   sync       the Argo CD Application <team>-<service>-<env> finished a sync
              (phase Succeeded) of one GitOps revision R that is also its current
-             revision, the sync covered the Deployment (a selective sync that
-             left it out does not count), and it is Synced and Healthy
-  digest     the image digest is read from services/<team>/<service>/values-<env>.yaml
-             at R in the GitOps checkout, never from the cluster; the Deployment
-             runs exactly that image, the rollout is complete, and every Ready
-             pod reports that digest (no pod of an older version is Ready)
+             revision and is on --trusted-ref, the sync covered the Deployment (a
+             selective sync that left it out does not count), and it is Synced
+             and Healthy. With E, R must be E or a later commit (E is an ancestor
+             of R); until Argo CD has refreshed, the check waits and then fails
+  digest     the image in the values file at R, read from Git and never from the
+             cluster, is the expected image: E's image, or --expected-digest.
+             Later commits that did not change this service are fine; a later
+             release of the service supersedes E and fails. The Deployment runs
+             exactly that image, the rollout is complete, and every Ready pod
+             reports that digest (no pod of an older version is Ready)
   web        GET <readiness probe path> on the Service through the API server
              (the Service and pods work), then the same path through the Traefik
              NLB with each Ingress host as the Host header (Traefik routes it).
@@ -84,12 +98,48 @@ class Verifier:
             raise Unavailable(f"kubectl {' '.join(argv[:3])} failed: {last[:300]}")
         return p.stdout if raw else json.loads(p.stdout)
 
+    def git(self, *argv):
+        return subprocess.run(["git", "-C", self.args.gitops_dir, *argv], capture_output=True, text=True)
+
+    def has_commit(self, revision):
+        """True if the checkout has the commit, fetching origin once if it does not."""
+        if self.git("cat-file", "-e", f"{revision}^{{commit}}").returncode:
+            self.git("fetch", "--quiet", "origin")
+        return not self.git("cat-file", "-e", f"{revision}^{{commit}}").returncode
+
+    def is_ancestor(self, older, newer):
+        """True if older is newer or one of its ancestors."""
+        p = self.git("merge-base", "--is-ancestor", older, newer)
+        if p.returncode not in (0, 1):
+            raise Failed(f"git merge-base failed for {older} and {newer}: {p.stderr.strip()[:200]}")
+        return p.returncode == 0
+
+    def on_trusted_ref(self, revision):
+        return self.has_commit(revision) and self.is_ancestor(revision, self.args.trusted_ref)
+
+    def resolve_expected(self):
+        """The release the caller expects, checked against trusted Git: (repository or None, digest)."""
+        self.git("fetch", "--quiet", "origin")  # best effort: an old local ref can only make checks fail
+        ref = self.args.trusted_ref
+        if self.git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}").returncode:
+            raise Failed(f"trusted ref {ref} is not in {self.args.gitops_dir}")
+        revision, digest = self.args.expected_revision, self.args.expected_digest
+        if not revision:
+            return None, digest
+        if not self.has_commit(revision):
+            raise Failed(f"expected revision {revision} not found in {self.args.gitops_dir}")
+        if not self.is_ancestor(revision, ref):
+            raise Failed(f"expected revision {revision} is not on {ref}")
+        repository, release_digest = self.git_values(revision)
+        if digest and digest != release_digest:
+            raise Failed(f"--expected-digest {digest} does not match {release_digest}, the digest released at {revision}")
+        return repository, release_digest
+
     def git_values(self, revision):
         path = f"services/{self.args.team}/{self.args.service}/values-{self.args.env}.yaml"
-        git = ["git", "-C", self.args.gitops_dir]
-        if subprocess.run(git + ["cat-file", "-e", f"{revision}^{{commit}}"], capture_output=True).returncode:
-            subprocess.run(git + ["fetch", "--quiet", "origin"], capture_output=True)
-        p = subprocess.run(git + ["show", f"{revision}:{path}"], capture_output=True, text=True)
+        if not self.has_commit(revision):
+            raise Failed(f"revision {revision} not found in {self.args.gitops_dir}")
+        p = self.git("show", f"{revision}:{path}")
         if p.returncode:
             raise Failed(f"cannot read {path} at {revision} from {self.args.gitops_dir}: {p.stderr.strip()[:200]}")
         values = yaml.safe_load(p.stdout) or {}
@@ -120,6 +170,12 @@ class Verifier:
         revision = next(iter(synced_revs))
         if not REV_RE.match(revision):
             raise Failed(f"unexpected revision {revision!r}")
+        if not self.on_trusted_ref(revision):
+            raise Failed(f"Argo CD synced {revision}, which is not on {self.args.trusted_ref}")
+        expected = self.args.expected_revision
+        if expected and not self.is_ancestor(expected, revision):
+            raise Unavailable(f"Argo CD is at {revision}, which does not contain the expected release {expected} "
+                              "(Argo CD has not refreshed or synced it yet)")
         selected = ((op.get("operation") or {}).get("sync") or {}).get("resources") or []
         if selected and not any(r.get("kind") == "Deployment" for r in selected):
             raise Failed("the last sync was a selective sync that did not include the Deployment (partial sync, not verified)")
@@ -211,18 +267,33 @@ class Verifier:
     def run(self):
         deadline = time.monotonic() + self.args.timeout
         report = {"application": self.app, "namespace": self.namespace, "result": "fail", "checks": []}
-        stage, last = "sync", ""
+        stage, last = "release", ""
+        try:
+            want_repository, want_digest = self.resolve_expected()
+        except Failed as e:
+            return self.failed(report, stage, str(e))
+        report.update(expected_revision=self.args.expected_revision, expected_digest=want_digest)
         while True:
             try:
+                stage = "sync"
                 revision, resources = self.check_sync()
                 report.update(revision=revision, gitops_commit=f"{GITOPS_URL}/commit/{revision}")
                 stage = "digest"
                 repository, digest = self.git_values(revision)
+                if digest != want_digest or want_repository not in (None, repository):
+                    detail = (f"{revision} releases {repository}@{digest}, expected "
+                              f"{want_repository or repository}@{want_digest}")
+                    if self.args.expected_revision:  # R contains E, so a later release replaced it
+                        raise Failed(f"a later release superseded the expected one: {detail}")
+                    raise Unavailable(detail)
                 self.image = f"{repository}@{digest}"
-                report["expected_digest"] = digest
                 self.deployment = resources["Deployment"][0]
                 dep, ready = self.check_rollout(self.deployment, self.image)
-                checks = [("sync", f"Argo CD synced {revision} (Succeeded) and the Application is Synced/Healthy"),
+                release = self.args.expected_revision or "the expected digest"
+                checks = [("release", f"expecting {digest}" + (f", released at {self.args.expected_revision} on "
+                                                               f"{self.args.trusted_ref}" if self.args.expected_revision else "")),
+                          ("sync", f"Argo CD synced {revision} (Succeeded; it contains {release}) and the "
+                                   "Application is Synced/Healthy"),
                           ("digest", f"Deployment {self.deployment}: {len(ready)} Ready pod(s), all running {digest}")]
                 web = bool(((dep["spec"]["template"]["spec"]["containers"][0].get("readinessProbe") or {}).get("httpGet")))
                 stage = "web" if web else "worker"
@@ -242,7 +313,11 @@ class Verifier:
                     last = f"timed out after {self.args.timeout}s: {last}"
                     break
                 time.sleep(self.args.poll_interval)
-        report["checks"] = [{"check": stage, "result": "fail", "detail": last}]
+        return self.failed(report, stage, last)
+
+    def failed(self, report, stage, detail):
+        report["result"] = "fail"
+        report["checks"] = [{"check": stage, "result": "fail", "detail": detail}]
         report["diagnostics"] = self.diagnostics()
         return report
 
@@ -286,11 +361,15 @@ def restarts(pod):
 
 
 def main(argv):
-    ap = argparse.ArgumentParser(description="Check that a service's latest GitOps change is deployed and healthy.")
+    ap = argparse.ArgumentParser(description="Check that an expected release of a service is deployed and healthy.")
     ap.add_argument("--team", required=True)
     ap.add_argument("--service", required=True)
     ap.add_argument("--env", required=True, choices=("dev", "prod"))
-    ap.add_argument("--gitops-dir", required=True, help="a golden-path-gitops checkout (fetched if the revision is missing)")
+    ap.add_argument("--gitops-dir", required=True, help="a golden-path-gitops checkout (origin is fetched first)")
+    ap.add_argument("--expected-revision", help="the GitOps commit (40 hex characters) that released the expected version")
+    ap.add_argument("--expected-digest", help="the expected image digest (sha256:<64 hex>)")
+    ap.add_argument("--trusted-ref", default="origin/main",
+                    help="the expected revision and Argo CD's revision must be on this ref (default origin/main)")
     ap.add_argument("--context", help="kubectl context (default: the current one)")
     ap.add_argument("--kubectl", default="kubectl")
     ap.add_argument("--timeout", type=int, default=600, help="seconds to wait for everything to pass (default 600)")
@@ -300,6 +379,15 @@ def main(argv):
     args = ap.parse_args(argv[1:])
     if not (NAME_RE.match(args.team) and NAME_RE.match(args.service)):
         print("error: --team and --service must be DNS labels", file=sys.stderr)
+        return 2
+    if not (args.expected_revision or args.expected_digest):
+        print("error: give the expected release: --expected-revision, --expected-digest or both", file=sys.stderr)
+        return 2
+    if args.expected_revision is not None and not REV_RE.match(args.expected_revision):
+        print("error: --expected-revision must be a full 40-character lowercase commit id", file=sys.stderr)
+        return 2
+    if args.expected_digest is not None and not DIGEST_RE.match(args.expected_digest):
+        print("error: --expected-digest must be sha256:<64 lowercase hex>", file=sys.stderr)
         return 2
     if not 1 <= args.timeout <= 3600 or args.poll_interval < 0 or args.worker_window < 0:
         print("error: --timeout must be 1-3600 seconds", file=sys.stderr)
