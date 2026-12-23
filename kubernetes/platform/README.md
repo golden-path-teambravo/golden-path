@@ -103,6 +103,51 @@ Until TEAMBRAVO-86, port 443 reaches Traefik's `websecure` entry point, which se
 | `Describe*` calls are on `*`, and listener actions are not tag-scoped (they are limited to NLB listener ARNs) | AWS has no resource-level support for these | Every create, change and delete of load balancers, target groups and security groups requires the cluster tag |
 | Opening the health-check and traffic ports on the node security group relies on that group carrying the `kubernetes.io/cluster/linkly-eks` tag | Live check | If the controller logs `AccessDenied` for `AuthorizeSecurityGroupIngress`, stop and review: do not widen the policy without approval |
 
+## DNS records (ExternalDNS, TEAMBRAVO-85)
+
+ExternalDNS 0.24.0 (chart 1.24.0, pinned in [`external-dns/chart.lock`](external-dns/chart.lock)) creates the public records for Ingresses, pointing at the shared NLB. **It is disabled.** The platform bootstrap never installs it, and it stays off until all of these are true:
+
+1. The project zone exists (TEAMBRAVO-84: `project-hub.click`, applied and delegated) and the ExternalDNS IAM change (the foundation PR for TEAMBRAVO-85) is merged and applied, which creates `linkly-external-dns-role`. Until then no role exists and the role is not passable.
+2. The platform is applied with `enable_external_dns = true`, which creates the Pod Identity association for `external-dns/external-dns`. The default is `false`.
+3. The **Ingress hostname-ownership policy** (its own ticket, not part of this change) is enforced.
+4. [`external-dns/config.env`](external-dns/config.env) sets `PROJECT_DOMAIN`, `ZONE_ID`, `HOSTNAME_POLICY` and `HOSTNAME_POLICY_BINDING` in a reviewed PR. They are committed empty.
+
+Then `scripts/enable-external-dns.sh` (with `AWS_ACCOUNT_ID`, `CLUSTER_NAME`, `AWS_REGION`) installs it. First it checks:
+
+- The chart's SHA-256.
+- The account and that the cluster is `ACTIVE`.
+- That `ZONE_ID` is the **public** zone for `PROJECT_DOMAIN`.
+- That the Pod Identity association exists.
+- That the hostname policy is **actually in force**, not just present by name:
+  - the binding names the policy and uses `validationActions: [Deny]`, and the policy fails closed (`failurePolicy: Fail`);
+  - there is at least one squad namespace (labels `team` and `environment`), and in **every** one of them server-side dry runs are denied by that policy through that binding for each of:
+    - a host outside the project domain;
+    - another squad's host (a real squad when there is one) and the squad's own host in the other environment;
+    - a lookalike squad name (`gate-check.x<squad>.dev.<domain>`), which catches a suffix check without a label boundary;
+    - wildcard hosts, both above the squad (`*.dev.<domain>`) and inside it (`*.<squad>.dev.<domain>`);
+    - the namespace's own host with an `external-dns.alpha.kubernetes.io/hostname` or `external-dns.alpha.kubernetes.io/target` annotation;
+    - the namespace's own host with a `spec.tls` host it does not own;
+    - another squad's host on an Ingress selected by the legacy `kubernetes.io/ingress.class: traefik` annotation instead of `ingressClassName`;
+  - in the same namespaces, an Ingress for the namespace's own name (`gate-check.<squad>.dev.<domain>` in dev, `gate-check.<squad>.<domain>` in prod) is admitted, with and without TLS for that name.
+
+  Dry runs store nothing. If any check fails in any namespace, nothing is installed.
+
+Why the policy must cover annotations and TLS hosts: ExternalDNS publishes every host in `spec.rules` and `spec.tls` and every host in the `external-dns.alpha.kubernetes.io/hostname` annotation, and the `target` annotation replaces the NLB as the record target. It also selects Ingresses that name the class only in the legacy annotation. `--ignore-ingress-tls-spec` is set, so TLS hosts are not published, but ExternalDNS 0.24.0 refuses to start with `--ignore-hostname-annotation` unless `--fqdn-template` is also set, and no flag disables the `target` annotation. The hostname policy is therefore what keeps a squad to its own names. Ingresses in platform namespaces (no `team` label) are not covered by the gate; only cluster administrators can create them (TEAMBRAVO-46 must keep it that way).
+
+What it may do:
+
+| Layer | Limit |
+|---|---|
+| Kubernetes | Reads Ingresses only (`--source=ingress`), and only those of class `traefik`; hosts from `spec.rules` only (`--ignore-ingress-tls-spec`). Read-only ClusterRole |
+| Zone selection | `--zone-id-filter=<ZONE_ID>`, `--domain-filter=<PROJECT_DOMAIN>`, `--aws-zone-type=public` |
+| Ownership | TXT registry with owner ID `linkly-eks`. `--policy=sync` deletes records only when their Ingress goes *and* the record carries this owner's TXT record; other records are never changed |
+| Record types | `A` and `AAAA` (Route 53 alias records to the NLB) plus the TXT ownership records |
+| IAM (`terraform/modules/iam/external_dns.tf`) | `ListHostedZones` on `*`. ExternalDNS lists every zone and then filters by ID in memory, and Route 53 has no resource-level permissions for this call; it returns zone names and IDs only. `ListResourceRecordSets` on the exact zone ARN. `ChangeResourceRecordSets` on the exact zone ARN, only for `A`, `AAAA` and `TXT` records whose names are inside the project domain (`ForAllValues:StringEquals` on `route53:ChangeResourceRecordSetsRecordTypes`, `ForAllValues:StringLike` on `route53:ChangeResourceRecordSetsNormalizedRecordNames`). Both keys carry one value per change, so a batch that mixes an allowed change with any other is denied as a whole; `Null` conditions require both keys, because `ForAllValues` alone is true when a key is missing. No wildcard zone. No `ListTagsForResources`: ExternalDNS 0.24.0 only calls it with a zone tag filter, which is not used |
+
+These are the only Route 53 calls the v0.24.0 AWS provider makes with these flags (`provider/aws/aws.go`). The foundation boundary is 6,138 of 6,144 characters with the role (6,022 without, equal to the live policy), so no further passable role fits without restructuring; see the boundary size note in `terraform/modules/iam/permission_boundary.tf`. The live policy-simulator checks for this role are in the [integration checklist](../../docs/testing/platform-integration-checklist.md).
+
+**Disable or remove:** `helm uninstall external-dns -n external-dns --kube-context linkly-eks` stops all changes. Records already created stay in place (remove them through a reviewed change), then set `enable_external_dns = false`.
+
 ## Rollback and removal
 
 - **Bad upgrade:** `helm rollback <release> --kube-context linkly-eks -n <namespace>`, or check out the previous `charts.lock`/values commit and rerun the bootstrap.

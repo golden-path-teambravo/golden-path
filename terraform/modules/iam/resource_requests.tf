@@ -97,6 +97,20 @@ data "aws_iam_policy_document" "resources_plan_permissions" {
       "arn:aws:s3:::${var.project_name}-*"
     ]
   }
+  statement {
+    sid    = "ReadServiceRepositories"
+    effect = "Allow"
+
+    actions = [
+      "ecr:DescribeRepositories",
+      "ecr:ListTagsForResource",
+      "ecr:GetLifecyclePolicy"
+    ]
+
+    resources = [
+      "arn:aws:ecr:${var.aws_region}:${data.aws_caller_identity.current.account_id}:repository/${var.project_name}/*"
+    ]
+  }
 
   # Read service roles and Pod Identity associations so plans can see what exists
   statement {
@@ -111,7 +125,10 @@ data "aws_iam_policy_document" "resources_plan_permissions" {
       "iam:ListInstanceProfilesForRole"
     ]
 
-    resources = ["arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/${var.project_name}-svc-*"]
+    resources = [
+      "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/${var.project_name}-svc-*",
+      "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/${var.project_name}-ecr-publish-*"
+    ]
   }
 
   statement {
@@ -190,6 +207,38 @@ data "aws_iam_policy_document" "resources_apply_permissions" {
       values   = [aws_iam_policy.service_boundary.arn]
     }
   }
+  # Create and manage each service's own image repository
+  statement {
+    sid    = "ManageServiceRepositories"
+    effect = "Allow"
+
+    actions = [
+      "ecr:CreateRepository",
+      "ecr:DeleteRepository",
+      "ecr:PutLifecyclePolicy",
+      "ecr:DeleteLifecyclePolicy",
+      "ecr:TagResource",
+      "ecr:UntagResource"
+    ]
+
+    resources = [
+      "arn:aws:ecr:${var.aws_region}:${data.aws_caller_identity.current.account_id}:repository/${var.project_name}/*"
+    ]
+  }
+
+  # Create publishing roles only named linkly-ecr-publish-* and only with the publishing boundary attached
+  statement {
+    sid       = "CreatePublishRoles"
+    effect    = "Allow"
+    actions   = ["iam:CreateRole"]
+    resources = ["arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/${var.project_name}-ecr-publish-*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "iam:PermissionsBoundary"
+      values   = [aws_iam_policy.ecr_publish_boundary.arn]
+    }
+  }
 
   # Manage existing service roles and their inline permissions
   statement {
@@ -205,7 +254,10 @@ data "aws_iam_policy_document" "resources_apply_permissions" {
       "iam:UntagRole"
     ]
 
-    resources = ["arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/${var.project_name}-svc-*"]
+    resources = [
+      "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/${var.project_name}-svc-*",
+      "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/${var.project_name}-ecr-publish-*"
+    ]
   }
 
   # Hand service roles to EKS Pod Identity only
@@ -250,10 +302,13 @@ data "aws_iam_policy_document" "resources_boundary" {
 
   # No IAM at all except on service roles named linkly-svc-*
   statement {
-    sid           = "DenyIAMOutsideServiceRoles"
-    effect        = "Deny"
-    actions       = ["iam:*"]
-    not_resources = ["arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/${var.project_name}-svc-*"]
+    sid     = "DenyIAMOutsideServiceRoles"
+    effect  = "Deny"
+    actions = ["iam:*"]
+    not_resources = [
+      "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/${var.project_name}-svc-*",
+      "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/${var.project_name}-ecr-publish-*"
+    ]
   }
 
   # Every service role must be created with the service boundary attached
@@ -261,12 +316,25 @@ data "aws_iam_policy_document" "resources_boundary" {
     sid       = "DenyServiceRolesWithoutBoundary"
     effect    = "Deny"
     actions   = ["iam:CreateRole"]
-    resources = ["*"]
+    resources = ["arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/${var.project_name}-svc-*"]
 
     condition {
       test     = "StringNotEquals"
       variable = "iam:PermissionsBoundary"
       values   = [aws_iam_policy.service_boundary.arn]
+    }
+  }
+  # Every publishing role must be created with the publishing boundary attached
+  statement {
+    sid       = "DenyPublishRolesWithoutBoundary"
+    effect    = "Deny"
+    actions   = ["iam:CreateRole"]
+    resources = ["arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/${var.project_name}-ecr-publish-*"]
+
+    condition {
+      test     = "StringNotEquals"
+      variable = "iam:PermissionsBoundary"
+      values   = [aws_iam_policy.ecr_publish_boundary.arn]
     }
   }
 

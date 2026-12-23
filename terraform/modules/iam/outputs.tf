@@ -103,18 +103,16 @@ output "resources_boundary_arn" {
   value       = aws_iam_policy.resources_boundary.arn
 }
 
-# ECR publishing role outputs
-output "ecr_publisher_role_arns" {
-  description = "IAM role ARNs for service-specific ECR publishing"
-
-  value = {
-    for service, role in aws_iam_role.ecr_publisher :
-    service => role.arn
-  }
-}
-
 # Service role permissions boundary, attached to every linkly-svc-* role
 output "service_boundary_arn" {
   description = "ARN of the permissions boundary required on service roles"
   value       = aws_iam_policy.service_boundary.arn
+}
+output "external_dns_role_arn" {
+  description = "ARN of the ExternalDNS Pod Identity role, or null until the project zone exists"
+  value       = one(aws_iam_role.external_dns[*].arn)
+
+  depends_on = [
+    aws_iam_role_policy.external_dns
+  ]
 }

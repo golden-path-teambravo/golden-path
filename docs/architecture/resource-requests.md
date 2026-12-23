@@ -1,16 +1,19 @@
 # Service resource requests
 
-How an approved service request becomes an SQS queue, a private S3 bucket
-and a scoped Pod Identity role, and what still has to change before this runs
-automatically.
+How an approved service request becomes the service's AWS infrastructure: its
+ECR repository and image publishing role always, plus an optional SQS queue,
+private S3 bucket and scoped Pod Identity role. One reviewed pull request and
+the Resources pipeline set all of it up, so a new service needs no Foundation
+apply (TEAMBRAVO-109).
 
 ## Flow
 
 1. `service_request.py` validates the request issue and prints the normalised
    configuration.
-2. `resource_request.py` turns the configuration into
-   `terraform/resources/services/<service>.json`. A request without AWS
-   resources produces no manifest and no pull request.
+2. `resource_request.py` turns the configuration and the new service
+   repository's immutable ID into `terraform/resources/services/<service>.json`.
+   Every request produces a manifest; `queue` and `bucket` are false when
+   no SQS/S3 was requested.
 3. `propose_resource_request.sh` opens (or reuses) one pull request on
    `feat/resource-request-<service>` containing only that manifest. It records
    `resource_request_created` in the request's progress comment only after it
@@ -18,9 +21,8 @@ automatically.
 4. `terraform-resources.yml` plans on the pull request and applies after merge,
    once the approval check passes.
 
-Steps 2 and 3 run in the optional resource job after repository and ECR setup.
-Requests without extra resources skip it. `propose_resource_request.sh` uses
-two tokens, as `propose_ecr_request.sh` does (#80): `PR_TOKEN`, the scoped
+Steps 2 and 3 run in the resource job after repository setup, for every
+request. `propose_resource_request.sh` uses two tokens (#80): `PR_TOKEN`, the scoped
 `linkly-platform-requests` App token, for Git and pull request operations;
 `GH_TOKEN`, the workflow token, for progress reads and writes trusted as
 `github-actions[bot]`. `/retry` reuses existing progress and the resource PR.
@@ -149,7 +151,7 @@ after restoring their associations if credentials were not injected.
 ## Decisions
 
 - Authentication for automation: resource PRs are opened with the existing
-  `linkly-platform-requests` App (#80), as ECR request PRs are. No new App is
+  `linkly-platform-requests` App (#80). No new App is
   needed. Tests use a mock.
 - The current Go worker template needs a queue: `resource_request.py` rejects
   a Go worker request without one. Other or future worker types are not
@@ -157,3 +159,24 @@ after restoring their associations if credentials were not injected.
   a repository or publishing starter code.
 - Resource pull requests are merged only during an agreed testing window when
   EKS is running, because Pod Identity associations need the cluster.
+
+## ECR in the Resources pipeline (TEAMBRAVO-109)
+
+- `terraform/resources/service_publishing.tf` creates, for every valid
+  manifest, the `linkly/<service>` ECR repository (immutable tags, untagged
+  images expire after 7 days) and the `linkly-ecr-publish-<service>` role.
+- The role trusts only `github_repository` from the manifest, from its
+  main-only `ecr-<service>` GitHub environment, and may push only to its own
+  repository. Terraform and `resource_request.py` both reject a repository
+  outside the organisation or named after another service.
+- The Resources pipeline may create publishing roles only with the
+  `linkly-ecr-publish-boundary` attached, which allows nothing beyond pushing
+  to `linkly/*` repositories (`terraform/modules/iam/ecr_publish_boundary.tf`).
+  Shared IAM, OIDC and the boundaries stay in Foundation.
+- A service without SQS/S3 creates no Pod Identity association, so its
+  infrastructure PR can be applied while EKS is down.
+- Platform teardown destroys only the platform state, so service ECR
+  repositories and their images survive it.
+- The test repositories from before this change (`test-service`, `test-web`,
+  `eid-python-demo`) were deleted rather than migrated between states; new
+  test services are created through the combined pipeline.

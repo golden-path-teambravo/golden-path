@@ -159,16 +159,6 @@ run "rejects_nested_file" {
   expect_failures = [data.aws_partition.service_manifests]
 }
 
-run "rejects_no_resources" {
-  command = plan
-
-  variables {
-    service_manifest_dir = "tests/fixtures/invalid/no-resources"
-  }
-
-  expect_failures = [data.aws_partition.service_manifests]
-}
-
 run "rejects_not_an_object" {
   command = plan
 
@@ -324,6 +314,27 @@ run "rejects_zero_issue" {
 
   variables {
     service_manifest_dir = "tests/fixtures/invalid/zero-issue"
+  }
+
+  expect_failures = [data.aws_partition.service_manifests]
+}
+
+
+run "rejects_wrong_repository" {
+  command = plan
+
+  variables {
+    service_manifest_dir = "tests/fixtures/invalid/wrong-repository"
+  }
+
+  expect_failures = [data.aws_partition.service_manifests]
+}
+
+run "rejects_wrong_organisation" {
+  command = plan
+
+  variables {
+    service_manifest_dir = "tests/fixtures/invalid/wrong-organisation"
   }
 
   expect_failures = [data.aws_partition.service_manifests]

@@ -1,7 +1,8 @@
 # Service resource manifests
 
-Each file here requests the SQS queue and/or private S3 bucket for one approved
-service. The file name is the service name, for example `orders.json`.
+Each file here sets up the AWS infrastructure for one approved service: its ECR
+repository and image publishing role always, plus an optional SQS queue and/or
+private S3 bucket. The file name is the service name, for example `orders.json`.
 
 Manifests are written by `scripts/provisioning/resource_request.py` and arrive
 in their own pull request (`feat/resource-request-<service>`). Do not edit them
@@ -10,6 +11,7 @@ invalid.
 
 ```json
 {
+  "github_repository": "golden-path-teambravo@363236741/orders@1507000001",
   "team": "links",
   "environments": ["dev", "prod"],
   "queue": true,
@@ -20,14 +22,22 @@ invalid.
 
 | Field | Rule |
 | --- | --- |
+| `github_repository` | The service's own repository, `golden-path-teambravo@363236741/<service>@<repository id>`; only it may publish images |
 | `team` | One of accounts, analytics, growth, integrations, links, mobile |
 | `environments` | Exactly `["dev"]` or `["dev", "prod"]` |
-| `queue`, `bucket` | Booleans; at least one must be `true` |
+| `queue`, `bucket` | Booleans; both may be `false` for an image-only service |
 | `request_issue` | The approved request issue number in golden-path |
 
 No other fields are allowed.
 
-## What each environment gets
+## What each service gets
+
+| Resource | Name |
+| --- | --- |
+| ECR repository | `linkly/<service>`, immutable tags, untagged images expire after 7 days |
+| Publishing role | `linkly-ecr-publish-<service>`, trusting only `github_repository` from its `ecr-<service>` environment, with the `linkly-ecr-publish-boundary` boundary |
+
+## What each environment gets (only with a queue or bucket)
 
 | Resource | Name |
 | --- | --- |
@@ -57,5 +67,6 @@ for a release named after the service.
 
 The plan runs on the pull request. After merge, `terraform-resources.yml`
 applies once the PR has an independent approval on its final commit. Pod
-Identity associations need the EKS cluster, so merge resource PRs only during
-an agreed testing window when EKS is running.
+Identity associations need the EKS cluster, so merge PRs that request a queue
+or bucket only during an agreed testing window when EKS is running. An
+image-only service (no queue or bucket) does not touch EKS.

@@ -256,3 +256,46 @@ run "service_accounts_match_the_shared_chart" {
     error_message = "Every environment must use the chart's service account name."
   }
 }
+
+
+# Every service gets its own image repository and publishing role, with or without SQS/S3.
+run "every_service_gets_an_image_repository" {
+  command = apply
+
+  variables {
+    service_manifest_dir = "tests/fixtures/examples"
+  }
+
+  assert {
+    condition     = toset(keys(module.service_ecr)) == toset(["billing-service", "orders", "reports"])
+    error_message = "Every service needs exactly one image repository."
+  }
+
+  assert {
+    condition = length(aws_iam_role.service_publisher) == 3 && alltrue([
+      for service, role in aws_iam_role.service_publisher :
+      role.name == "linkly-ecr-publish-${service}" &&
+      role.permissions_boundary == "arn:aws:iam::264724983119:policy/linkly-ecr-publish-boundary"
+    ])
+    error_message = "Publishing roles must be linkly-ecr-publish-<service> and carry the publishing boundary."
+  }
+}
+
+# A service with no queue or bucket still gets ECR, and makes no Pod Identity (EKS) change.
+run "image_only_service" {
+  command = apply
+
+  variables {
+    service_manifest_dir = "tests/fixtures/image-only"
+  }
+
+  assert {
+    condition     = toset(keys(module.service_ecr)) == toset(["orders"]) && length(aws_iam_role.service_publisher) == 1
+    error_message = "An image-only service must still get its repository and publishing role."
+  }
+
+  assert {
+    condition     = length(module.service_queue) == 0 && length(module.service_bucket) == 0 && length(module.service_access) == 0
+    error_message = "An image-only service must not create queues, buckets or Pod Identity."
+  }
+}

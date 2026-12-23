@@ -7,9 +7,11 @@ from pathlib import Path
 
 from scripts.provisioning.request_progress import github_api
 
+# Must match the push paths in terraform-resources.yml: every change the workflow
+# can apply needs its approval checked.
 PATHS = ["terraform/resources", "terraform/modules/queue", "terraform/modules/bucket",
-         "terraform/modules/service-access", ".github/workflows/terraform-resources.yml"]
-
+         "terraform/modules/ecr", "terraform/modules/service-access",
+         ".github/workflows/terraform-resources.yml"]
 
 def git(*args):
     return subprocess.check_output(["git", *args], text=True).strip()

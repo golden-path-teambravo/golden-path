@@ -8,6 +8,7 @@ on:
       - "terraform/resources/**"
       - "terraform/modules/queue/**"
       - "terraform/modules/bucket/**"
+      - "terraform/modules/ecr/**"
       - "terraform/modules/service-access/**"
       - ".github/workflows/terraform-resources.yml"
     types:
@@ -22,6 +23,7 @@ on:
     paths:
       - "terraform/resources/**"
       - "terraform/modules/queue/**"
+      - "terraform/modules/ecr/**"
       - "terraform/modules/bucket/**"
       - "terraform/modules/service-access/**"
       - ".github/workflows/terraform-resources.yml"

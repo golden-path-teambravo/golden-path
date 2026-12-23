@@ -1,0 +1,11 @@
+# Applied by scripts/enable-external-dns.sh. Argo CD does not manage it and no
+# squad has access to it.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: external-dns
+  labels:
+    platform.linkly.internal/managed-by: enable-external-dns
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted

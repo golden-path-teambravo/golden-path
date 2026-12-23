@@ -298,11 +298,12 @@ data "aws_iam_policy_document" "foundation_boundary" {
     effect  = "Allow"
     actions = ["iam:PassRole"]
 
-    resources = [
+    # The ExternalDNS role exists only once the project zone does.
+    resources = concat([
       aws_iam_role.worker.arn,
       aws_iam_role.sqs_monitoring.arn,
       aws_iam_role.load_balancer_controller.arn
-    ]
+    ], aws_iam_role.external_dns[*].arn)
 
     condition {
       test     = "StringEquals"
@@ -386,14 +387,14 @@ data "aws_iam_policy_document" "foundation_boundary" {
     effect  = "Deny"
     actions = ["iam:PassRole"]
 
-    not_resources = [
+    not_resources = concat([
       aws_iam_role.eks_cluster.arn,
       aws_iam_role.eks_node.arn,
       aws_iam_role.vpc_cni.arn,
       aws_iam_role.worker.arn,
       aws_iam_role.sqs_monitoring.arn,
       aws_iam_role.load_balancer_controller.arn
-    ]
+    ], aws_iam_role.external_dns[*].arn)
   }
 }
 locals {
@@ -402,6 +403,16 @@ locals {
   )
 }
 
+# Size limit: an IAM managed policy may be at most 6,144 characters. The
+# statement IDs are removed below to fit. Measured on 2026-12-23 by the module
+# tests (tests/pod_identity_roles.tftest.hcl), and equal to the live policy:
+# 6,022 characters with the worker, SQS monitoring and load balancer controller
+# roles, and 6,138 once the ExternalDNS role exists (project_domain set). That
+# leaves 6 characters: no further role fits. Every Pod Identity role ARN
+# appears twice (PassPodIdentityRoles and DenyUnapprovedPassRole), about 115
+# characters per role. Before adding another passable role, restructure: for
+# example, give Pod Identity roles their own IAM path and list that path once
+# in each statement. Never remove a restriction to make room.
 resource "aws_iam_policy" "foundation_boundary" {
   name        = "${var.project_name}-foundation-boundary"
   description = "Security guardrails for foundation automation"
