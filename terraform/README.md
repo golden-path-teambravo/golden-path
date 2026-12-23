@@ -352,7 +352,6 @@ to private ECR repositories using temporary AWS credentials.
 | --- | --- |
 | `reusable-build.yml` | Test, build, scan and save the accepted image. |
 | `reusable-publish.yml` | Authenticate, publish and return the image digest. |
-| `example-publish.yml` | Manually trigger test image publishing. |
 
 ### Deployment requirements
 
