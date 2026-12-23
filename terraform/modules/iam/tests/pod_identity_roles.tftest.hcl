@@ -412,6 +412,7 @@ run "external_dns_role" {
     }
     expected_pod_identity_roles = [
       "arn:aws:iam::111122223333:role/linkly-hello-worker-role",
+      "arn:aws:iam::111122223333:role/linkly-sqs-monitoring-role",
       "arn:aws:iam::111122223333:role/linkly-aws-load-balancer-controller-role",
       "arn:aws:iam::111122223333:role/linkly-external-dns-role",
     ]
@@ -420,6 +421,7 @@ run "external_dns_role" {
       "arn:aws:iam::111122223333:role/linkly-eks-node-role",
       "arn:aws:iam::111122223333:role/linkly-vpc-cni-role",
       "arn:aws:iam::111122223333:role/linkly-hello-worker-role",
+      "arn:aws:iam::111122223333:role/linkly-sqs-monitoring-role",
       "arn:aws:iam::111122223333:role/linkly-aws-load-balancer-controller-role",
       "arn:aws:iam::111122223333:role/linkly-external-dns-role",
     ]

@@ -404,15 +404,15 @@ locals {
 }
 
 # Size limit: an IAM managed policy may be at most 6,144 characters. The
-# statement IDs are removed below to fit. Measured by the module tests
-# (tests/pod_identity_roles.tftest.hcl): 5,829 characters with the worker and
-# load balancer controller roles, and 5,945 once the ExternalDNS role exists
-# (project_domain set). That leaves 199 characters. Every Pod Identity role ARN
+# statement IDs are removed below to fit. Measured on 2026-12-23 by the module
+# tests (tests/pod_identity_roles.tftest.hcl), and equal to the live policy:
+# 6,022 characters with the worker, SQS monitoring and load balancer controller
+# roles, and 6,138 once the ExternalDNS role exists (project_domain set). That
+# leaves 6 characters: no further role fits. Every Pod Identity role ARN
 # appears twice (PassPodIdentityRoles and DenyUnapprovedPassRole), about 115
-# characters per role, so at most one more short-named role fits. Before
-# adding another, restructure: for example, give Pod Identity roles their own
-# IAM path and list that path once in each statement. Never remove a
-# restriction to make room.
+# characters per role. Before adding another passable role, restructure: for
+# example, give Pod Identity roles their own IAM path and list that path once
+# in each statement. Never remove a restriction to make room.
 resource "aws_iam_policy" "foundation_boundary" {
   name        = "${var.project_name}-foundation-boundary"
   description = "Security guardrails for foundation automation"
