@@ -1,0 +1,352 @@
+"""Tests for scripts/verify_service_access.py and scripts/access-test/probe.sh (TEAMBRAVO-117).
+
+Run from the repository root (Linux or macOS):
+  python3 -m unittest tests.access.test_verify_service_access
+
+probe.sh runs with a fake aws that applies a small allow list and records
+every call. The driver runs with a fake kubectl that plays a Job's life
+cycle. Nothing reaches AWS or a cluster.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+PROBE = os.path.join(REPO, "scripts", "access-test", "probe.sh")
+DRIVER = os.path.join(REPO, "scripts", "verify_service_access.py")
+sys.path.insert(0, os.path.join(REPO, "scripts"))
+import verify_service_access as vsa  # noqa: E402
+
+ACCT = "264724983119"
+Q = f"https://sqs.eu-west-2.amazonaws.com/{ACCT}/linkly-"
+PREFIX = "_linkly-access-test/abc123/"
+
+# Fake aws: identity from FAKE_ARN; allowed calls are listed in FAKE_ALLOW as
+# "<service> <operation> <target>" lines; everything else is AccessDenied.
+FAKE_AWS = r'''#!/bin/sh
+echo "$*" >>"$FAKE_CALLS"
+target=""
+prev=""
+for a in "$@"; do
+  case "$prev" in --queue-url|--bucket) target="$a" ;; esac
+  case "$prev" in --key|--prefix) target="$target/$a" ;; esac
+  prev="$a"
+done
+op="$1 $2"
+if [ "$op" = "sts get-caller-identity" ]; then
+  [ -n "$FAKE_ARN" ] || { echo "Unable to locate credentials" >&2; exit 253; }
+  echo "$FAKE_ARN"; exit 0
+fi
+if grep -qxF "$op $target" "$FAKE_ALLOW" 2>/dev/null || grep -qxF "$op ${target%%/*}/*" "$FAKE_ALLOW" 2>/dev/null; then
+  case "$op" in
+    "s3api get-object") eval "last=\${$#}"; cp "$FAKE_STORE" "$last"; [ -z "${FAKE_CORRUPT:-}" ] || echo x >>"$last" ;;
+    "s3api put-object") while [ $# -gt 0 ]; do [ "$1" = --body ] && cp "$2" "$FAKE_STORE"; shift; done ;;
+    "s3api head-object") [ -e "$FAKE_STORE.current" ] || exit 254 ;;
+    "s3api list-object-versions") printf '%s\tv1\n%s\tv2\n' "${PREFIX}probe" "${PREFIX}probe"
+      [ -z "${FAKE_FOREIGN_VERSION:-}" ] || printf 'app/data.csv\tv9\n' ;;
+  esac
+  exit 0
+fi
+[ -z "${FAKE_NOCREDS:-}" ] || { echo "An error occurred (NoCredentials): Unable to locate credentials" >&2; exit 253; }
+echo "An error occurred (AccessDenied) when calling the operation: not authorized" >&2
+exit 254
+'''
+
+
+class Probe(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        bin_dir = os.path.join(self.tmp, "bin")
+        os.makedirs(bin_dir)
+        with open(os.path.join(bin_dir, "aws"), "w") as fh:
+            fh.write(FAKE_AWS)
+        os.chmod(os.path.join(bin_dir, "aws"), 0o755)
+        self.path = bin_dir + os.pathsep + os.environ["PATH"]
+        self.allow = [
+            f"sqs get-queue-attributes {Q}orders-dev",
+            f"s3api put-object linkly-orders-dev-{ACCT}/*",
+            f"s3api get-object linkly-orders-dev-{ACCT}/*",
+            f"s3api delete-object linkly-orders-dev-{ACCT}/*",
+            f"s3api head-object linkly-orders-dev-{ACCT}/*",
+        ]
+
+    def run_probe(self, expect="service", arn=f"arn:aws:sts::{ACCT}:assumed-role/linkly-svc-orders-dev/eks-pod", **extra):
+        env = {
+            "PATH": self.path, "FAKE_CALLS": os.path.join(self.tmp, "calls"), "FAKE_ARN": arn or "",
+            "FAKE_ALLOW": os.path.join(self.tmp, "allow"), "FAKE_STORE": os.path.join(self.tmp, "store"),
+            "EXPECT": expect, "ROLE": "linkly-svc-orders-dev", "PREFIX": PREFIX,
+            "QUEUE_URL": f"{Q}orders-dev", "OTHER_QUEUE_URL": f"{Q}orders-prod",
+            "BUCKET": f"linkly-orders-dev-{ACCT}", "OTHER_BUCKET": f"linkly-orders-prod-{ACCT}",
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI": "http://169.254.170.23/v1/credentials",
+        }
+        if expect == "service":
+            env.update(CANARY_QUEUE_URL=f"{Q}access-test-dev", CANARY_BUCKET=f"linkly-access-test-dev-{ACCT}")
+        env.update(extra)
+        env = {k: v for k, v in env.items() if v is not None}
+        with open(env["FAKE_ALLOW"], "w") as fh:
+            fh.write("\n".join(self.allow) + "\n")
+        open(env["FAKE_CALLS"], "w").close()
+        p = subprocess.run(["sh", PROBE], capture_output=True, text=True, env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        with open(env["FAKE_CALLS"]) as fh:
+            self.calls = fh.read()
+        self.results = {}
+        for line in p.stdout.splitlines():
+            parts = line.split(" ", 3)
+            if parts[0] == "RESULT":
+                self.results[parts[1]] = (parts[2], parts[3])
+        return self.results
+
+    def failed(self):
+        return sorted(k for k, (r, _) in self.results.items() if r == "fail")
+
+    def test_service_pass(self):
+        r = self.run_probe()
+        self.assertEqual(self.failed(), [], r)
+        for check in ("static-keys", "identity", "pod-identity", "sqs-own", "sqs-other-environment", "sqs-other-service",
+                      "s3-write", "s3-read", "s3-delete", "s3-other-environment", "s3-other-service", "s3-cleanup"):
+            self.assertIn(check, r)
+        self.assertEqual(r["s3-cleanup"][0], "note")  # no version permissions: left to the lifecycle rule
+
+    def test_never_sends_receives_or_deletes_messages(self):
+        self.run_probe()
+        for op in ("send-message", "receive-message", "delete-message", "purge-queue", "change-message-visibility"):
+            self.assertNotIn(op, self.calls)
+        self.assertNotIn("sqs list-queues", self.calls)
+
+    def test_s3_only_uses_the_run_prefix(self):
+        self.run_probe()
+        for line in self.calls.splitlines():
+            if line.startswith("s3api"):
+                self.assertTrue(f"--key {PREFIX}" in line or f"--prefix {PREFIX}" in line, line)
+        self.assertNotIn("s3 ls", self.calls)
+        self.assertNotIn("list-objects ", self.calls)
+
+    def test_version_cleanup_when_permitted(self):
+        # With s3:ListBucketVersions (and DeleteObjectVersion, via delete-object --version-id) on the prefix.
+        self.allow += [f"s3api list-object-versions linkly-orders-dev-{ACCT}/{PREFIX}"]
+        r = self.run_probe()
+        self.assertEqual(r["s3-cleanup"][0], "pass", r)
+        self.assertIn(f"--key {PREFIX}probe --version-id v1", self.calls)
+        self.assertIn(f"--key {PREFIX}probe --version-id v2", self.calls)
+
+    def test_cleanup_never_deletes_outside_the_run_prefix(self):
+        self.allow += [f"s3api list-object-versions linkly-orders-dev-{ACCT}/{PREFIX}"]
+        self.run_probe(FAKE_FOREIGN_VERSION="1")
+        self.assertNotIn("app/data.csv", self.calls)
+
+    def test_object_read_back_with_different_content_fails(self):
+        self.run_probe(FAKE_CORRUPT="1")
+        self.assertEqual(self.failed(), ["s3-read"])
+
+    def test_node_role_instead_of_the_service_role_fails(self):
+        self.run_probe(arn=f"arn:aws:sts::{ACCT}:assumed-role/linkly-eks-node/i-0123")
+        self.assertIn("identity", self.failed())
+
+    def test_missing_association_fails_with_a_hint(self):
+        r = self.run_probe(arn="", AWS_CONTAINER_CREDENTIALS_FULL_URI=None)
+        self.assertIn("Pod Identity association", r["identity"][1])
+        self.assertIn("pod-identity", self.failed())
+
+    def test_without_credentials_deny_checks_do_not_pass(self):
+        self.run_probe(arn="", AWS_CONTAINER_CREDENTIALS_FULL_URI=None, FAKE_NOCREDS="1")
+        for check in ("sqs-other-environment", "s3-other-environment", "s3-other-service"):
+            self.assertIn(check, self.failed())
+
+    def test_static_keys_fail(self):
+        self.run_probe(AWS_ACCESS_KEY_ID="AKIAEXAMPLEEXAMPLE")
+        self.assertIn("static-keys", self.failed())
+
+    def test_own_queue_denied_fails(self):
+        self.allow.remove(f"sqs get-queue-attributes {Q}orders-dev")
+        self.run_probe()
+        self.assertEqual(self.failed(), ["sqs-own"])
+
+    def test_other_environment_allowed_fails(self):
+        self.allow += [f"sqs get-queue-attributes {Q}orders-prod", f"s3api put-object linkly-orders-prod-{ACCT}/*"]
+        self.run_probe()
+        self.assertEqual(self.failed(), ["s3-other-environment", "sqs-other-environment"])
+
+    def test_other_service_allowed_fails(self):
+        self.allow += [f"s3api put-object linkly-access-test-dev-{ACCT}/*"]
+        self.run_probe()
+        self.assertEqual(self.failed(), ["s3-other-service"])
+
+    def test_object_read_back_mismatch_fails(self):
+        self.allow.remove(f"s3api get-object linkly-orders-dev-{ACCT}/*")
+        self.run_probe()
+        self.assertEqual(self.failed(), ["s3-read"])
+
+    def test_impostor_pass(self):
+        self.allow = []  # the node role has no access to the service's queue or bucket
+        r = self.run_probe(expect="none", arn=f"arn:aws:sts::{ACCT}:assumed-role/linkly-eks-node/i-0123")
+        self.assertEqual(self.failed(), [], r)
+        self.assertEqual(r["sqs-own"][0], "pass")
+        self.assertEqual(r["s3-write"][0], "pass")
+        self.assertNotIn("s3-cleanup", r)
+
+    def test_impostor_with_the_service_role_fails(self):
+        self.run_probe(expect="none")
+        self.assertIn("identity", self.failed())
+        self.assertIn("sqs-own", self.failed())
+        self.assertIn("s3-write", self.failed())
+
+
+FAKE_KUBECTL = r'''#!/usr/bin/env python3
+import json, os, sys
+argv = sys.argv[1:]
+if argv[:1] == ["--context"]:
+    argv = argv[2:]
+state_file = os.environ["FAKE_STATE"]
+state = json.load(open(state_file))
+state["calls"].append(" ".join(argv))
+mode = state["mode"]
+out = ""
+rc = 0
+if argv[:3] == ["create", "-f", "-"]:
+    job = json.load(sys.stdin)
+    state["jobs"][job["metadata"]["name"]] = job
+elif argv[2:4] == ["get", "serviceaccount"]:
+    rc = 1 if mode == "no-sa" else 0
+elif argv[2:4] == ["get", "job"]:
+    name = argv[4]
+    n = state["polls"].get(name, 0)
+    state["polls"][name] = n + 1
+    uid = "uid-" + name if not (mode == "replaced" and n >= 1) else "other"
+    cond = [] if (n < 2 or mode == "hang") else [{"type": "Complete", "status": "True"}]
+    out = json.dumps({"metadata": {"uid": uid}, "status": {"conditions": cond}})
+elif argv[2:4] == ["get", "pods"]:
+    name = argv[5].split("=", 1)[1]
+    pods = [{"metadata": {"name": name + "-x", "ownerReferences": [{"uid": "uid-" + name}]}},
+            {"metadata": {"name": name + "-lookalike", "ownerReferences": [{"uid": "someone-else"}]}}]
+    out = json.dumps({"items": pods})
+elif argv[2] == "logs":
+    role = "service" if "-service-" in argv[3] else "impostor"
+    out = state["logs"][role]
+elif argv[2:4] == ["delete", "job"]:
+    state["jobs"].pop(argv[4], None)
+json.dump(state, open(state_file, "w"))
+print(out)
+sys.exit(rc)
+'''
+
+SERVICE_OK = "\n".join(f"RESULT {c} pass ok" for c in (
+    "static-keys", "identity", "pod-identity", "sqs-own", "s3-write", "s3-read", "s3-delete")) + "\nRESULT s3-cleanup note lifecycle\n"
+IMPOSTOR_OK = "RESULT identity pass ok\nRESULT sqs-own pass denied\nRESULT s3-write pass denied\n"
+
+
+class Driver(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.kubectl = os.path.join(self.tmp, "kubectl")
+        with open(self.kubectl, "w") as fh:
+            fh.write(FAKE_KUBECTL)
+        os.chmod(self.kubectl, 0o755)
+
+    def run_driver(self, mode="ok", logs=None, service="eid-python-demo", env="dev", extra=()):
+        self.state_file = os.path.join(self.tmp, "state.json")
+        with open(self.state_file, "w") as fh:
+            json.dump({"mode": mode, "calls": [], "jobs": {}, "polls": {},
+                       "logs": logs or {"service": SERVICE_OK, "impostor": IMPOSTOR_OK}}, fh)
+        md = os.path.join(self.tmp, "comment.md")
+        p = subprocess.run([sys.executable, DRIVER, "--service", service, "--env", env, "--kubectl", self.kubectl,
+                            "--timeout", "1", "--poll-interval", "0", "--markdown", md, *extra],
+                           capture_output=True, text=True, env={**os.environ, "FAKE_STATE": self.state_file})
+        with open(self.state_file) as fh:
+            self.state = json.load(fh)
+        self.rc = p.returncode
+        self.report = json.loads(p.stdout) if p.stdout.strip().startswith("{") else None
+        self.markdown = ""
+        if os.path.exists(md):
+            with open(md) as fh:
+                self.markdown = fh.read()
+        return self.report
+
+    def test_pass_and_jobs_deleted(self):
+        r = self.run_driver()
+        self.assertEqual(self.rc, 0, r)
+        self.assertEqual(self.state["jobs"], {})
+        self.assertEqual(r["request_issue"], 94)
+        self.assertIn("**PASS**", self.markdown)
+        self.assertIn("no messages were sent, received or deleted", self.markdown)
+
+    def test_jobs_use_the_right_service_accounts_and_namespace(self):
+        self.run_driver()
+        created = [c for c in self.state["calls"] if c.startswith("create")]
+        self.assertEqual(len(created), 2)
+        deletes = [c for c in self.state["calls"] if c.startswith("-n growth-dev delete job")]
+        self.assertEqual(len(deletes), 2)
+        self.assertIn("-n growth-dev get serviceaccount eid-python-demo-service -o name", self.state["calls"])
+
+    def test_reads_only_its_own_pod(self):
+        self.run_driver()
+        logs = [c for c in self.state["calls"] if " logs " in c]
+        self.assertEqual(len(logs), 2)
+        self.assertTrue(all("-lookalike" not in c for c in logs))
+
+    def test_a_failed_check_fails_and_still_cleans_up(self):
+        self.run_driver(logs={"service": SERVICE_OK.replace("sqs-own pass", "sqs-own fail"), "impostor": IMPOSTOR_OK})
+        self.assertEqual(self.rc, 1)
+        self.assertEqual(self.state["jobs"], {})
+
+    def test_missing_checks_fail(self):
+        self.run_driver(logs={"service": "RESULT identity pass ok\n", "impostor": IMPOSTOR_OK})
+        self.assertEqual(self.rc, 1)
+        self.assertIn("did not report", self.report["error"])
+
+    def test_job_timeout_fails_and_cleans_up(self):
+        self.run_driver(mode="hang")
+        self.assertEqual(self.rc, 1)
+        self.assertIn("did not finish", self.report["error"])
+        self.assertEqual(self.state["jobs"], {})
+
+    def test_replaced_job_fails_and_cleans_up(self):
+        self.run_driver(mode="replaced")
+        self.assertEqual(self.rc, 1)
+        self.assertIn("was replaced", self.report["error"])
+        self.assertEqual(self.state["jobs"], {})
+
+    def test_missing_service_account_creates_nothing(self):
+        self.run_driver(mode="no-sa")
+        self.assertEqual(self.rc, 1)
+        self.assertFalse(any(c.startswith("create") for c in self.state["calls"]))
+
+    def test_environment_not_in_the_request(self):
+        self.run_driver(env="dev", service="no-such-service")
+        self.assertEqual(self.rc, 2)
+
+    def test_manifest_is_locked_down(self):
+        env = vsa.probe_env({"team": "growth", "environments": ["dev", "prod"], "queue": True, "bucket": True},
+                            "eid-python-demo", "dev", "service", PREFIX)
+        self.assertEqual(env["OTHER_QUEUE_URL"], f"{Q}eid-python-demo-prod")
+        self.assertEqual(env["CANARY_BUCKET"], f"linkly-access-test-dev-{ACCT}")
+        job = vsa.job_manifest("j", "growth-dev", "default", env, "true")
+        spec = job["spec"]["template"]["spec"]
+        self.assertFalse(spec["automountServiceAccountToken"])
+        self.assertTrue(spec["securityContext"]["runAsNonRoot"])
+        c = spec["containers"][0]
+        self.assertFalse(c["securityContext"]["allowPrivilegeEscalation"])
+        self.assertTrue(c["securityContext"]["readOnlyRootFilesystem"])
+        self.assertIn("@sha256:", c["image"])
+        self.assertEqual(job["spec"]["backoffLimit"], 0)
+        self.assertLessEqual(job["spec"]["activeDeadlineSeconds"], 300)
+        self.assertIn("ttlSecondsAfterFinished", job["spec"])
+
+    def test_canary_service_does_not_test_itself_as_other_service(self):
+        env = vsa.probe_env({"team": "links", "environments": ["dev", "prod"], "queue": True, "bucket": False},
+                            "access-test", "dev", "service", PREFIX)
+        self.assertNotIn("CANARY_QUEUE_URL", env)
+        self.assertNotIn("BUCKET", env)
+
+
+if __name__ == "__main__":
+    unittest.main()
