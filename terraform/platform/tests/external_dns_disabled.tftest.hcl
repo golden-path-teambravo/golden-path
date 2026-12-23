@@ -41,8 +41,19 @@ override_data {
 }
 
 override_data {
+  target = data.aws_iam_role.sqs_monitoring
+  values = { arn = "arn:aws:iam::111122223333:role/linkly-sqs-monitoring-role" }
+}
+
+override_data {
   target = data.aws_iam_role.load_balancer_controller
   values = { arn = "arn:aws:iam::111122223333:role/linkly-aws-load-balancer-controller-role" }
+}
+
+# The S3 gateway endpoint service name is looked up from AWS (#77).
+override_data {
+  target = module.vpc.data.aws_vpc_endpoint_service.s3
+  values = { service_name = "com.amazonaws.eu-west-2.s3" }
 }
 
 # EKS add-on versions are looked up from AWS; the version does not matter here.
