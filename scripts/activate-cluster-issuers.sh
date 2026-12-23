@@ -18,6 +18,9 @@
 # check that what the HTTP-01 solver creates (an Ingress for the namespace's own
 # host, a ClusterIP Service and the acmesolver Pod) is admitted by the hostname
 # policy, Pod Security and any quota or LimitRange in force. Dry runs store nothing.
+# Squad namespaces need a valid team label and environment dev or prod; the
+# platform's shared monitoring namespace (team=platform, environment=shared) is
+# skipped, and only that one. Anything else refuses before an issuer is applied.
 #
 # Production needs proof that staging issuance works end to end, not only that
 # the staging issuer registered: the named Certificate must use the
@@ -159,19 +162,32 @@ solver_objects() { # NAMESPACE HOST -> a List of the three objects, as JSON
          backend: {service: {name: "cm-acme-http-solver-gate-check", port: {number: 8089}}}}]}}]}}]}'
 }
 squads="$(kc get namespaces -l team,environment -o json |
-  jq -r '.items[] | [.metadata.name, .metadata.labels.team, .metadata.labels.environment] | @tsv')"
+  jq -r '.items[] | [.metadata.name, .metadata.labels.team, .metadata.labels.environment] | join("|")')"
 [[ -n "$squads" ]] || fail "no squad namespaces (labels team and environment) found"
 checked=0
-while IFS=$'\t' read -r ns team env; do
+# "|" cannot occur in a namespace name or label value, and unlike a tab it keeps
+# empty values in place.
+while IFS='|' read -r ns team env; do
+  # The platform's shared monitoring namespace (team=platform,
+  # environment=shared) runs no certificates: skip it by name, and only with
+  # exactly those labels. Any other namespace is a squad namespace and must have
+  # a valid team and environment dev or prod.
+  if [[ "$ns" == monitoring ]]; then
+    [[ "$team" == platform && "$env" == shared ]] ||
+      fail "namespace monitoring must have team=platform and environment=shared (found team=${team} environment=${env})"
+    continue
+  fi
+  [[ "$team" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || fail "namespace ${ns} has invalid team ${team:-<empty>}"
   case "$env" in
     dev) host="cert-check.${team}.dev.${PROJECT_DOMAIN}" ;;
     prod) host="cert-check.${team}.${PROJECT_DOMAIN}" ;;
-    *) fail "namespace ${ns} has unexpected environment ${env}" ;;
+    *) fail "namespace ${ns} has unexpected environment ${env:-<empty>}" ;;
   esac
   kc apply --dry-run=server -o name -f - <<<"$(solver_objects "$ns" "$host")" >"${WORK}/out" 2>&1 ||
     fail "${ns}: the HTTP-01 solver objects for ${host} would be rejected (hostname policy, Pod Security, quota or LimitRange): $(cat "${WORK}/out")"
   checked=$((checked + 1))
 done <<<"$squads"
+[[ "$checked" -gt 0 ]] || fail "no squad namespaces (labels team and environment) found"
 echo "    HTTP-01 solver Ingress, Service and Pod admitted in ${checked} squad namespaces (dry run)"
 
 if [[ "$ISSUER" == production ]]; then

@@ -41,8 +41,10 @@ case "$*" in
     echo "pod/cm-acme-http-solver-gate-check created (server dry run)" ;;
   *"get namespaces -l team,environment -o json")
     [[ "$FAKE_NO_SQUADS" == yes ]] && { echo '{"items":[]}'; exit 0; }
-    echo '{"items":[{"metadata":{"name":"links-dev","labels":{"team":"links","environment":"dev"}}},
-                    {"metadata":{"name":"links-prod","labels":{"team":"links","environment":"prod"}}}]}' ;;
+    squads='{"metadata":{"name":"links-dev","labels":{"team":"links","environment":"dev"}}},
+            {"metadata":{"name":"links-prod","labels":{"team":"links","environment":"prod"}}}'
+    [[ "$FAKE_ONLY_EXTRA" == yes ]] && squads=""
+    echo "{\"items\":[${squads}${squads:+${FAKE_EXTRA_NS:+,}}${FAKE_EXTRA_NS}]}" ;;
   *"get clusterissuer letsencrypt-staging"*) [[ "$FAKE_STAGING_READY" == yes ]] && echo True ;;
   *"get certificate hello-web-tls -n links-dev -o json")
     [[ "$FAKE_CERT" == missing ]] && { echo 'Error from server (NotFound)' >&2; exit 1; }
@@ -92,7 +94,7 @@ run() { # ARGS... (VAR=value before -- overrides the fakes)
   while [[ $# -gt 0 && "$1" != -- ]]; do envs+=("$1"); shift; done
   shift
   env PATH="${BIN}:${PATH}" CALLS="$CALLS" AWS_ACCOUNT_ID=111122223333 CLUSTER_NAME=linkly-eks \
-    AWS_REGION=eu-west-2 FAKE_STAGING_READY=no FAKE_SOLVER_REJECT=none FAKE_NO_SQUADS=no FAKE_CERT=good FAKE_CR=good \
+    AWS_REGION=eu-west-2 FAKE_STAGING_READY=no FAKE_SOLVER_REJECT=none FAKE_NO_SQUADS=no FAKE_EXTRA_NS= FAKE_ONLY_EXTRA=no FAKE_CERT=good FAKE_CR=good \
     ${envs[@]+"${envs[@]}"} \
     bash "${REPO}/scripts/activate-cluster-issuers.sh" "$@" >"$OUT" 2>&1
   RC=$?
@@ -176,6 +178,34 @@ expect "solver rejected: shows the reason" output_has "exceeded quota"
 expect "solver rejected: nothing applied" test ! -e "${CALLS}.applied"
 run FAKE_NO_SQUADS=yes -- staging
 expect "no squad namespaces: refused" refused "no squad namespaces"
+
+echo "== platform shared namespace (monitoring) and namespace labels"
+ns_json() { printf '{"metadata":{"name":"%s","labels":{"team":"%s","environment":"%s"}}}' "$1" "$2" "$3"; }
+MONITORING="$(ns_json monitoring platform shared)"
+run "FAKE_EXTRA_NS=${MONITORING}" -- staging
+expect "monitoring (team=platform, environment=shared) present: staging exits 0" test "$RC" -eq 0
+expect "monitoring: no solver dry run there (it runs no certificates)" not_logged "solver-dry-run monitoring "
+expect "monitoring present: dev and prod squads still dry-run" bash -c "
+  grep -q 'solver-dry-run links-dev \[\"Service:ClusterIP\",\"Pod:64Mi\",\"Ingress:cert-check.links.dev.linkly-project.co.uk\"\]' '$CALLS' &&
+  grep -q 'solver-dry-run links-prod \[\"Service:ClusterIP\",\"Pod:64Mi\",\"Ingress:cert-check.links.linkly-project.co.uk\"\]' '$CALLS'"
+expect "monitoring present: the issuer is applied" test -e "${CALLS}.applied"
+run "FAKE_EXTRA_NS=${MONITORING}" FAKE_STAGING_READY=yes -- production --staging-certificate links-dev/hello-web-tls
+expect "monitoring present: production exits 0" test "$RC" -eq 0
+run "FAKE_EXTRA_NS=${MONITORING}" FAKE_ONLY_EXTRA=yes -- staging
+expect "only the monitoring namespace (no squads): refused" refused "no squad namespaces"
+expect "only the monitoring namespace: nothing applied" test ! -e "${CALLS}.applied"
+# name|team|environment: app namespaces with environment shared or another
+# unexpected value, a platform/shared namespace that is not monitoring (no
+# exemption by labels), the monitoring namespace with any other labels, and
+# team values that are not a DNS label.
+for bad in "links-shared|links|shared" "platform-tools|platform|shared" "links-staging|links|staging" "links-blank|links|" \
+           "monitoring|platform|prod" "monitoring|platform|dev" "monitoring|links|shared" "monitoring||shared" "monitoring|platform|" \
+           "Links-dev|Links|dev" "bad-dev|bad_team|dev" "noteam-dev||dev"; do
+  IFS='|' read -r name team env <<<"$bad"
+  run "FAKE_EXTRA_NS=$(ns_json "$name" "$team" "$env")" -- staging
+  expect "namespace ${name} (team=${team:-<empty>}, environment=${env:-<empty>}): refused" refused "namespace ${name} "
+  expect "namespace ${name} (team=${team:-<empty>}, environment=${env:-<empty>}): nothing applied" test ! -e "${CALLS}.applied"
+done
 
 echo "== production needs a certificate issued by staging"
 run FAKE_STAGING_READY=yes -- production
