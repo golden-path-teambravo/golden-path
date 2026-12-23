@@ -1,0 +1,11 @@
+{
+  "github_repository": "golden-path-teambravo@363236741/rowaida-demo@1509122384",
+  "team": "mobile",
+  "environments": [
+    "dev",
+    "prod"
+  ],
+  "queue": true,
+  "bucket": true,
+  "request_issue": 108
+}
