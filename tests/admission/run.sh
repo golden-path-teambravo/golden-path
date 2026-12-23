@@ -309,6 +309,64 @@ if OUTPUT="$(kubectl -n links-dev label ingress web release=2 2>&1)"; then resul
 else result no "admitted: UPDATE without host change" "$OUTPUT"; fi
 kubectl -n links-dev delete ingress web >/dev/null
 
+# --- the ExternalDNS gate against this policy --------------------------------
+# scripts/enable-external-dns.sh refuses to install ExternalDNS unless, in every
+# squad namespace, these server-side dry runs are denied by the policy and
+# binding named in kubernetes/platform/external-dns/config.env (with exactly the
+# message below) and the namespace's own host is admitted. Same Ingresses and
+# command as the gate, against the real policy.
+echo "== ExternalDNS gate cases (names from external-dns/config.env)"
+EDNS_CONFIG="${REPO}/kubernetes/platform/external-dns/config.env"
+gate_policy="$(sed -n 's/^HOSTNAME_POLICY=//p' "$EDNS_CONFIG" | tr -d '\r')"
+gate_binding="$(sed -n 's/^HOSTNAME_POLICY_BINDING=//p' "$EDNS_CONFIG" | tr -d '\r')"
+check "config.env names policy ${gate_policy:-<empty>} and binding ${gate_binding:-<empty>}" \
+  test -n "$gate_policy" -a -n "$gate_binding"
+GATE_DENIED_BY="ValidatingAdmissionPolicy '${gate_policy}' with binding '${gate_binding}' denied request"
+gate_ingress() { # NAMESPACE HOST (as the gate builds it)
+  jq -n --arg ns "$1" --arg host "$2" '{
+    apiVersion: "networking.k8s.io/v1", kind: "Ingress",
+    metadata: {name: "external-dns-gate-check", namespace: $ns},
+    spec: {ingressClassName: "traefik", rules: [{host: $host, http: {paths: [{
+      path: "/", pathType: "Prefix",
+      backend: {service: {name: "gate-check", port: {number: 80}}}}]}}]}}'
+}
+gate_denied() { # NAMESPACE WHAT JSON
+  local out
+  if out="$(kubectl apply --dry-run=server -o name -f - <<<"$3" 2>&1)"; then result no "gate ${1}: denied: $2" "was admitted"
+  elif [[ "$out" == *"$GATE_DENIED_BY"* ]]; then result yes "gate ${1}: denied: $2"
+  else result no "gate ${1}: denied: $2" "not the message the gate requires: $out"; fi
+}
+gate_admitted() { # NAMESPACE WHAT JSON
+  local out
+  if out="$(kubectl apply --dry-run=server -o name -f - <<<"$3" 2>&1)"; then result yes "gate ${1}: admitted: $2"
+  else result no "gate ${1}: admitted: $2" "$out"; fi
+}
+for gate_ns in links-dev links-prod; do
+  case "$gate_ns" in
+    links-dev) sfx="dev.${DOMAIN}"; other_env_sfx="${DOMAIN}" ;;
+    links-prod) sfx="${DOMAIN}"; other_env_sfx="dev.${DOMAIN}" ;;
+  esac
+  own="gate-check.links.${sfx}"
+  other_squad="gate-check.accounts.${sfx}"
+  gate_denied "$gate_ns" "a host outside the project domain" "$(gate_ingress "$gate_ns" gate-check.outside-project.invalid)"
+  gate_denied "$gate_ns" "another squad's host" "$(gate_ingress "$gate_ns" "$other_squad")"
+  gate_denied "$gate_ns" "its own squad's host in the other environment" "$(gate_ingress "$gate_ns" "gate-check.links.${other_env_sfx}")"
+  gate_denied "$gate_ns" "a lookalike squad host" "$(gate_ingress "$gate_ns" "gate-check.xlinks.${sfx}")"
+  gate_denied "$gate_ns" "a wildcard host above the squad" "$(gate_ingress "$gate_ns" "*.${sfx}")"
+  gate_denied "$gate_ns" "a wildcard host inside the squad" "$(gate_ingress "$gate_ns" "*.links.${sfx}")"
+  gate_denied "$gate_ns" "an external-dns hostname annotation" "$(gate_ingress "$gate_ns" "$own" |
+    jq --arg h "$other_squad" '.metadata.annotations["external-dns.alpha.kubernetes.io/hostname"] = $h')"
+  gate_denied "$gate_ns" "an external-dns target annotation" "$(gate_ingress "$gate_ns" "$own" |
+    jq '.metadata.annotations["external-dns.alpha.kubernetes.io/target"] = "192.0.2.10"')"
+  gate_denied "$gate_ns" "a TLS host it does not own" "$(gate_ingress "$gate_ns" "$own" |
+    jq --arg h "$other_squad" '.spec.tls = [{hosts: [$h], secretName: "gate-check-tls"}]')"
+  gate_denied "$gate_ns" "another squad's host by the legacy class annotation" "$(gate_ingress "$gate_ns" "$other_squad" |
+    jq 'del(.spec.ingressClassName) | .metadata.annotations["kubernetes.io/ingress.class"] = "traefik"')"
+  gate_admitted "$gate_ns" "its own host" "$(gate_ingress "$gate_ns" "$own")"
+  gate_admitted "$gate_ns" "its own host with TLS for the same name" "$(gate_ingress "$gate_ns" "$own" |
+    jq --arg h "$own" '.spec.tls = [{hosts: [$h], secretName: "gate-check-tls"}]')"
+done
+
 # --- service-exposure ---------------------------------------------------------
 echo "== service-exposure"
 service links-dev | allow "ClusterIP Service (type omitted)"
