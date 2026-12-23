@@ -105,12 +105,16 @@ Until TEAMBRAVO-86, port 443 reaches Traefik's `websecure` entry point, which se
 
 ## DNS records (ExternalDNS, TEAMBRAVO-85)
 
-ExternalDNS 0.24.0 (chart 1.24.0, pinned in [`external-dns/chart.lock`](external-dns/chart.lock)) creates the public records for Ingresses, pointing at the shared NLB. **It is disabled.** The platform bootstrap never installs it, and it stays off until all of these are true:
+ExternalDNS 0.24.0 (chart 1.24.0, pinned in [`external-dns/chart.lock`](external-dns/chart.lock)) creates the public records for Ingresses, pointing at the shared NLB. The configuration targets `project-hub.click` and hosted zone `Z0252879EK2ZQHSL3BBK`. The platform bootstrap never installs ExternalDNS; the separate installer runs only after all prerequisites pass.
+
+**Before merging this activation:** apply a reviewed foundation plan that creates `linkly-external-dns-role` and updates the deployment role’s `iam:PassRole` permission, then run the Platform Plan check. The committed `terraform/platform/external-dns.auto.tfvars` enables the role lookup in every platform plan, including teardown. Merging before the role exists would break those plans.
+
+Installation prerequisites:
 
 1. The project zone exists (TEAMBRAVO-84: `project-hub.click`, applied and delegated) and the ExternalDNS IAM change (the foundation PR for TEAMBRAVO-85) is merged and applied, which creates `linkly-external-dns-role`. Until then no role exists and the role is not passable.
-2. The platform is applied with `enable_external_dns = true`, which creates the Pod Identity association for `external-dns/external-dns`. The default is `false`.
+2. The platform is applied with `enable_external_dns = true`, which creates the Pod Identity association for `external-dns/external-dns`. The variable default is `false`, but the committed `external-dns.auto.tfvars` sets it to `true` for this platform.
 3. The **Ingress hostname-ownership policy** is enforced: `ingress-hostnames` with binding `ingress-hostnames-squads` ([`admission/ingress-hostnames.yaml`](admission/ingress-hostnames.yaml)), applied by the bootstrap.
-4. [`external-dns/config.env`](external-dns/config.env) sets `PROJECT_DOMAIN` and `ZONE_ID` in a reviewed PR. `HOSTNAME_POLICY` and `HOSTNAME_POLICY_BINDING` already name that policy and binding. The script refuses to run while any value is empty.
+4. [`external-dns/config.env`](external-dns/config.env) contains `PROJECT_DOMAIN=project-hub.click` and `ZONE_ID=Z0252879EK2ZQHSL3BBK`. `HOSTNAME_POLICY` and `HOSTNAME_POLICY_BINDING` already name that policy and binding. The script refuses to run while any value is empty.
 
 Then `scripts/enable-external-dns.sh` (with `AWS_ACCOUNT_ID`, `CLUSTER_NAME`, `AWS_REGION`) installs it. First it checks:
 
