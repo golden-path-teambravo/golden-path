@@ -10,7 +10,7 @@
 # use only keys under PREFIX, a run-specific folder under _linkly-access-test/.
 # Nothing else in a bucket is listed, read or written.
 # cleanup runs from the EXIT trap and queue_attr through allowed/denied.
-# shellcheck disable=SC2317
+# shellcheck disable=SC2317,SC2329
 set -u
 result() { echo "RESULT $1 $2 $3"; }
 # allowed CHECK COMMAND...: the call must succeed.
@@ -18,13 +18,16 @@ allowed() {
   name="$1"; shift
   if out=$("$@" 2>&1); then result "$name" pass "allowed"; else result "$name" fail "denied or failed: $(echo "$out" | tail -1 | cut -c1-200)"; fi
 }
-# denied CHECK COMMAND...: the call must be refused. With the service's role
-# only an authorization error counts; a pod without the role may also have no
-# credentials at all.
+# denied CHECK COMMAND...: the call must be refused. Only an AWS authorization
+# error code counts: a missing queue or bucket (NoSuchBucket, NonExistentQueue)
+# or a connection failure is a failure, not a denial. A pod without the role may
+# also have no credentials at all.
+DENIED='An error occurred \((AccessDenied|AccessDeniedException)\)'
+NO_CREDENTIALS='Unable to locate credentials|An error occurred \((InvalidClientTokenId|ExpiredToken|NoCredentials)\)'
 if [ "$EXPECT" = service ]; then
-  REFUSED='AccessDenied|not authorized'
+  REFUSED="$DENIED"
 else
-  REFUSED='AccessDenied|not authorized|Unable to locate credentials|InvalidClientTokenId|ExpiredToken|NoCredentials'
+  REFUSED="$DENIED|$NO_CREDENTIALS"
 fi
 denied() {
   name="$1"; shift
@@ -40,7 +43,8 @@ if [ -n "${AWS_ACCESS_KEY_ID:-}" ] || [ -n "${AWS_SECRET_ACCESS_KEY:-}" ]; then
 else
   result static-keys pass "no static AWS keys in the pod"
 fi
-arn=$(aws sts get-caller-identity --query Arn --output text 2>/dev/null || true)
+if out=$(aws sts get-caller-identity --query Arn --output text 2>&1); then arn="$out"; sts_error=""
+else arn=""; sts_error="$out"; fi
 if [ "$EXPECT" = service ]; then
   case "$arn" in
     *":assumed-role/${ROLE}/"*) result identity pass "Pod Identity role ${ROLE}" ;;
@@ -55,6 +59,11 @@ if [ "$EXPECT" = service ]; then
 else
   case "$arn" in
     *":assumed-role/${ROLE}/"*) result identity fail "a pod without the service's ServiceAccount got ${ROLE}" ;;
+    "") if echo "$sts_error" | grep -Eq "$NO_CREDENTIALS"; then
+          result identity pass "a pod without the service's ServiceAccount has no AWS credentials"
+        else
+          result identity fail "could not tell which identity the pod has: $(echo "$sts_error" | tail -1 | cut -c1-200)"
+        fi ;;
     *) result identity pass "a pod without the service's ServiceAccount does not get ${ROLE}" ;;
   esac
 fi

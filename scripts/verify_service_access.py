@@ -18,6 +18,16 @@ and runs two disposable Jobs in <team>-<env> with scripts/access-test/probe.sh:
             association, no token mounted). It must not get the service's role
             or reach the service's queue or bucket.
 
+The checks each Job must report are worked out here from the request, not from
+the Job's output (see required_checks). A pass needs both Jobs to complete
+successfully (Complete, not Failed, one succeeded pod in phase Succeeded) and
+every required check to be reported exactly once with the result pass. A
+missing, repeated, unexpected, malformed or failed result fails the run, and so
+does a "note". A denial only counts when AWS answers with an authorization error;
+a missing queue or bucket, or a connection failure, is a failure, not a denial.
+Checks that do not apply, such as the other environment when the request has
+only one, are listed in the report with the reason.
+
 Messages and application data are never touched: SQS calls only read queue
 attributes, and S3 calls only use keys under _linkly-access-test/<run id>/.
 Both Jobs are deleted when the run ends, also after a failure or Ctrl-C; a
@@ -47,6 +57,14 @@ CANARY = "access-test"   # the access-test service in terraform/resources/main.t
 IMAGE = "public.ecr.aws/aws-cli/aws-cli:2.44.7@sha256:fb403a66a6ff9d8b166a20c18e6904b04aa25fcf8f27ce748752dcffece394f7"
 NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
 RESULT_RE = re.compile(r"^RESULT (\S+) (pass|fail|note) (.*)$")
+# The probe input each check needs (None: always run).
+CHECK_INPUT = {
+    "static-keys": None, "identity": None, "pod-identity": None,
+    "sqs-own": "QUEUE_URL", "sqs-other-environment": "OTHER_QUEUE_URL", "sqs-other-service": "CANARY_QUEUE_URL",
+    "s3-write": "BUCKET", "s3-read": "BUCKET", "s3-delete": "BUCKET",
+    "s3-other-environment": "OTHER_BUCKET", "s3-other-service": "CANARY_BUCKET",
+}
+OPTIONAL = {"s3-cleanup"}  # reported by the service Job when it has a bucket; pass or note
 
 
 class Error(Exception):
@@ -94,6 +112,67 @@ def probe_env(request, service, env, expect, prefix):
         values["CANARY_QUEUE_URL"] = queue_url(CANARY, env)
         values["CANARY_BUCKET"] = bucket(CANARY, "dev")
     return values
+
+
+def required_checks(request, service, env):
+    """The checks each Job must pass, from the request alone: ({role: [check]}, [not applicable, with reason])."""
+    other = "prod" if env == "dev" else "dev"
+    both = other in request.get("environments", [])
+    service_checks = ["static-keys", "identity", "pod-identity"]
+    impostor_checks = ["static-keys", "identity"]
+    skipped = []
+    for kind, wanted, own, extra in (("queue", request.get("queue"), ["sqs-own"], "sqs"),
+                                     ("bucket", request.get("bucket"), ["s3-write", "s3-read", "s3-delete"], "s3")):
+        if not wanted:
+            skipped.append(f"{', '.join(own)}, {extra}-other-environment: the request has no {kind}")
+            continue
+        service_checks += own
+        impostor_checks += own[:1]
+        if both:
+            service_checks.append(f"{extra}-other-environment")
+            impostor_checks.append(f"{extra}-other-environment")
+        else:
+            skipped.append(f"{extra}-other-environment: the request has no {other} environment")
+    # Cross-service: the access-test service's queue and bucket, whatever the request.
+    service_checks += ["sqs-other-service", "s3-other-service"]
+    return {"service": service_checks, "impostor": impostor_checks}, skipped
+
+
+def parse_results(text):
+    """RESULT lines from a Job's log: (results, malformed lines)."""
+    results, malformed = [], []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("RESULT"):
+            continue
+        m = RESULT_RE.match(line)
+        if m:
+            results.append({"check": m.group(1), "result": m.group(2), "detail": m.group(3)})
+        else:
+            malformed.append(line[:200])
+    return results, malformed
+
+
+def evaluate(role, results, malformed, required):
+    """Problems with one Job's results; an empty list means every required check passed."""
+    problems = [f"the {role} Job printed a malformed result: {line!r}" for line in malformed]
+    seen = {}
+    for c in results:
+        seen.setdefault(c["check"], []).append(c["result"])
+    for check, outcomes in sorted(seen.items()):
+        if len(outcomes) > 1:
+            problems.append(f"the {role} Job reported {check} more than once ({', '.join(outcomes)})")
+        elif check in OPTIONAL and role == "service":
+            if outcomes[0] == "fail":
+                problems.append(f"the {role} Job's {check} failed")
+        elif check not in required:
+            problems.append(f"the {role} Job reported an unexpected check {check}")
+        elif outcomes[0] != "pass":
+            problems.append(f"the {role} Job's {check} is {outcomes[0]}, not pass")
+    missing = [c for c in required if c not in seen]
+    if missing:
+        problems.append(f"the {role} Job did not report {missing}")
+    return problems
 
 
 def job_manifest(name, namespace, service_account, env, script):
@@ -146,6 +225,7 @@ class Runner:
         return p
 
     def run_job(self, namespace, manifest):
+        """Runs one Job: (results, malformed result lines, problem or None). Results are kept even if it failed."""
         name = manifest["metadata"]["name"]
         self.kubectl("create", "-f", "-", stdin=json.dumps(manifest))
         self.created.append((namespace, name))
@@ -155,8 +235,10 @@ class Runner:
             job = json.loads(self.kubectl("-n", namespace, "get", "job", name, "-o", "json").stdout)
             if job["metadata"]["uid"] != uid:
                 raise Error(f"Job {name} was replaced while running")
-            done = {c["type"] for c in (job.get("status") or {}).get("conditions") or [] if c.get("status") == "True"}
-            if done & {"Complete", "Failed"}:
+            status = job.get("status") or {}
+            terminal = {c["type"]: c for c in status.get("conditions") or [] if c.get("status") == "True"
+                        and c.get("type") in ("Complete", "Failed")}
+            if terminal:
                 break
             if time.monotonic() > deadline:
                 raise Error(f"Job {name} did not finish within {self.args.timeout}s")
@@ -168,14 +250,24 @@ class Runner:
         if len(owned) != 1:
             raise Error(f"expected one pod owned by Job {name}, found {len(owned)}")
         out = self.kubectl("-n", namespace, "logs", owned[0]["metadata"]["name"], "-c", "probe").stdout
-        results = []
-        for line in out.splitlines():
-            m = RESULT_RE.match(line.strip())
-            if m:
-                results.append({"check": m.group(1), "result": m.group(2), "detail": m.group(3)})
-        if not results:
-            raise Error(f"Job {name} printed no results ({'Failed' if 'Failed' in done else 'Complete'})")
-        return results
+        results, malformed = parse_results(out)
+        # The Job must have completed successfully, whatever its log says.
+        phase = (owned[0].get("status") or {}).get("phase")
+        if len(terminal) > 1:
+            problem = f"Job {name} reports both Complete and Failed"
+        elif "Failed" in terminal:
+            c = terminal["Failed"]
+            problem = f"Job {name} failed ({c.get('reason', 'no reason')}: {str(c.get('message', ''))[:200]})"
+        elif status.get("succeeded") != 1 or status.get("failed"):
+            problem = (f"Job {name} is Complete but has no completion evidence "
+                       f"(succeeded {status.get('succeeded')}, failed {status.get('failed')})")
+        elif phase != "Succeeded":
+            problem = f"Job {name} is Complete but its pod is in phase {phase}"
+        elif not results:
+            problem = f"Job {name} printed no results"
+        else:
+            problem = None
+        return results, malformed, problem
 
     def cleanup(self):
         for namespace, name in reversed(self.created):
@@ -198,6 +290,9 @@ def main(argv):
     if not NAME_RE.match(args.service):
         print("error: --service must be a DNS label", file=sys.stderr)
         return 2
+    if args.service == CANARY:
+        print(f"error: {CANARY} is the cross-service canary; it cannot be checked against itself", file=sys.stderr)
+        return 2
     try:
         request = load_request(args.service)
     except Error as e:
@@ -215,23 +310,29 @@ def main(argv):
     namespace = f"{team}-{args.env}"
     run_id = secrets.token_hex(6)
     prefix = f"_linkly-access-test/{run_id}/"
+    required, skipped = required_checks(request, args.service, args.env)
     report = {"service": args.service, "environment": args.env, "namespace": namespace, "run_id": run_id,
-              "request_issue": request.get("request_issue"), "result": "fail", "jobs": {}}
+              "request_issue": request.get("request_issue"), "result": "fail", "required": required,
+              "not_applicable": skipped, "jobs": {}}
     runner = Runner(args)
+    problems = []
     try:
         sa = chart_fullname(args.service)
         runner.kubectl("-n", namespace, "get", "serviceaccount", sa, "-o", "name")
         for role, account in (("service", sa), ("impostor", "default")):
             env = probe_env(request, args.service, args.env, "service" if role == "service" else "none", prefix)
             name = f"access-test-{role}-{run_id}"
-            report["jobs"][role] = runner.run_job(namespace, job_manifest(name, namespace, account, env, script))
-        checks = [c for results in report["jobs"].values() for c in results]
-        expected = {"static-keys", "identity", "pod-identity"} | ({"sqs-own"} if request.get("queue") else set()) | (
-            {"s3-write", "s3-read", "s3-delete"} if request.get("bucket") else set())
-        missing = expected - {c["check"] for c in report["jobs"]["service"]}
-        if missing:
-            report["error"] = f"the service Job did not report {sorted(missing)}"
-        elif all(c["result"] != "fail" for c in checks):
+            missing_inputs = [c for c in required[role] if CHECK_INPUT.get(c) and CHECK_INPUT[c] not in env]
+            if missing_inputs:
+                raise Error(f"internal error: no probe input for the {role} checks {missing_inputs}")
+            results, malformed, problem = runner.run_job(namespace, job_manifest(name, namespace, account, env, script))
+            report["jobs"][role] = results
+            if problem:
+                raise Error(problem)
+            problems += evaluate(role, results, malformed, required[role])
+        if problems:
+            report["error"] = "; ".join(problems)
+        else:
             report["result"] = "pass"
     except Error as e:
         report["error"] = str(e)
@@ -259,6 +360,8 @@ def markdown(report):
     for job, results in report["jobs"].items():
         for c in results:
             lines.append(f"| {job} | {c['check']} | {c['result']} | {c['detail'].replace('|', '/')} |")
+    if report.get("not_applicable"):
+        lines += ["", "Not applicable: " + "; ".join(report["not_applicable"])]
     if report.get("error"):
         lines += ["", f"Error: {report['error']}"]
     return "\n".join(lines) + "\n"

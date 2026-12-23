@@ -39,6 +39,7 @@ for a in "$@"; do
 done
 op="$1 $2"
 if [ "$op" = "sts get-caller-identity" ]; then
+  [ -z "${FAKE_STS_ERROR:-}" ] || { echo "$FAKE_STS_ERROR" >&2; exit 255; }
   [ -n "$FAKE_ARN" ] || { echo "Unable to locate credentials" >&2; exit 253; }
   echo "$FAKE_ARN"; exit 0
 fi
@@ -53,6 +54,7 @@ if grep -qxF "$op $target" "$FAKE_ALLOW" 2>/dev/null || grep -qxF "$op ${target%
   exit 0
 fi
 [ -z "${FAKE_NOCREDS:-}" ] || { echo "An error occurred (NoCredentials): Unable to locate credentials" >&2; exit 253; }
+[ -z "${FAKE_ERROR:-}" ] || { echo "$FAKE_ERROR" >&2; exit 254; }
 echo "An error occurred (AccessDenied) when calling the operation: not authorized" >&2
 exit 254
 '''
@@ -192,6 +194,35 @@ class Probe(unittest.TestCase):
         self.assertEqual(r["s3-write"][0], "pass")
         self.assertNotIn("s3-cleanup", r)
 
+    # --- a denial must be an authorization error (Eid's review of PR #105) --
+    def test_missing_resources_are_not_denials(self):
+        for error in ("An error occurred (NoSuchBucket) when calling the PutObject operation: The specified bucket does not exist",
+                      "An error occurred (AWS.SimpleQueueService.NonExistentQueue) when calling the GetQueueAttributes operation: "
+                      "The specified queue does not exist or you do not have access to it."):
+            self.run_probe(FAKE_ERROR=error)
+            for check in ("sqs-other-environment", "sqs-other-service", "s3-other-environment", "s3-other-service"):
+                self.assertIn(check, self.failed(), error)
+
+    def test_connectivity_failures_are_not_denials(self):
+        error = 'Could not connect to the endpoint URL: "https://sqs.eu-west-2.amazonaws.com/" (not authorized proxy)'
+        self.run_probe(FAKE_ERROR=error)
+        for check in ("sqs-other-environment", "sqs-other-service", "s3-other-environment", "s3-other-service"):
+            self.assertIn(check, self.failed())
+        self.allow = []
+        self.run_probe(expect="none", arn=f"arn:aws:sts::{ACCT}:assumed-role/linkly-eks-node/i-0123", FAKE_ERROR=error)
+        for check in ("sqs-own", "s3-write", "sqs-other-environment", "s3-other-environment"):
+            self.assertIn(check, self.failed())
+
+    def test_impostor_identity_unknown_is_not_a_pass(self):
+        self.allow = []
+        self.run_probe(expect="none", FAKE_STS_ERROR='Could not connect to the endpoint URL: "https://sts.eu-west-2.amazonaws.com/"')
+        self.assertIn("identity", self.failed())
+
+    def test_impostor_without_credentials_passes(self):
+        self.allow = []
+        r = self.run_probe(expect="none", arn="", AWS_CONTAINER_CREDENTIALS_FULL_URI=None, FAKE_NOCREDS="1")
+        self.assertEqual(self.failed(), [], r)
+
     def test_impostor_with_the_service_role_fails(self):
         self.run_probe(expect="none")
         self.assertIn("identity", self.failed())
@@ -220,12 +251,24 @@ elif argv[2:4] == ["get", "job"]:
     n = state["polls"].get(name, 0)
     state["polls"][name] = n + 1
     uid = "uid-" + name if not (mode == "replaced" and n >= 1) else "other"
-    cond = [] if (n < 2 or mode == "hang") else [{"type": "Complete", "status": "True"}]
-    out = json.dumps({"metadata": {"uid": uid}, "status": {"conditions": cond}})
+    status = {"conditions": []}
+    if n >= 2 and mode != "hang":
+        terminal = {"failed": ["Failed"], "deadline": ["Failed"], "contradictory": ["Complete", "Failed"]}.get(mode, ["Complete"])
+        status["conditions"] = [{"type": t, "status": "True", "reason": "DeadlineExceeded" if mode == "deadline" else
+                                 "BackoffLimitExceeded"} for t in terminal]
+        if mode in ("failed", "deadline"):
+            status["failed"] = 1
+        elif mode == "contradictory":
+            status.update(succeeded=1, failed=1)
+        elif mode != "no-succeeded":
+            status["succeeded"] = 1
+    out = json.dumps({"metadata": {"uid": uid}, "status": status})
 elif argv[2:4] == ["get", "pods"]:
     name = argv[5].split("=", 1)[1]
-    pods = [{"metadata": {"name": name + "-x", "ownerReferences": [{"uid": "uid-" + name}]}},
-            {"metadata": {"name": name + "-lookalike", "ownerReferences": [{"uid": "someone-else"}]}}]
+    phase = "Failed" if mode in ("failed", "pod-failed") else "Succeeded"
+    pods = [{"metadata": {"name": name + "-x", "ownerReferences": [{"uid": "uid-" + name}]}, "status": {"phase": phase}},
+            {"metadata": {"name": name + "-lookalike", "ownerReferences": [{"uid": "someone-else"}]},
+             "status": {"phase": "Succeeded"}}]
     out = json.dumps({"items": pods})
 elif argv[2] == "logs":
     role = "service" if "-service-" in argv[3] else "impostor"
@@ -237,9 +280,16 @@ print(out)
 sys.exit(rc)
 '''
 
-SERVICE_OK = "\n".join(f"RESULT {c} pass ok" for c in (
-    "static-keys", "identity", "pod-identity", "sqs-own", "s3-write", "s3-read", "s3-delete")) + "\nRESULT s3-cleanup note lifecycle\n"
-IMPOSTOR_OK = "RESULT identity pass ok\nRESULT sqs-own pass denied\nRESULT s3-write pass denied\n"
+# Every check eid-python-demo (dev and prod, queue and bucket) needs in dev.
+SERVICE_CHECKS = ("static-keys", "identity", "pod-identity", "sqs-own", "sqs-other-environment", "sqs-other-service",
+                  "s3-write", "s3-read", "s3-delete", "s3-other-environment", "s3-other-service")
+IMPOSTOR_CHECKS = ("static-keys", "identity", "sqs-own", "sqs-other-environment", "s3-write", "s3-other-environment")
+SERVICE_OK = "\n".join(f"RESULT {c} pass ok" for c in SERVICE_CHECKS) + "\nRESULT s3-cleanup note lifecycle\n"
+IMPOSTOR_OK = "\n".join(f"RESULT {c} pass denied" for c in IMPOSTOR_CHECKS) + "\n"
+
+
+def without(logs, check):
+    return "".join(line + "\n" for line in logs.splitlines() if not line.startswith(f"RESULT {check} "))
 
 
 class Driver(unittest.TestCase):
@@ -263,7 +313,7 @@ class Driver(unittest.TestCase):
                            capture_output=True, text=True, env={**os.environ, "FAKE_STATE": self.state_file})
         with open(self.state_file) as fh:
             self.state = json.load(fh)
-        self.rc = p.returncode
+        self.rc, self.stderr = p.returncode, p.stderr
         self.report = json.loads(p.stdout) if p.stdout.strip().startswith("{") else None
         self.markdown = ""
         if os.path.exists(md):
@@ -303,6 +353,106 @@ class Driver(unittest.TestCase):
         self.assertEqual(self.rc, 1)
         self.assertIn("did not report", self.report["error"])
 
+    def assert_fails_cleanly(self, text):
+        self.assertEqual(self.rc, 1, self.report)
+        self.assertEqual(self.report["result"], "fail")
+        self.assertIn(text, self.report["error"])
+        self.assertEqual(self.state["jobs"], {})
+        self.assertIn("**FAIL**", self.markdown)
+
+    # --- Job outcome (Eid's review of PR #105, first defect) ---------------
+    def test_failed_job_with_passing_logs_fails(self):
+        self.run_driver(mode="failed")
+        self.assert_fails_cleanly("failed")
+        self.assertIn("BackoffLimitExceeded", self.report["error"])
+        self.assertEqual(len(self.report["jobs"]["service"]), len(SERVICE_CHECKS) + 1)  # results kept for the report
+
+    def test_deadline_exceeded_job_fails(self):
+        self.run_driver(mode="deadline")
+        self.assert_fails_cleanly("DeadlineExceeded")
+
+    def test_contradictory_job_conditions_fail(self):
+        self.run_driver(mode="contradictory")
+        self.assert_fails_cleanly("both Complete and Failed")
+
+    def test_complete_without_a_succeeded_pod_count_fails(self):
+        self.run_driver(mode="no-succeeded")
+        self.assert_fails_cleanly("no completion evidence")
+
+    def test_failed_pod_fails(self):
+        self.run_driver(mode="pod-failed")
+        self.assert_fails_cleanly("phase Failed")
+
+    # --- required checks (Eid's review of PR #105, second defect) ----------
+    def test_impostor_that_only_reports_identity_fails(self):
+        self.run_driver(logs={"service": SERVICE_OK, "impostor": "RESULT identity pass ok\n"})
+        self.assert_fails_cleanly("impostor Job did not report")
+        for check in ("sqs-own", "s3-write", "sqs-other-environment", "s3-other-environment", "static-keys"):
+            self.assertIn(check, self.report["error"])
+
+    def test_every_required_check_is_needed(self):
+        for role, logs, checks in (("service", SERVICE_OK, SERVICE_CHECKS), ("impostor", IMPOSTOR_OK, IMPOSTOR_CHECKS)):
+            for check in checks:
+                both = {"service": SERVICE_OK, "impostor": IMPOSTOR_OK, role: without(logs, check)}
+                self.run_driver(logs=both)
+                self.assertEqual(self.rc, 1, f"{role} without {check}")
+                self.assertIn(f"{role} Job did not report ['{check}']", self.report["error"])
+
+    def test_a_note_does_not_count_as_a_pass(self):
+        self.run_driver(logs={"service": SERVICE_OK.replace("RESULT sqs-other-service pass", "RESULT sqs-other-service note"),
+                              "impostor": IMPOSTOR_OK})
+        self.assert_fails_cleanly("sqs-other-service")
+
+    def test_failed_impostor_check_fails(self):
+        self.run_driver(logs={"service": SERVICE_OK, "impostor": IMPOSTOR_OK.replace("s3-write pass", "s3-write fail")})
+        self.assert_fails_cleanly("s3-write")
+
+    def test_duplicate_or_contradictory_results_fail(self):
+        for extra in ("RESULT sqs-own pass ok\n", "RESULT sqs-own fail allowed\n"):
+            self.run_driver(logs={"service": SERVICE_OK, "impostor": IMPOSTOR_OK + extra})
+            self.assert_fails_cleanly("more than once")
+
+    def test_malformed_result_line_fails(self):
+        self.run_driver(logs={"service": SERVICE_OK + "RESULT sqs-own maybe\n", "impostor": IMPOSTOR_OK})
+        self.assert_fails_cleanly("malformed")
+
+    def test_unexpected_check_fails(self):
+        self.run_driver(logs={"service": SERVICE_OK, "impostor": IMPOSTOR_OK + "RESULT s3-read pass ok\n"})
+        self.assert_fails_cleanly("unexpected")
+
+    def test_cleanup_result_is_reported_but_optional(self):
+        self.run_driver(logs={"service": without(SERVICE_OK, "s3-cleanup"), "impostor": IMPOSTOR_OK})
+        self.assertEqual(self.rc, 0, self.report)
+
+    def test_cleanup_failure_fails(self):
+        self.run_driver(logs={"service": SERVICE_OK.replace("s3-cleanup note", "s3-cleanup fail"), "impostor": IMPOSTOR_OK})
+        self.assert_fails_cleanly("s3-cleanup")
+
+    def test_report_lists_the_required_matrix(self):
+        r = self.run_driver()
+        self.assertEqual(sorted(r["required"]["service"]), sorted(SERVICE_CHECKS))
+        self.assertEqual(sorted(r["required"]["impostor"]), sorted(IMPOSTOR_CHECKS))
+        self.assertEqual(r["not_applicable"], [])
+
+    def test_required_matrix_comes_from_the_request(self):
+        req = {"team": "growth", "environments": ["dev"], "queue": True, "bucket": False}
+        required, skipped = vsa.required_checks(req, "orders", "dev")
+        self.assertEqual(sorted(required["service"]), ["identity", "pod-identity", "s3-other-service", "sqs-other-service",
+                                                       "sqs-own", "static-keys"])
+        self.assertEqual(sorted(required["impostor"]), ["identity", "sqs-own", "static-keys"])
+        self.assertTrue(any("sqs-other-environment" in s and "prod" in s for s in skipped), skipped)
+        # The probe is given an input for every required check.
+        for role, expect in (("service", "service"), ("impostor", "none")):
+            env = vsa.probe_env(req, "orders", "dev", expect, PREFIX)
+            for check in required[role]:
+                needs = vsa.CHECK_INPUT.get(check)
+                self.assertTrue(needs is None or needs in env, (role, check))
+
+    def test_the_canary_service_cannot_be_verified_against_itself(self):
+        self.run_driver(service="access-test")
+        self.assertEqual(self.rc, 2)
+        self.assertIn("cross-service canary", self.stderr)
+
     def test_job_timeout_fails_and_cleans_up(self):
         self.run_driver(mode="hang")
         self.assertEqual(self.rc, 1)
@@ -341,11 +491,6 @@ class Driver(unittest.TestCase):
         self.assertLessEqual(job["spec"]["activeDeadlineSeconds"], 300)
         self.assertIn("ttlSecondsAfterFinished", job["spec"])
 
-    def test_canary_service_does_not_test_itself_as_other_service(self):
-        env = vsa.probe_env({"team": "links", "environments": ["dev", "prod"], "queue": True, "bucket": False},
-                            "access-test", "dev", "service", PREFIX)
-        self.assertNotIn("CANARY_QUEUE_URL", env)
-        self.assertNotIn("BUCKET", env)
 
 
 if __name__ == "__main__":
