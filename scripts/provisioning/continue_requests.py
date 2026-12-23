@@ -7,11 +7,14 @@ repository and publishing role now exist. For each request not yet continued:
 
 1. check the service repository is still the one its manifest trusts,
 2. mark the repository ready to publish (repository variable PUBLISH_READY),
-3. start the repository's CI on main, which publishes the first image,
+3. start the repository's CI on main, which publishes the first image, unless
+   an earlier attempt already started it,
 4. record infrastructure_applied in the request's progress and status.
 
 Recorded requests, and requests whose image is already published, are skipped,
-so a rerun or a manual recovery run of Terraform Resources repeats nothing.
+so a rerun or a manual recovery run of Terraform Resources repeats nothing. If
+an earlier attempt started CI but failed before recording progress, the retry
+finds that run and only records progress: publishing never starts twice.
 One failing request does not stop the others; the run fails at the end.
 
 Tokens: GH_TOKEN is the workflow token, used only for progress and status,
@@ -99,6 +102,22 @@ def mark_ready(service):
         repo_api(f"{endpoint}/PUBLISH_READY", method="PATCH", payload=payload)
 
 
+def publish_already_started(service):
+    """True if a platform-started CI run on main is running, queued or passed.
+
+    Only workflow_dispatch runs are counted: the platform is what starts them.
+    A run that failed or was cancelled does not count, so a retry starts a new
+    one. Fails closed: if the runs cannot be listed, the API error stops this
+    request before anything is started.
+    """
+    runs = repo_api(f"repos/{ORG}/{service}/actions/workflows/{WORKFLOW}/runs"
+                    "?event=workflow_dispatch&branch=main&per_page=100")
+    return any(
+        run.get("status") != "completed" or run.get("conclusion") == "success"
+        for run in runs.get("workflow_runs", [])
+    )
+
+
 def continue_request(service, manifest, run_url, run_id):
     """Continue one request. Returns what happened, for the log."""
     issue = manifest["request_issue"]
@@ -117,8 +136,14 @@ def continue_request(service, manifest, run_url, run_id):
         raise ValueError("Service repository is archived")
 
     mark_ready(service)
-    repo_api(f"repos/{ORG}/{service}/actions/workflows/{WORKFLOW}/dispatches",
-             method="POST", payload={"ref": "main"})
+    # Progress is recorded after CI starts. If recording failed last time, CI is
+    # already running or done: record progress now without starting it again.
+    if publish_already_started(service):
+        outcome = "publish already started"
+    else:
+        repo_api(f"repos/{ORG}/{service}/actions/workflows/{WORKFLOW}/dispatches",
+                 method="POST", payload={"ref": "main"})
+        outcome = "publish started"
     record_success(issue, "infrastructure_applied", run_url)
 
     # The status comment is for people; a failure here must not undo the above.
@@ -126,7 +151,7 @@ def continue_request(service, manifest, run_url, run_id):
         update_status(issue, "resources", "success", "resources", run_id)
     except (ValueError, KeyError, subprocess.CalledProcessError) as error:
         print(f"::warning::{service}: status comment not updated ({type(error).__name__}).")
-    return "publish started"
+    return outcome
 
 
 def main():

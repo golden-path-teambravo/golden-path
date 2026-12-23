@@ -25,13 +25,20 @@ def progress(*done):
 
 
 class FakeGitHub:
-    """Records service repository calls; the variable starts missing."""
+    """Records service repository calls; the variable starts missing.
 
-    def __init__(self, repo=REPO, variable=None):
+    A dispatch adds a queued workflow_dispatch run, as GitHub does.
+    """
+
+    def __init__(self, repo=REPO, variable=None, runs=None):
         self.repo, self.variable, self.calls = dict(repo), variable, []
+        self.runs = list(runs or [])
 
     def __call__(self, endpoint, method="GET", payload=None):
         self.calls.append((method, endpoint, payload))
+        if "/actions/workflows/ci.yml/runs?" in endpoint and method == "GET":
+            self.assert_dispatch_runs_only(endpoint)
+            return {"workflow_runs": self.runs}
         if endpoint == "repos/golden-path-teambravo/orders" and method == "GET":
             return self.repo
         if endpoint.endswith("/actions/variables/PUBLISH_READY") and method == "GET":
@@ -45,8 +52,13 @@ class FakeGitHub:
             self.variable = payload["value"]
             return {}
         if endpoint.endswith("/actions/workflows/ci.yml/dispatches") and method == "POST":
+            self.runs.append({"status": "queued", "conclusion": None})
             return {}
         raise AssertionError((method, endpoint))
+
+    @staticmethod
+    def assert_dispatch_runs_only(endpoint):
+        assert "event=workflow_dispatch" in endpoint and "branch=main" in endpoint, endpoint
 
     def dispatched(self):
         return [call for call in self.calls if call[1].endswith("/dispatches")]
@@ -77,6 +89,58 @@ class ContinueRequest(unittest.TestCase):
         self.run_one(github, progress())
         methods = [(method, endpoint.rsplit("/", 1)[-1]) for method, endpoint, _ in github.calls]
         self.assertLess(methods.index(("POST", "variables")), methods.index(("POST", "dispatches")))
+
+    def test_retry_after_progress_failed_does_not_publish_twice(self):
+        # Regression (#107 review): CI started, then saving progress failed.
+        github = FakeGitHub()
+        with mock.patch.object(cont, "repo_api", side_effect=github), \
+             mock.patch.object(cont, "read_progress", return_value=progress()), \
+             mock.patch.object(cont, "record_success", side_effect=subprocess.CalledProcessError(1, "gh")), \
+             mock.patch.object(cont, "update_status"):
+            with self.assertRaises(subprocess.CalledProcessError):
+                cont.continue_request("orders", MANIFEST, RUN_URL, "777")
+        self.assertEqual(len(github.dispatched()), 1)
+
+        # The retry finds the run already started and only records progress.
+        result, record, _ = self.run_one(github, progress())
+        self.assertEqual(result, "publish already started")
+        self.assertEqual(len(github.dispatched()), 1)
+        record.assert_called_once_with(101, "infrastructure_applied", RUN_URL)
+
+    def test_running_or_passed_run_is_not_started_again(self):
+        for run in ({"status": "in_progress", "conclusion": None},
+                    {"status": "completed", "conclusion": "success"}):
+            with self.subTest(run=run):
+                github = FakeGitHub(runs=[run])
+                result, record, _ = self.run_one(github, progress())
+                self.assertEqual(result, "publish already started")
+                self.assertEqual(github.dispatched(), [])
+                record.assert_called_once()
+
+    def test_failed_or_cancelled_run_is_started_again(self):
+        for conclusion in ("failure", "cancelled"):
+            with self.subTest(conclusion=conclusion):
+                github = FakeGitHub(runs=[{"status": "completed", "conclusion": conclusion}])
+                result, _, _ = self.run_one(github, progress())
+                self.assertEqual(result, "publish started")
+                self.assertEqual(len(github.dispatched()), 1)
+
+    def test_runs_that_cannot_be_listed_start_nothing(self):
+        github = FakeGitHub()
+
+        def failing(endpoint, method="GET", payload=None):
+            if "/runs?" in endpoint:
+                raise subprocess.CalledProcessError(1, "gh", stderr="HTTP 502")
+            return github(endpoint, method, payload)
+
+        with mock.patch.object(cont, "repo_api", side_effect=failing), \
+             mock.patch.object(cont, "read_progress", return_value=progress()), \
+             mock.patch.object(cont, "record_success") as record, \
+             mock.patch.object(cont, "update_status"):
+            with self.assertRaises(subprocess.CalledProcessError):
+                cont.continue_request("orders", MANIFEST, RUN_URL, "777")
+        self.assertEqual(github.dispatched(), [])
+        record.assert_not_called()
 
     def test_existing_variable_is_corrected_and_true_is_left_alone(self):
         github = FakeGitHub(variable="false")
