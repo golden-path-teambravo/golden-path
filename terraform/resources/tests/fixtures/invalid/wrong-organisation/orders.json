@@ -1,0 +1,10 @@
+{
+  "team": "links",
+  "environments": [
+    "dev"
+  ],
+  "queue": true,
+  "bucket": false,
+  "request_issue": 7,
+  "github_repository": "someone-else@111111111/orders@1"
+}
