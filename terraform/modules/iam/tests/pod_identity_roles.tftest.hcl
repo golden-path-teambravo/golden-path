@@ -150,6 +150,15 @@ override_resource {
 }
 
 override_resource {
+  target = aws_iam_role.external_dns
+  values = { arn = "arn:aws:iam::111122223333:role/linkly-external-dns-role" }
+}
+
+override_resource {
+  target = aws_iam_role_policy.external_dns
+}
+
+override_resource {
   target = aws_iam_role_policy_attachment.eks_cluster
 }
 
@@ -380,4 +389,152 @@ override_resource {
 
 override_resource {
   target = aws_iam_role_policy.ecr_image_reader
+}
+
+# No project zone: no ExternalDNS role (the runs above also check that it is not passable)
+run "external_dns_absent_without_zone" {
+  command = apply
+
+  assert {
+    condition     = length(aws_iam_role.external_dns) == 0 && output.external_dns_role_arn == null
+    error_message = "No ExternalDNS role may exist before the project zone."
+  }
+}
+
+# With the project zone (TEAMBRAVO-85)
+run "external_dns_role" {
+  command = apply
+
+  variables {
+    external_dns_zone = {
+      arn    = "arn:aws:route53:::hostedzone/Z0123456789ABCDEFGHIJ"
+      domain = "linkly.test"
+    }
+    expected_pod_identity_roles = [
+      "arn:aws:iam::111122223333:role/linkly-hello-worker-role",
+      "arn:aws:iam::111122223333:role/linkly-sqs-monitoring-role",
+      "arn:aws:iam::111122223333:role/linkly-aws-load-balancer-controller-role",
+      "arn:aws:iam::111122223333:role/linkly-external-dns-role",
+    ]
+    expected_passable_roles = [
+      "arn:aws:iam::111122223333:role/linkly-eks-cluster-role",
+      "arn:aws:iam::111122223333:role/linkly-eks-node-role",
+      "arn:aws:iam::111122223333:role/linkly-vpc-cni-role",
+      "arn:aws:iam::111122223333:role/linkly-hello-worker-role",
+      "arn:aws:iam::111122223333:role/linkly-sqs-monitoring-role",
+      "arn:aws:iam::111122223333:role/linkly-aws-load-balancer-controller-role",
+      "arn:aws:iam::111122223333:role/linkly-external-dns-role",
+    ]
+  }
+
+  assert {
+    condition     = length(aws_iam_policy.foundation_boundary.policy) <= 6144
+    error_message = "With the ExternalDNS role the foundation boundary is ${length(aws_iam_policy.foundation_boundary.policy)} characters, over the 6,144 IAM limit."
+  }
+
+  # The same PassRole rules as above, now with three Pod Identity roles
+  assert {
+    condition = toset(flatten([
+      for s in jsondecode(aws_iam_policy.foundation_boundary.policy).Statement : flatten([s.Resource])
+      if s.Effect == "Allow" && contains(flatten([s.Action]), "iam:PassRole") &&
+      toset(flatten([try(s.Condition.StringEquals["iam:PassedToService"], [])])) == toset(["pods.eks.amazonaws.com"])
+    ])) == toset(var.expected_pod_identity_roles)
+    error_message = "The boundary must let the ExternalDNS role be passed to EKS Pod Identity only."
+  }
+  assert {
+    condition = anytrue([
+      for s in jsondecode(aws_iam_policy.foundation_boundary.policy).Statement :
+      s.Effect == "Deny" && contains(flatten([s.Action]), "iam:PassRole") &&
+      toset(flatten([try(s.NotResource, [])])) == toset(var.expected_passable_roles)
+    ])
+    error_message = "The boundary deny list must match the approved roles."
+  }
+  assert {
+    condition = toset(flatten([
+      for s in jsondecode(aws_iam_role_policy.terraform_apply.policy).Statement : flatten([s.Resource])
+      if s.Effect == "Allow" && contains(flatten([s.Action]), "iam:PassRole")
+    ])) == toset(var.expected_passable_roles)
+    error_message = "The apply policy PassRole list must match the approved roles."
+  }
+
+  assert {
+    condition = (
+      jsondecode(aws_iam_role.external_dns[0].assume_role_policy).Statement[0].Principal.Service == "pods.eks.amazonaws.com" &&
+      jsondecode(aws_iam_role.external_dns[0].assume_role_policy).Statement[0].Condition.StringEquals["aws:RequestTag/kubernetes-namespace"] == "external-dns" &&
+      jsondecode(aws_iam_role.external_dns[0].assume_role_policy).Statement[0].Condition.StringEquals["aws:RequestTag/kubernetes-service-account"] == "external-dns" &&
+      jsondecode(aws_iam_role.external_dns[0].assume_role_policy).Statement[0].Condition.StringEquals["aws:RequestTag/eks-cluster-name"] == "linkly-eks"
+    )
+    error_message = "The ExternalDNS role must trust only Pod Identity for external-dns/external-dns in linkly-eks."
+  }
+
+  # Exactly three actions: the Route 53 calls ExternalDNS v0.24.0 makes
+  assert {
+    condition = toset(flatten([
+      for s in jsondecode(aws_iam_role_policy.external_dns[0].policy).Statement : flatten([s.Action])
+    ])) == toset(["route53:ListHostedZones", "route53:ListResourceRecordSets", "route53:ChangeResourceRecordSets"])
+    error_message = "The ExternalDNS policy must grant exactly ListHostedZones, ListResourceRecordSets and ChangeResourceRecordSets."
+  }
+
+  # Only ListHostedZones (no resource-level support) may use "*"; nothing uses a wildcard zone
+  assert {
+    condition = alltrue([
+      for s in jsondecode(aws_iam_role_policy.external_dns[0].policy).Statement :
+      flatten([s.Action]) == ["route53:ListHostedZones"] ? flatten([s.Resource]) == ["*"] :
+      flatten([s.Resource]) == ["arn:aws:route53:::hostedzone/Z0123456789ABCDEFGHIJ"]
+    ])
+    error_message = "Record actions must be limited to the exact project zone ARN."
+  }
+
+  assert {
+    condition = alltrue([
+      for s in jsondecode(aws_iam_role_policy.external_dns[0].policy).Statement :
+      toset(flatten([s.Condition["ForAllValues:StringEquals"]["route53:ChangeResourceRecordSetsRecordTypes"]])) == toset(["A", "AAAA", "TXT"]) &&
+      flatten([s.Condition["ForAllValues:StringLike"]["route53:ChangeResourceRecordSetsNormalizedRecordNames"]]) == ["*.linkly.test"] &&
+      s.Condition["Null"]["route53:ChangeResourceRecordSetsRecordTypes"] == "false" &&
+      s.Condition["Null"]["route53:ChangeResourceRecordSetsNormalizedRecordNames"] == "false"
+      if contains(flatten([s.Action]), "route53:ChangeResourceRecordSets")
+    ])
+    error_message = "Record changes must be limited to A, AAAA and TXT records inside the project domain."
+  }
+}
+
+run "external_dns_rejects_wildcard_zone" {
+  command = plan
+
+  variables {
+    external_dns_zone = {
+      arn    = "arn:aws:route53:::hostedzone/*"
+      domain = "linkly.test"
+    }
+  }
+
+  expect_failures = [var.external_dns_zone]
+}
+
+# The domain is used as the record-name condition, so a wildcard or a
+# non-normalised name (uppercase, trailing dot) would widen or break it.
+run "external_dns_rejects_wildcard_domain" {
+  command = plan
+
+  variables {
+    external_dns_zone = {
+      arn    = "arn:aws:route53:::hostedzone/Z0123456789ABCDEFGHIJ"
+      domain = "*.linkly.test"
+    }
+  }
+
+  expect_failures = [var.external_dns_zone]
+}
+
+run "external_dns_rejects_unnormalised_domain" {
+  command = plan
+
+  variables {
+    external_dns_zone = {
+      arn    = "arn:aws:route53:::hostedzone/Z0123456789ABCDEFGHIJ"
+      domain = "Linkly.test."
+    }
+  }
+
+  expect_failures = [var.external_dns_zone]
 }

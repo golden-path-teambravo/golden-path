@@ -1,6 +1,7 @@
-# Offline checks of the project domain in foundation (TEAMBRAVO-84). Plan only,
-# with fake credentials: the account lookup is overridden, so a plan that read
-# any other AWS resource would fail. Run from terraform/foundation:
+# Offline checks of the project domain in foundation (TEAMBRAVO-84,
+# TEAMBRAVO-85). Plan only, with fake credentials: the account lookup is
+# overridden, so a plan that read any other AWS resource would fail. Run from
+# terraform/foundation:
 #   terraform init -backend=false && terraform test
 
 provider "aws" {
@@ -31,7 +32,7 @@ run "agreed_domain_plans_its_zone" {
   }
 }
 
-run "no_domain_creates_no_zone" {
+run "no_domain_creates_no_zone_or_external_dns_role" {
   command = plan
 
   variables {
@@ -44,5 +45,10 @@ run "no_domain_creates_no_zone" {
       output.project_zone_name == null && length(output.project_zone_name_servers) == 0
     )
     error_message = "Without project_domain, foundation must not create a hosted zone."
+  }
+
+  assert {
+    condition     = output.external_dns_role_arn == null
+    error_message = "Without project_domain, foundation must not create the ExternalDNS role."
   }
 }
