@@ -63,11 +63,6 @@ output "resources_boundary_arn" {
   value       = module.iam.resources_boundary_arn
 }
 
-output "ecr_publisher_role_arns" {
-  description = "IAM role ARNs for service-specific ECR publishing"
-  value       = module.iam.ecr_publisher_role_arns
-}
-
 output "service_boundary_arn" {
   description = "ARN of the permissions boundary required on service roles"
   value       = module.iam.service_boundary_arn
@@ -91,4 +86,9 @@ output "project_zone_name" {
 output "project_zone_name_servers" {
   description = "Name servers to set at the domain registrar, or an empty list when no domain is set"
   value       = module.dns_zone.name_servers
+}
+
+output "external_dns_role_arn" {
+  description = "ARN of the ExternalDNS Pod Identity role, or null until the project zone exists"
+  value       = module.iam.external_dns_role_arn
 }

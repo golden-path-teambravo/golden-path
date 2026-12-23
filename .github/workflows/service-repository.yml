@@ -483,81 +483,15 @@ jobs:
                 'setup' }}
         run: python3 -m scripts.provisioning.request_status "$ISSUE" setup "$STATUS_OUTCOME" "$STATUS_REASON"
 
-  request-ecr:
-    name: Propose ECR Infrastructure
+  # One reviewed PR sets up all of the service's AWS infrastructure: its ECR
+  # repository and publishing role always, plus any requested SQS/S3.
+  request-resources:
+    name: Propose Service AWS Infrastructure
     needs: create
     if: >-
       github.repository == 'golden-path-teambravo/golden-path' &&
       github.ref == 'refs/heads/main' &&
       needs.create.result == 'success'
-    runs-on: ubuntu-24.04
-    environment: self-service
-    # The workflow token only reads code and records progress; the App token opens the PR.
-    permissions:
-      contents: read
-      issues: write
-    env:
-      SERVICE: ${{ needs.create.outputs.service }}
-      TEAM: ${{ needs.create.outputs.team }}
-      REPOSITORY: ${{ needs.create.outputs.github_repository }}
-    steps:
-      - name: Checkout Platform Automation
-        id: ecr-checkout
-        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
-        with:
-          persist-credentials: false
-
-      - name: Report ECR Started
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARGOCD_DASHBOARD_URL: ${{ vars.ARGOCD_DASHBOARD_URL }}
-        run: python3 -m scripts.provisioning.request_status "$ISSUE" ecr in_progress ecr
-
-      - name: Checkout Platform Main for ECR PR
-        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
-        with:
-          ref: main
-          path: ecr-platform
-          fetch-depth: 0
-          persist-credentials: false
-
-      # A PR opened by a GitHub App triggers Terraform CI; one opened with GITHUB_TOKEN does not,
-      # and the repository does not allow GITHUB_TOKEN to open PRs.
-      - name: Create ECR Request Token
-        id: ecr-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          app-id: ${{ vars.PLATFORM_PR_APP_ID }}
-          private-key: ${{ secrets.PLATFORM_PR_PRIVATE_KEY }}
-          owner: ${{ env.ORG }}
-          repositories: golden-path
-          permission-contents: write
-          permission-pull-requests: write
-
-      - name: Propose ECR Request
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_TOKEN: ${{ steps.ecr-token.outputs.token }}
-        run: bash scripts/provisioning/propose_ecr_request.sh "$ISSUE" "$SERVICE" "$TEAM" "$REPOSITORY"
-
-      - name: Report ECR Result
-        continue-on-error: true
-        if: always() && !cancelled() && steps.ecr-checkout.outcome == 'success'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARGOCD_DASHBOARD_URL: ${{ vars.ARGOCD_DASHBOARD_URL }}
-          STATUS_OUTCOME: ${{ job.status }}
-        run: python3 -m scripts.provisioning.request_status "$ISSUE" ecr "$STATUS_OUTCOME" ecr
-
-
-  request-resources:
-    name: Propose Optional AWS Resources
-    # Run after ECR progress has been saved, avoiding concurrent progress writes.
-    needs: [create, request-ecr]
-    if: >-
-      needs.create.result == 'success' && needs.request-ecr.result == 'success' &&
-      toJSON(fromJSON(needs.create.outputs.request_json).aws_resources) != '[]'
     runs-on: ubuntu-24.04
     environment: self-service
     permissions:
@@ -597,7 +531,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR_TOKEN: ${{ steps.resource-token.outputs.token }}
-        run: bash scripts/provisioning/propose_resource_request.sh "$ISSUE" "$RUNNER_TEMP/service.json"
+          REPOSITORY: ${{ needs.create.outputs.github_repository }}
+        run: bash scripts/provisioning/propose_resource_request.sh "$ISSUE" "$RUNNER_TEMP/service.json" "$REPOSITORY"
 
       - name: Report Resource Request Result
         if: always()

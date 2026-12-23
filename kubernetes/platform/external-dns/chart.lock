@@ -1,0 +1,4 @@
+# ExternalDNS chart for scripts/enable-external-dns.sh (TEAMBRAVO-85), same
+# format as ../charts.lock: release namespace chart version repository sha256.
+# Not in ../charts.lock on purpose: the platform bootstrap never installs it.
+external-dns external-dns external-dns 1.24.0 https://kubernetes-sigs.github.io/external-dns/ ebd3e13e32fca4aabf9d07090cca8c4bf4f73bcc89e5254e5650388bdac2e34a

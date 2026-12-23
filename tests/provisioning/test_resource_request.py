@@ -15,6 +15,10 @@ ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "terraform" / "resources" / "tests" / "fixtures"
 
 
+def repo(service="orders", repository_id=1):
+    return f"golden-path-teambravo@363236741/{service}@{repository_id}"
+
+
 def config(service="orders", team="links", language="go", service_type="web",
            environments=("dev",), resources=("queue",)):
     return {
@@ -56,16 +60,35 @@ class TestBuildManifest(unittest.TestCase):
         self.assertEqual((manifest["queue"], manifest["bucket"]), (True, True))
 
     def test_manifest_fields_are_exactly_the_terraform_schema(self):
-        _, manifest = rr.build_manifest(config(), 101)
+        _, manifest = rr.build_manifest(config(), 101, repo())
         self.assertEqual(sorted(manifest),
-                         ["bucket", "environments", "queue", "request_issue", "team"])
+                         ["bucket", "environments", "github_repository", "queue",
+                          "request_issue", "team"])
+        self.assertEqual(manifest["github_repository"], repo())
+
+    def test_only_the_services_own_repository_may_publish(self):
+        for repository in (
+            repo("payments"),
+            "someone-else@111111111/orders@1",
+            "golden-path-teambravo@363236741/orders@0",
+            "golden-path-teambravo@363236741/orders",
+            "golden-path-teambravo/orders@1",
+            repo() + "\n",
+            "",
+            7,
+        ):
+            with self.subTest(repository=repository):
+                with self.assertRaisesRegex(ValueError, "repository"):
+                    rr.build_manifest(config(), 101, repository)
 
     def test_requester_is_not_copied_into_the_manifest(self):
         _, manifest = rr.build_manifest(config(), 101)
         self.assertNotIn("someone", json.dumps(manifest))
 
-    def test_no_resources_produces_no_manifest(self):
-        self.assertIsNone(rr.build_manifest(config(resources=()), 101))
+    def test_no_resources_still_produces_a_manifest(self):
+        # Every service gets its ECR repository and publishing role.
+        _, manifest = rr.build_manifest(config(resources=()), 101, repo())
+        self.assertEqual((manifest["queue"], manifest["bucket"]), (False, False))
 
     def test_bucket_name_lengths(self):
         name38 = "bucket-name-limit-is-thirty-eight-char"
@@ -138,12 +161,13 @@ class TestBuildManifest(unittest.TestCase):
         rr.build_manifest(config(service_type="worker", resources=("queue", "bucket")), 1)
 
     def test_other_worker_types_are_not_assumed_to_need_sqs(self):
-        result = rr.build_manifest(
+        _, manifest = rr.build_manifest(
             config(language="python", service_type="worker", resources=()), 1)
-        self.assertIsNone(result)
+        self.assertFalse(manifest["queue"])
 
     def test_web_services_may_request_nothing(self):
-        self.assertIsNone(rr.build_manifest(config(resources=()), 1))
+        _, manifest = rr.build_manifest(config(resources=()), 1)
+        self.assertEqual((manifest["queue"], manifest["bucket"]), (False, False))
 
 
 class TestServiceAccountName(unittest.TestCase):
@@ -178,30 +202,36 @@ class TestWriteManifest(unittest.TestCase):
         self.directory = Path(temporary.name)
 
     def test_writes_canonical_json(self):
-        path = rr.write_manifest(self.directory, config(), 101)
+        path = rr.write_manifest(self.directory, config(), 101, repo())
         self.assertEqual(path.name, "orders.json")
         self.assertEqual(path.read_bytes(), (
-            b'{\n  "team": "links",\n  "environments": [\n    "dev"\n  ],\n'
+            b'{\n  "github_repository": "golden-path-teambravo@363236741/orders@1",\n'
+            b'  "team": "links",\n  "environments": [\n    "dev"\n  ],\n'
             b'  "queue": true,\n  "bucket": false,\n  "request_issue": 101\n}\n'
         ))
 
-    def test_no_resources_writes_nothing(self):
-        self.assertIsNone(rr.write_manifest(self.directory, config(resources=()), 101))
+    def test_no_resources_writes_an_image_only_manifest(self):
+        path = rr.write_manifest(self.directory, config(resources=()), 101, repo())
+        self.assertEqual(json.loads(path.read_text())["github_repository"], repo())
+
+    def test_a_repository_is_required_to_write(self):
+        with self.assertRaisesRegex(ValueError, "repository"):
+            rr.write_manifest(self.directory, config(), 101, None)
         self.assertEqual(list(self.directory.iterdir()), [])
 
     def test_identical_manifest_is_reused(self):
-        first = rr.write_manifest(self.directory, config(), 101)
+        first = rr.write_manifest(self.directory, config(), 101, repo())
         content = first.read_bytes()
-        self.assertEqual(rr.write_manifest(self.directory, config(), 101), first)
+        self.assertEqual(rr.write_manifest(self.directory, config(), 101, repo()), first)
         self.assertEqual(first.read_bytes(), content)
 
     def test_manifest_from_another_request_is_never_overwritten(self):
-        path = rr.write_manifest(self.directory, config(), 101)
+        path = rr.write_manifest(self.directory, config(), 101, repo())
         content = path.read_bytes()
         with self.assertRaisesRegex(ValueError, "different request"):
-            rr.write_manifest(self.directory, config(), 202)
+            rr.write_manifest(self.directory, config(), 202, repo())
         with self.assertRaisesRegex(ValueError, "different request"):
-            rr.write_manifest(self.directory, config(resources=("queue", "bucket")), 101)
+            rr.write_manifest(self.directory, config(resources=("queue", "bucket")), 101, repo())
         self.assertEqual(path.read_bytes(), content)
 
     def test_symlinks_are_refused(self):
@@ -213,7 +243,7 @@ class TestWriteManifest(unittest.TestCase):
         except OSError:
             self.skipTest("symbolic links are not available")
         with self.assertRaisesRegex(ValueError, "symbolic link"):
-            rr.write_manifest(self.directory, config(), 101)
+            rr.write_manifest(self.directory, config(), 101, repo())
         self.assertEqual(target.read_text(), "{}")
 
     def test_symlinked_directory_is_refused(self):
@@ -223,21 +253,22 @@ class TestWriteManifest(unittest.TestCase):
         except OSError:
             self.skipTest("symbolic links are not available")
         with self.assertRaisesRegex(ValueError, "directory"):
-            rr.write_manifest(link, config(), 101)
+            rr.write_manifest(link, config(), 101, repo())
 
     def test_missing_directory_is_refused(self):
         with self.assertRaisesRegex(ValueError, "directory"):
-            rr.write_manifest(self.directory / "missing", config(), 101)
+            rr.write_manifest(self.directory / "missing", config(), 101, repo())
 
     def test_service_account_collision_in_one_team_is_refused(self):
-        rr.write_manifest(self.directory, config("payments"), 101)
+        rr.write_manifest(self.directory, config("payments"), 101, repo("payments"))
         with self.assertRaisesRegex(ValueError, "payments-service is already used"):
-            rr.write_manifest(self.directory, config("payments-service"), 102)
+            rr.write_manifest(self.directory, config("payments-service"), 102, repo("payments-service"))
         self.assertFalse((self.directory / "payments-service.json").exists())
 
     def test_same_service_account_in_another_team_is_allowed(self):
-        rr.write_manifest(self.directory, config("payments"), 101)
-        rr.write_manifest(self.directory, config("payments-service", team="accounts"), 102)
+        rr.write_manifest(self.directory, config("payments"), 101, repo("payments"))
+        rr.write_manifest(self.directory, config("payments-service", team="accounts"), 102,
+                          repo("payments-service"))
 
 
 class TestTerraformFixtures(unittest.TestCase):
@@ -254,7 +285,7 @@ class TestTerraformFixtures(unittest.TestCase):
         }
         for service, (request, issue) in requests.items():
             with self.subTest(service=service):
-                generated_service, manifest = rr.build_manifest(request, issue)
+                generated_service, manifest = rr.build_manifest(request, issue, repo(service))
                 self.assertEqual(generated_service, service)
                 fixture = FIXTURES / "examples" / f"{service}.json"
                 self.assertEqual(fixture.read_text(encoding="utf-8"), rr.render(manifest))
@@ -268,14 +299,15 @@ class TestTerraformFixtures(unittest.TestCase):
 
 class TestCommandLine(unittest.TestCase):
 
-    def run_cli(self, request, directory, issue="101"):
+    def run_cli(self, request, directory, issue="101", repository=repo()):
         config_file = Path(directory) / "config.json"
         config_file.write_text(json.dumps(request))
         output = Path(directory) / "out"
         output.mkdir(exist_ok=True)
         result = subprocess.run(
             [sys.executable, "-m", "scripts.provisioning.resource_request",
-             "--config", str(config_file), "--issue", issue, "--directory", str(output)],
+             "--config", str(config_file), "--issue", issue,
+             "--repository", repository, "--directory", str(output)],
             cwd=ROOT, capture_output=True, text=True, check=False,
             env={**os.environ, "PYTHONPATH": str(ROOT)},
         )
@@ -288,11 +320,18 @@ class TestCommandLine(unittest.TestCase):
             self.assertIn("orders.json", result.stdout)
             self.assertTrue((output / "orders.json").is_file())
 
-    def test_cli_without_resources_writes_nothing(self):
+    def test_cli_without_resources_writes_an_image_only_manifest(self):
         with tempfile.TemporaryDirectory() as directory:
             result, output = self.run_cli(config(resources=()), directory)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("No AWS resources requested", result.stdout)
+            manifest = json.loads((output / "orders.json").read_text())
+            self.assertEqual((manifest["queue"], manifest["bucket"]), (False, False))
+
+    def test_cli_rejects_another_services_repository(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result, output = self.run_cli(config(), directory, repository=repo("payments"))
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("repository", result.stderr)
             self.assertEqual(list(output.iterdir()), [])
 
     def test_cli_rejects_invalid_requests(self):

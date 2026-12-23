@@ -49,7 +49,7 @@ locals {
     "links-dev/hello-worker-service",
   ]
 
-  manifest_keys = ["bucket", "environments", "queue", "request_issue", "team"]
+  manifest_keys = ["bucket", "environments", "github_repository", "queue", "request_issue", "team"]
 
   # Each check compares the JSON encoding of a value, so a string "true" or
   # "123" is rejected instead of being converted to a boolean or number.
@@ -81,8 +81,9 @@ locals {
       contains(["true", "false"], try(jsonencode(manifest.bucket), ""))
       ? "" : "queue and bucket must be booleans",
 
-      try(manifest.queue == true || manifest.bucket == true, false)
-      ? "" : "at least one of queue or bucket must be true",
+      # Only the service's own repository in our organisation may publish its images.
+      can(regex("^golden-path-teambravo@363236741/${service}@[1-9][0-9]*$", manifest.github_repository))
+      ? "" : "github_repository must be golden-path-teambravo@363236741/${service}@<repository id>",
 
       can(regex("^[1-9][0-9]{0,9}$", try(jsonencode(manifest.request_issue), "")))
       ? "" : "request_issue must be a positive whole number",
@@ -204,7 +205,7 @@ module "service_bucket" {
 
 module "service_access" {
   source   = "../modules/service-access"
-  for_each = local.service_envs
+  for_each = { for key, env in local.service_envs : key => env if env.queue || env.bucket }
 
   project_name    = local.project_name
   service         = each.value.service
