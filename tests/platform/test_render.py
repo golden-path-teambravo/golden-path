@@ -179,6 +179,54 @@ expect("service account aws-load-balancer-controller, Pod Identity (no IRSA anno
        and "eks.amazonaws.com/role-arn" not in (sa["metadata"].get("annotations") or {}))
 expect("pods meet Pod Security restricted", restricted(lpod))
 
+print("== ExternalDNS (installed only by scripts/enable-external-dns.sh)")
+EDNS_DIR = os.path.join(PLATFORM, "external-dns")
+edns_lock = [l.split() for l in open(os.path.join(EDNS_DIR, "chart.lock"), encoding="utf-8") if l.strip() and not l.startswith("#")]
+expect("chart.lock pins external-dns 1.24.0 over https",
+       len(edns_lock) == 1 and edns_lock[0][:4] == ["external-dns", "external-dns", "external-dns", "1.24.0"]
+       and edns_lock[0][4].startswith("https://"))
+expect("not installed by the platform bootstrap", "external-dns" not in LOCK)
+with tarfile.open(os.path.join(CHARTS, "external-dns-1.24.0.tgz")) as t:
+    meta = yaml.safe_load(t.extractfile("external-dns/Chart.yaml"))
+expect("chart file is external-dns 1.24.0 (app 0.24.0)", meta["version"] == "1.24.0" and meta["appVersion"] == "0.24.0")
+edns = [d for d in yaml.safe_load_all(subprocess.run(
+    ["helm", "template", "external-dns", os.path.join(CHARTS, "external-dns-1.24.0.tgz"), "--namespace", "external-dns",
+     "--values", os.path.join(EDNS_DIR, "values.yaml"), "--set-string", "domainFilters[0]=linkly.test",
+     "--set-string", "extraArgs.zone-id-filter=Z0123456789ABCDEFGHIJ"],
+    check=True, capture_output=True, text=True).stdout) if d]
+epod = one(edns, "Deployment")["spec"]["template"]["spec"]
+eargs = epod["containers"][0]["args"]
+expect("only the Ingress source, Ingresses of class traefik only",
+       [a for a in eargs if a.startswith("--source=")] == ["--source=ingress"] and "--ingress-class=traefik" in eargs)
+expect("limited to the project zone ID and domain, public zones",
+       {"--zone-id-filter=Z0123456789ABCDEFGHIJ", "--domain-filter=linkly.test", "--aws-zone-type=public"} <= set(eargs)
+       and len([a for a in eargs if a.startswith(("--zone-id-filter", "--domain-filter"))]) == 2)
+expect("TXT registry with a stable owner ID, sync policy",
+       {"--registry=txt", "--txt-owner-id=linkly-eks", "--policy=sync", "--provider=aws"} <= set(eargs))
+expect("manages only A and AAAA (plus its TXT records), matching the IAM policy",
+       [a for a in eargs if a.startswith("--managed-record-types")] == ["--managed-record-types=A", "--managed-record-types=AAAA"])
+expect("hosts from spec.rules only: spec.tls hosts ignored",
+       "--ignore-ingress-tls-spec" in eargs and not any(a.startswith("--ignore-ingress-rules-spec") for a in eargs))
+expect("no --ignore-hostname-annotation or --fqdn-template (0.24.0 refuses the first without the second;"
+       " the hostname policy denies external-dns annotations instead)",
+       not any(a.startswith(("--ignore-hostname-annotation", "--fqdn-template")) for a in eargs))
+expect("no zone tag filter (the IAM policy has no ListTagsForResources)",
+       not any(a.startswith("--aws-zone-tags") for a in eargs))
+erules = [r for d in edns if d["kind"] == "ClusterRole" for r in d["rules"]]
+expect("Kubernetes access is read-only, Ingresses only",
+       all(set(r["verbs"]) <= {"get", "list", "watch"} and r["resources"] == ["ingresses"] for r in erules) and erules)
+esa = one(edns, "ServiceAccount")
+expect("service account external-dns, Pod Identity (no IRSA annotation)",
+       esa["metadata"]["name"] == "external-dns" and "eks.amazonaws.com/role-arn" not in (esa["metadata"].get("annotations") or {}))
+expect("pods meet Pod Security restricted", restricted(epod))
+ens = yaml.safe_load(open(os.path.join(EDNS_DIR, "namespace.yaml"), encoding="utf-8"))
+expect("namespace external-dns is restricted",
+       ens["metadata"]["name"] == "external-dns" and ens["metadata"]["labels"]["pod-security.kubernetes.io/enforce"] == "restricted")
+econfig = dict(l.split("=", 1) for l in open(os.path.join(EDNS_DIR, "config.env"), encoding="utf-8").read().splitlines()
+               if l and not l.startswith("#"))
+expect("config committed empty (ExternalDNS disabled)",
+       econfig == {"PROJECT_DOMAIN": "", "ZONE_ID": "", "HOSTNAME_POLICY": "", "HOSTNAME_POLICY_BINDING": ""}, econfig)
+
 print()
 print(f"{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

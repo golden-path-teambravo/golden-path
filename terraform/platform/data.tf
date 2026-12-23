@@ -21,3 +21,10 @@ data "aws_iam_role" "sqs_monitoring" {
 data "aws_iam_role" "load_balancer_controller" {
   name = "${local.project_name}-aws-load-balancer-controller-role"
 }
+
+# Exists only once the foundation has the project zone (TEAMBRAVO-85)
+data "aws_iam_role" "external_dns" {
+  count = var.enable_external_dns ? 1 : 0
+
+  name = "${local.project_name}-external-dns-role"
+}

@@ -87,3 +87,8 @@ output "project_zone_name_servers" {
   description = "Name servers to set at the domain registrar, or an empty list when no domain is set"
   value       = module.dns_zone.name_servers
 }
+
+output "external_dns_role_arn" {
+  description = "ARN of the ExternalDNS Pod Identity role, or null until the project zone exists"
+  value       = module.iam.external_dns_role_arn
+}

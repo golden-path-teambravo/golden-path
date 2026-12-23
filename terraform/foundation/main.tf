@@ -12,6 +12,13 @@ module "iam" {
   platform_state_key  = "platform/terraform.tfstate"
   resources_state_key = "resources/terraform.tfstate"
 
+  # ExternalDNS role (TEAMBRAVO-85): only with the project zone. Gated on the
+  # domain, which is known at plan time; the zone ARN is not until it exists.
+  external_dns_zone = var.project_domain == null ? null : {
+    arn    = module.dns_zone.zone_arn
+    domain = var.project_domain
+  }
+
   tags = {
     team        = "platform"
     service     = "iam"

@@ -108,3 +108,11 @@ output "service_boundary_arn" {
   description = "ARN of the permissions boundary required on service roles"
   value       = aws_iam_policy.service_boundary.arn
 }
+output "external_dns_role_arn" {
+  description = "ARN of the ExternalDNS Pod Identity role, or null until the project zone exists"
+  value       = one(aws_iam_role.external_dns[*].arn)
+
+  depends_on = [
+    aws_iam_role_policy.external_dns
+  ]
+}
