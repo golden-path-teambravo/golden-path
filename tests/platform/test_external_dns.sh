@@ -141,7 +141,7 @@ expect "only dry runs before the install (nothing stored)" bash -c "
   [[ -n \$first && \$last -lt \$first ]]"
 expect "release limited to the zone and domain" logged "helm upgrade --install external-dns .*external-dns-1.24.0.tgz .*--set-string domainFilters\[0\]=linkly-project.co.uk --set-string extraArgs.zone-id-filter=Z0123456789ABCDEFGHIJ"
 expect "namespace applied server-side" logged "apply --server-side --field-manager=enable-external-dns"
-sed -i 's/$/\r/' "${REPO}/kubernetes/platform/external-dns/chart.lock" "$CONFIG"; commit crlf
+"${PYTHON:-python3}" -c 'import pathlib,sys; [(lambda p: p.write_bytes(p.read_bytes().replace(b"\n", b"\r\n")))(pathlib.Path(f)) for f in sys.argv[1:]]' "${REPO}/kubernetes/platform/external-dns/chart.lock" "$CONFIG"; commit crlf
 run
 expect "CRLF chart.lock and config (Windows checkout) still work" test "$RC" -eq 0
 git -C "$REPO" reset -q --hard HEAD~1
