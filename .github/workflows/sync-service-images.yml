@@ -65,11 +65,12 @@ jobs:
           REGISTRY="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
           images='[]'
 
-          for manifest in terraform/foundation/ecr-services/*.json; do
+          # Every service created by a service request has a manifest here (TEAMBRAVO-109).
+          # nullglob: an empty directory means no services, not a literal "*.json".
+          shopt -s nullglob
+          for manifest in terraform/resources/services/*.json; do
             service=$(basename "$manifest" .json)
             issue=$(jq -r '.request_issue // empty' "$manifest")
-
-            # Only services created by a service request. test-service is published from golden-path.
             [[ -n "$issue" ]] || continue
 
             team=$(jq -r '.team' "$manifest")
@@ -78,7 +79,7 @@ jobs:
               --query 'sort_by(imageDetails, &imagePushedAt)[-1].imageDigest' \
               --output text 2>&1); then
               if [[ "$digest" == *RepositoryNotFoundException* ]]; then
-                echo "linkly/$service does not exist yet: its ECR PR has not been applied."
+                echo "linkly/$service does not exist yet: its infrastructure PR has not been applied."
                 continue
               fi
               echo "::error::Could not read the images for $service."

@@ -123,6 +123,11 @@ override_resource {
   values = { arn = "arn:aws:iam::111122223333:policy/linkly-svc-boundary" }
 }
 
+override_resource {
+  target = aws_iam_policy.ecr_publish_boundary
+  values = { arn = "arn:aws:iam::111122223333:policy/linkly-ecr-publish-boundary" }
+}
+
 # Resources without computed values the checks need: overridden so that
 # nothing is sent to AWS when the run block applies
 override_resource {

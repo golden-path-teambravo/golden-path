@@ -1,22 +1,40 @@
-"""Keep initial GitOps deployment behind the matching successful Resources Apply."""
+"""Keep initial GitOps deployment behind the matching successful Resources Apply.
+
+Every service request now has a resource manifest, because the Resources
+pipeline creates the service's ECR repository and publishing role as well as
+any SQS queue or S3 bucket. Deployment therefore always waits for its apply.
+"""
 import argparse
 import base64
 import json
 from pathlib import Path
 
 from scripts.provisioning.request_progress import github_api, read_progress
-from scripts.provisioning.resource_request import build_manifest
+from scripts.provisioning.resource_request import build_manifest, validate_repository
 
 REPO = "golden-path-teambravo/golden-path"
 WORKFLOW = "terraform-resources.yml"
 
 
+def matches(manifest, service, expected):
+    """The manifest is this request's, published from the service's own repository.
+
+    The request configuration carries no repository ID, so github_repository
+    is checked for shape here and pinned by the reviewed resource PR.
+    """
+    if not isinstance(manifest, dict):
+        return False
+    try:
+        validate_repository(manifest.get("github_repository"), service)
+    except ValueError:
+        return False
+    rest = {key: value for key, value in manifest.items() if key != "github_repository"}
+    return rest == expected
+
+
 def ready(config, issue):
     """Return False while approval/apply is pending; API errors fail closed."""
-    requested = build_manifest(config, issue)
-    if requested is None:
-        return True
-    service, expected = requested
+    service, expected = build_manifest(config, issue)
     reference = read_progress(issue)["steps"]["resource_request_created"]["reference"]
     if reference is None:
         return False
@@ -34,7 +52,7 @@ def ready(config, issue):
     if not Path(path).is_file():
         return False
     current = json.loads(Path(path).read_text())
-    if current != expected:
+    if not matches(current, service, expected):
         raise ValueError("Current resource manifest does not match the approved request")
     # Only successful runs of the resource workflow are candidates, never PR plans.
     runs = github_api(f"repos/{REPO}/actions/workflows/{WORKFLOW}/runs?branch=main&status=success&per_page=100")
@@ -49,7 +67,7 @@ def ready(config, issue):
         if blob.get("encoding") != "base64":
             raise ValueError("Unexpected resource manifest encoding")
         applied = json.loads(base64.b64decode(blob["content"], validate=False))
-        if applied != expected:
+        if applied != current:
             continue
         jobs = github_api(f"repos/{REPO}/actions/runs/{run['id']}/jobs?per_page=100")
         if any(job["name"] == "Resources Apply" and job["conclusion"] == "success"

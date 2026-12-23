@@ -318,8 +318,8 @@ Once the migration has been successfully verified, remove the import
 blocks through a follow-up PR. Leaving them in place would cause fresh
 deployments to fail because they expect the repository to already exist.
 
-Routine Platform teardown preserves Foundation-managed ECR repositories
-and their stored images.
+Routine Platform teardown preserves service ECR repositories and their
+stored images: they are in the Resources state, which teardown does not touch.
 
 ### Acceptance testing
 
@@ -352,22 +352,19 @@ to private ECR repositories using temporary AWS credentials.
 | --- | --- |
 | `reusable-build.yml` | Test, build, scan and save the accepted image. |
 | `reusable-publish.yml` | Authenticate, publish and return the image digest. |
-| `example-publish.yml` | Manually trigger test image publishing. |
 
 ### Deployment requirements
 
-- Deploy the ECR repository.
-- Configure the `ecr-test-service` GitHub environment to permit deployments from `main` only.
-- Verify the environment branch restriction before deploying the publishing role.
-- Review and apply the Foundation IAM changes from `main`.
+Service ECR repositories and publishing roles are created by the Resources
+pipeline from each service's manifest
+(`terraform/resources/service_publishing.tf`), not by Foundation. Service
+setup locks each service repository's `ecr-<service>` GitHub environment to
+`main` before the role is used. Every publishing role carries the
+`linkly-ecr-publish-boundary` permissions boundary from the IAM module, so it
+can only push to `linkly/*` repositories. See
+`docs/architecture/resource-requests.md`.
+
 - Verify that services cannot assume another service's publishing role.
-
-The IAM module accepts service publishing configurations through
-`ecr_publishers` and exposes role ARNs through
-`ecr_publisher_role_arns`.
-
-Additional publishing permissions boundaries are deferred,
-subject to team approval.
 
 ### Acceptance testing
 

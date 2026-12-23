@@ -5,7 +5,7 @@ Pull requests and issue comments live in JSON files under $MOCK_STATE; the
 repository is the local bare repository $MOCK_REMOTE. No network is used.
 
 Tokens: progress calls (issue comments) must use the workflow token and every
-other call the platform App token, as in propose_ecr_request.sh (#80). Each
+other call the platform App token, as in propose_resource_request.sh (#80). Each
 call's token label, never its value, is appended to $MOCK_STATE/tokens.log.
 
 Test controls (environment variables):
@@ -162,7 +162,7 @@ def main():
     args = sys.argv[1:]
     with (STATE / "calls.log").open("a") as log:
         log.write(" ".join(args[:2]) + "\n")
-    # As in propose_ecr_request.sh (#80): progress reads and writes (issue
+    # As in propose_resource_request.sh (#80): progress reads and writes (issue
     # comments) use the workflow token; Git setup and pull requests use the
     # platform App token. Any other API call is not expected from this script.
     if args[:2] == ["api", "--method"]:

@@ -1,0 +1,10 @@
+{
+  "team": "links",
+  "environments": [
+    "dev"
+  ],
+  "queue": true,
+  "bucket": false,
+  "request_issue": 7,
+  "github_repository": "golden-path-teambravo@363236741/payments@1"
+}

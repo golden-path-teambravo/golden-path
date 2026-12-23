@@ -55,32 +55,6 @@ variable "aws_region" {
   type        = string
 }
 
-variable "ecr_publishers" {
-  description = "Service-specific ECR publishing configurations. github_repository is the repository allowed to publish, in the immutable OIDC format. If it is not set, the platform repository (var.github_repository) is used."
-
-  type = map(object({
-    team              = string
-    cost_centre       = string
-    environment       = string
-    github_repository = optional(string)
-  }))
-
-  default = {}
-
-  # A service repository must belong to the same organisation as the platform repository.
-  validation {
-    condition = alltrue([
-      for publisher in values(var.ecr_publishers) :
-      publisher.github_repository == null || can(regex(
-        "^${split("/", var.github_repository)[0]}/[A-Za-z0-9_.-]+@[0-9]+$",
-        publisher.github_repository
-      ))
-    ])
-
-    error_message = "A publisher's github_repository must be a repository in the platform's organisation, in the immutable OIDC format owner@owner_id/repository@repository_id."
-  }
-}
-
 variable "external_dns_zone" {
   description = "Project hosted zone that ExternalDNS may change (TEAMBRAVO-85): its ARN and domain. Null creates no ExternalDNS role."
   type = object({

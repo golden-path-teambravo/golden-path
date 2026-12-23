@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
-# Propose, but never merge or apply, an approved service's AWS resources.
+# Propose, but never merge or apply, an approved service's AWS infrastructure.
 #
 # Opens or reuses one pull request that adds
-# terraform/resources/services/<service>.json. Every check fails closed: the
-# script stops on the first problem and records progress only after the pull
-# request and its manifest have been verified.
+# terraform/resources/services/<service>.json. The manifest always gives the
+# service its ECR repository and publishing role, plus any requested SQS queue
+# or S3 bucket. Every check fails closed: the script stops on the first problem
+# and records progress only after the pull request and its manifest have been
+# verified.
 #
-# Usage: propose_resource_request.sh ISSUE CONFIG_FILE
+# Usage: propose_resource_request.sh ISSUE CONFIG_FILE REPOSITORY
 #
 # CONFIG_FILE is the normalised configuration printed by service_request.py.
+# REPOSITORY is the service repository in the immutable OIDC format
+# golden-path-teambravo@<org id>/<service>@<repository id>; only it may publish
+# the service's images.
 # PR_TOKEN must be the linkly-platform-requests App's installation token for
 # golden-path: Git and pull request operations use it, so the pull request
 # triggers the Terraform plan. GH_TOKEN must be the workflow token: progress is
@@ -17,13 +22,14 @@
 
 set -euo pipefail
 
-if [[ $# -ne 2 ]]; then
-  echo "Usage: propose_resource_request.sh ISSUE CONFIG_FILE" >&2
+if [[ $# -ne 3 ]]; then
+  echo "Usage: propose_resource_request.sh ISSUE CONFIG_FILE REPOSITORY" >&2
   exit 2
 fi
 
 ISSUE=$1
 CONFIG=$2
+REPOSITORY=$3
 
 if [[ ! "$ISSUE" =~ ^[1-9][0-9]{0,9}$ ]]; then
   echo "::error::Invalid request issue." >&2
@@ -44,7 +50,7 @@ generate() {
   (
     cd "$ROOT"
     python3 -m scripts.provisioning.resource_request \
-      --config "$CONFIG" --issue "$ISSUE" --directory "$1"
+      --config "$CONFIG" --issue "$ISSUE" --repository "$REPOSITORY" --directory "$1"
   )
 }
 
@@ -67,11 +73,6 @@ shopt -s nullglob
 generated=("$EXPECTED_DIR"/*.json)
 shopt -u nullglob
 
-if [[ ${#generated[@]} -eq 0 ]]; then
-  echo "No AWS resources requested; no resource PR needed."
-  exit 0
-fi
-
 [[ ${#generated[@]} -eq 1 ]] || fail "Expected exactly one generated manifest."
 
 EXPECTED=${generated[0]}
@@ -79,7 +80,7 @@ SERVICE=$(basename "$EXPECTED" .json)
 BRANCH="feat/resource-request-${SERVICE}"
 TARGET="terraform/resources/services/${SERVICE}.json"
 MARKER="Service request: $REPO#$ISSUE."
-TITLE="feat(resources): request AWS resources for ${SERVICE}"
+TITLE="feat(resources): set up AWS infrastructure for ${SERVICE}"
 
 cd "$WORKTREE"
 
@@ -230,9 +231,9 @@ if [[ "$PR_STATE" == "OPEN" ]]; then
 else
   PR_URL=$(gh pr create --repo "$REPO" --base main --head "$BRANCH" \
     --title "$TITLE" \
-    --body "Requests the AWS resources for ${SERVICE} recorded in \`${TARGET}\`. $MARKER
+    --body "Sets up the AWS infrastructure for ${SERVICE} recorded in \`${TARGET}\`: its ECR repository and image publishing role, plus any requested SQS queue or S3 bucket. $MARKER
 
-Review the Terraform plan on this PR. After merge, terraform-resources.yml applies the change only once an independent reviewer has approved the final commit. Pod Identity associations need the EKS cluster: merge only during an agreed testing window when EKS is running.")
+Review the Terraform plan on this PR. After merge, terraform-resources.yml applies the change only once an independent reviewer has approved the final commit. A queue or bucket also creates Pod Identity associations, which need the EKS cluster: merge those only during an agreed testing window when EKS is running.")
 fi
 
 [[ "$PR_URL" =~ ^https://github\.com/golden-path-teambravo/golden-path/pull/[1-9][0-9]*$ ]] ||
