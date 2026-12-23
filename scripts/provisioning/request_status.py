@@ -18,6 +18,7 @@ LABELS = {
     "source_published": "Starter source published",
     "team_recorded": "Team ownership",
     "resource_request_created": "AWS infrastructure request (ECR and any SQS/S3)",
+    "infrastructure_applied": "AWS infrastructure applied",
     "image_published": "Initial image published",
     "gitops_pr_created": "Initial GitOps PR",
 }
@@ -118,7 +119,9 @@ def next_action(done):
         # Requests from before TEAMBRAVO-109 recorded a separate ECR request step.
         if not {"resource_request_created", "ecr_request_created"} & done.keys():
             return "Wait for the AWS infrastructure request to be proposed."
-        return "Review and merge the AWS infrastructure PR and wait for Resources Apply to create ECR, then publish the initial accepted image. PR creation alone does not create ECR."
+        if "infrastructure_applied" not in done:
+            return "Review and merge the AWS infrastructure PR. Once Resources Apply succeeds, the platform starts the first image publish automatically. PR creation alone does not create ECR."
+        return "Infrastructure is applied and the service repository's CI was started to publish the first image. If it fails, check the CI run in the service repository."
     if "gitops_pr_created" not in done:
         return "Propose initial GitOps values using the verified image digest."
     return "Review the initial GitOps PR if still open. After merge, use Argo CD to check sync and health. PR creation alone does not confirm deployment."
