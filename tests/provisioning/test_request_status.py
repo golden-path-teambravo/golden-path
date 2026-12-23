@@ -31,7 +31,8 @@ class TestRequestStatus(unittest.TestCase):
         body = self.render()
         self.assertIn(self.repository, body)
         self.assertIn(self.infra, body)
-        self.assertIn("wait for Resources Apply to create ECR", body)
+        self.assertIn("Once Resources Apply succeeds, the platform starts the first image publish automatically", body)
+        self.assertIn("AWS infrastructure applied | Pending", body)
         self.assertNotIn("foundation apply", body)
         self.assertIn("Initial image published | Pending", body)
         self.assertIn("https://argocd.example.net/applications", body)
@@ -49,6 +50,13 @@ class TestRequestStatus(unittest.TestCase):
         self.assertIn(self.gitops, body)
         self.assertIn("After merge", body)
         self.assertIn("not proof of a synced or healthy application", body)
+
+    def test_applied_infrastructure_moves_on_to_the_first_publish(self):
+        run = "https://github.com/golden-path-teambravo/golden-path/actions/runs/777"
+        self.progress["steps"]["infrastructure_applied"] = {"status": "succeeded", "reference": run}
+        body = self.render()
+        self.assertIn(f"AWS infrastructure applied | Recorded | [Open]({run})", body)
+        self.assertIn("CI was started to publish the first image", body)
 
     def test_requests_from_before_the_combined_pipeline_still_render(self):
         # Older progress records hold a separate ECR request step.
