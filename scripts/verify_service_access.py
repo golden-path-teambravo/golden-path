@@ -91,8 +91,13 @@ def load_request(service):
             request = json.load(fh)
     except (OSError, ValueError) as e:
         raise Error(f"cannot read the resource request {os.path.relpath(path, REPO)}: {e}")
-    if not NAME_RE.match(str(request.get("team", ""))):
+    # The checks are worked out from these fields, so a malformed request stops the run.
+    if not isinstance(request, dict) or not NAME_RE.match(str(request.get("team", ""))):
         raise Error(f"{path} has no valid team")
+    if request.get("environments") not in (["dev"], ["dev", "prod"]):
+        raise Error(f"{path}: environments must be [\"dev\"] or [\"dev\", \"prod\"]")
+    if not all(isinstance(request.get(k), bool) for k in ("queue", "bucket")):
+        raise Error(f"{path}: queue and bucket must be true or false")
     return request
 
 

@@ -23,6 +23,9 @@ sys.path.insert(0, os.path.join(REPO, "scripts"))
 import verify_service_access as vsa  # noqa: E402
 
 ACCT = "264724983119"
+# The approved request the driver reads, in the format of terraform/resources/services/README.md.
+REQUEST = {"github_repository": "golden-path-teambravo@363236741/eid-python-demo@1507000001", "team": "growth",
+           "environments": ["dev", "prod"], "queue": True, "bucket": True, "request_issue": 94}
 Q = f"https://sqs.eu-west-2.amazonaws.com/{ACCT}/linkly-"
 PREFIX = "_linkly-access-test/abc123/"
 
@@ -301,6 +304,19 @@ class Driver(unittest.TestCase):
         with open(self.kubectl, "w") as fh:
             fh.write(FAKE_KUBECTL)
         os.chmod(self.kubectl, 0o755)
+        # A copy of the scripts in a repository layout with its own request file,
+        # so the tests do not depend on which services are requested in main.
+        self.repo = os.path.join(self.tmp, "repo")
+        os.makedirs(os.path.join(self.repo, "scripts", "access-test"))
+        os.makedirs(os.path.join(self.repo, "terraform", "resources", "services"))
+        shutil.copy(DRIVER, os.path.join(self.repo, "scripts"))
+        shutil.copy(PROBE, os.path.join(self.repo, "scripts", "access-test"))
+        self.driver = os.path.join(self.repo, "scripts", "verify_service_access.py")
+        self.write_request("eid-python-demo", REQUEST)
+
+    def write_request(self, service, request):
+        with open(os.path.join(self.repo, "terraform", "resources", "services", f"{service}.json"), "w") as fh:
+            json.dump(request, fh)
 
     def run_driver(self, mode="ok", logs=None, service="eid-python-demo", env="dev", extra=()):
         self.state_file = os.path.join(self.tmp, "state.json")
@@ -308,7 +324,7 @@ class Driver(unittest.TestCase):
             json.dump({"mode": mode, "calls": [], "jobs": {}, "polls": {},
                        "logs": logs or {"service": SERVICE_OK, "impostor": IMPOSTOR_OK}}, fh)
         md = os.path.join(self.tmp, "comment.md")
-        p = subprocess.run([sys.executable, DRIVER, "--service", service, "--env", env, "--kubectl", self.kubectl,
+        p = subprocess.run([sys.executable, self.driver, "--service", service, "--env", env, "--kubectl", self.kubectl,
                             "--timeout", "1", "--poll-interval", "0", "--markdown", md, *extra],
                            capture_output=True, text=True, env={**os.environ, "FAKE_STATE": self.state_file})
         with open(self.state_file) as fh:
@@ -447,6 +463,23 @@ class Driver(unittest.TestCase):
             for check in required[role]:
                 needs = vsa.CHECK_INPUT.get(check)
                 self.assertTrue(needs is None or needs in env, (role, check))
+
+    def test_malformed_requests_create_nothing(self):
+        for change in ({"environments": ["prod"]}, {"environments": "dev"}, {"queue": "true"}, {"bucket": None},
+                       {"team": "Growth"}):
+            self.write_request("eid-python-demo", {**REQUEST, **change})
+            self.run_driver()
+            self.assertEqual(self.rc, 2, change)
+            self.assertFalse(any(c.startswith("create") for c in self.state["calls"]), change)
+
+    def test_single_environment_request_lists_what_does_not_apply(self):
+        self.write_request("eid-python-demo", {**REQUEST, "environments": ["dev"]})
+        service = without(without(SERVICE_OK, "sqs-other-environment"), "s3-other-environment")
+        impostor = without(without(IMPOSTOR_OK, "sqs-other-environment"), "s3-other-environment")
+        r = self.run_driver(logs={"service": service, "impostor": impostor})
+        self.assertEqual(self.rc, 0, r)
+        self.assertEqual(len(r["not_applicable"]), 2)
+        self.assertIn("Not applicable", self.markdown)
 
     def test_the_canary_service_cannot_be_verified_against_itself(self):
         self.run_driver(service="access-test")
