@@ -27,9 +27,9 @@ echo "aws $*" >>"$CALLS"
 case "$*" in
   "sts get-caller-identity"*) echo 111122223333 ;;
   *"describe-cluster"*) echo ACTIVE ;;
-  "route53 get-hosted-zone --id Z0123456789ABCDEFGHIJ"*)
-    printf '{"HostedZone":{"Id":"/hostedzone/Z0123456789ABCDEFGHIJ","Name":"%s","Config":{"PrivateZone":%s}}}\n' \
-      "$FAKE_ZONE_NAME" "$FAKE_ZONE_PRIVATE" ;;
+  "route53 get-hosted-zone --id Z0123456789ABCDEFGHIJ"*|"route53 get-hosted-zone --id Z0252879EK2ZQHSL3BBK"*)
+    printf '{"HostedZone":{"Id":"/hostedzone/%s","Name":"%s","Config":{"PrivateZone":%s}}}\n' \
+      "$4" "$FAKE_ZONE_NAME" "$FAKE_ZONE_PRIVATE" ;;
   *"list-pod-identity-associations"*) echo "$FAKE_ASSOC" ;;
   *"update-kubeconfig"*) ;;
   *) echo "unexpected aws call: $*" >&2; exit 99 ;;
@@ -104,12 +104,30 @@ run() { # [VAR=value...]
   RC=$?
 }
 
-echo "== disabled until configured (the committed state)"
+echo "== committed config: project zone set, still gated"
 expect "committed config names the merged policy and binding" grep -qx 'HOSTNAME_POLICY_BINDING=ingress-hostnames-squads' "$CONFIG"
-expect "committed config leaves the domain and zone empty" grep -qx 'ZONE_ID=' "$CONFIG"
+expect "committed config names the project domain" grep -qx 'PROJECT_DOMAIN=project-hub.click' "$CONFIG"
+expect "committed config names the project zone" grep -qx 'ZONE_ID=Z0252879EK2ZQHSL3BBK' "$CONFIG"
+run FAKE_ZONE_NAME=project-hub.click. FAKE_ASSOC=0
+expect "committed config, no Pod Identity association yet: refused" refused "enable_external_dns = true"
+expect "committed config: zone checked by its ID" logged "route53 get-hosted-zone --id Z0252879EK2ZQHSL3BBK"
+expect "committed config, no association: no cluster call, nothing installed" bash -c "! grep -q '^kubectl ' '$CALLS' && ! grep -q '^helm ' '$CALLS'"
+run FAKE_ZONE_NAME=project-hub.click. FAKE_ZONE_PRIVATE=true
+expect "committed config, zone is private: refused" refused "is not the public zone for project-hub.click"
+expect "committed config, zone is private: nothing installed" installed_nothing
+run FAKE_ZONE_NAME=linkly-project.co.uk.
+expect "committed config, zone for another domain: refused" refused "is not the public zone for project-hub.click"
+expect "committed config, zone for another domain: nothing installed" installed_nothing
+
+echo "== disabled while the domain and zone are empty"
+printf 'PROJECT_DOMAIN=\nZONE_ID=\nHOSTNAME_POLICY=ingress-hostnames\nHOSTNAME_POLICY_BINDING=ingress-hostnames-squads\n' >"$CONFIG"; commit empty
 run
-expect "committed config: refused" refused "ExternalDNS stays disabled"
-expect "committed config: no AWS, cluster or helm call" test ! -s "$CALLS"
+expect "domain and zone empty: refused" refused "ExternalDNS stays disabled"
+expect "domain and zone empty: no AWS, cluster or helm call" test ! -s "$CALLS"
+printf 'PROJECT_DOMAIN=\nZONE_ID=Z0252879EK2ZQHSL3BBK\nHOSTNAME_POLICY=ingress-hostnames\nHOSTNAME_POLICY_BINDING=ingress-hostnames-squads\n' >"$CONFIG"; commit no-domain
+run
+expect "domain empty, zone set: refused" refused "ExternalDNS stays disabled"
+expect "domain empty, zone set: no AWS, cluster or helm call" test ! -s "$CALLS"
 
 printf 'PROJECT_DOMAIN=linkly-project.co.uk\nZONE_ID=Z0123456789ABCDEFGHIJ\nHOSTNAME_POLICY=ingress-hostnames\nHOSTNAME_POLICY_BINDING=\n' >"$CONFIG"; commit partial
 run
