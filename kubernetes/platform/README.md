@@ -57,7 +57,7 @@ AWS side (Terraform):
      "$(brew --prefix bash)/bin/bash" scripts/bootstrap-platform.sh
    ```
 
-   The script refuses to run if `kubernetes/platform/` or the script has uncommitted changes. It downloads both charts and checks their SHA-256 before contacting AWS. It then checks the account, that the cluster is `ACTIVE` and that the controller's Pod Identity association exists, and installs into a private kubeconfig. It installs in order: namespaces, the controller, then Traefik. Finally it waits for the NLB address. It deletes nothing and can be run again.
+   The script refuses to run if `kubernetes/platform/` or the script has uncommitted changes. It downloads both charts and checks their SHA-256 before contacting AWS. It then checks the account, that the cluster is `ACTIVE` and that the controller's Pod Identity association exists, and installs into a private kubeconfig. It applies in order: namespaces, the admission policies, the controller, then Traefik. Finally it waits for the NLB address. It deletes nothing and can be run again.
 4. **Argo CD bootstrap** (`scripts/bootstrap-argocd.sh`), so services with an Ingress are synced after Traefik exists.
 
 ## Testing before DNS records exist
@@ -86,6 +86,10 @@ Until TEAMBRAVO-86, port 443 reaches Traefik's `websecure` entry point, which se
 - **No ExternalName Services**, so an Ingress cannot route traffic to arbitrary outside hosts.
 - **The IngressClass `traefik` is not the default.** The controller creates no IngressClass and ignores the old `kubernetes.io/ingress.class` annotation.
 - **Ingress changes never depend on the controller.** Its Ingress validation webhook (`failurePolicy: Fail` on every Ingress) is disabled.
+- **Admission policies** (`admission/`, built-in ValidatingAdmissionPolicies, applied by the bootstrap before the controllers, `failurePolicy: Fail`, `Deny`). They cover every namespace except the platform namespaces listed in the bindings, matched by name:
+  - `ingress-hostnames`: an Ingress may only use hosts its namespace owns, `<service>.<team>.dev.project-hub.click` in dev and `<service>.<team>.project-hub.click` in prod. The team and environment come from the namespace labels, and a namespace with missing or invalid labels gets no Ingress. Also denied: hostless rules, `defaultBackend`, wildcards, any class other than `spec.ingressClassName: traefik`, the legacy class annotation and `external-dns.alpha.kubernetes.io/*` annotations.
+  - `service-exposure`: Services must be `ClusterIP`. `LoadBalancer`, `NodePort`, `ExternalName`, `externalIPs`, load balancer fields and `service.beta.kubernetes.io/`/`service.kubernetes.io/` annotations are denied.
+  - Squads and the dev/prod Argo CD projects cannot change namespaces or these policies, and cannot deploy to the exempt namespaces. The tests check this.
 - **Restricted pods** in both namespaces: non-root, read-only root filesystem, no privilege escalation, all capabilities dropped, `RuntimeDefault` seccomp.
 - **Mandatory tags** (`team`, `service`, `environment`, `cost-centre`) on everything the controller creates.
 - **Supply chain.** Charts are pinned by version and SHA-256. The values and the script must be committed. The controller authenticates with Pod Identity (no IRSA annotation, no long-lived keys).
@@ -94,9 +98,7 @@ Until TEAMBRAVO-86, port 443 reaches Traefik's `websecure` entry point, which se
 
 | Risk | Until | Mitigation now |
 |---|---|---|
-| A squad Service of type `LoadBalancer` (for example `service.type` in the shared chart) gets a Classic Load Balancer from EKS. Nothing in the cluster blocks it yet | TEAMBRAVO-46 quotas (`services.loadbalancers: 0`, `services.nodeports: 0`) are applied | GitOps review rejects `service.type` other than `ClusterIP`. **TEAMBRAVO-46 must be in place before squads get cluster access.** The shared chart is not changed here; any chart restriction is agreed separately with its owner |
-| Any Ingress can claim any hostname | The Ingress hostname policy ticket | Ingresses only come from reviewed GitOps PRs. `scripts/enable-external-dns.sh` refuses to install ExternalDNS until a dry run proves the policy denies outside hosts in every squad namespace |
-| Traefik also serves Ingresses with no `ingressClassName` | — | Shared chart sets `className: traefik`. Reviewers reject class-less Ingresses |
+| A cluster admin, or a platform namespace (`monitoring`, `kube-system`), can still create a `LoadBalancer` Service or route any host | By design: those namespaces are exempt | Only platform-reviewed manifests reach them. The monitoring Argo CD project can create ClusterRoleBindings, which is a separate escalation path to review |
 | The upstream controller ClusterRole is cluster-wide (patch Services and Ingresses, create ConfigMaps) | Upstream chart | It watches one namespace. Only the platform team can change its release |
 | `Describe*` calls are on `*`, and listener actions are not tag-scoped (they are limited to NLB listener ARNs) | AWS has no resource-level support for these | Every create, change and delete of load balancers, target groups and security groups requires the cluster tag |
 | Opening the health-check and traffic ports on the node security group relies on that group carrying the `kubernetes.io/cluster/linkly-eks` tag | Live check | If the controller logs `AccessDenied` for `AuthorizeSecurityGroupIngress`, stop and review: do not widen the policy without approval |
@@ -163,7 +165,11 @@ Offline (no AWS, no cluster):
 ```bash
 tests/platform/run.sh          # renders both charts and checks the settings above; bootstrap with fake aws/kubectl/helm
 tests/teardown/test_teardown.sh .
+tests/admission/run.sh         # admission policies on a real kube-apiserver in Docker (also in CI)
+GITOPS_DIR=../golden-path-gitops tests/admission/run.sh   # plus squad RBAC checks
 (cd terraform/modules/iam && terraform init -backend=false && terraform test)   # IAM role, boundary and PassRole
 ```
+
+Before enabling the policies on a cluster that already has workloads, take a snapshot (`kubectl get namespaces,ingresses,services -A -o json > snapshot.json`) and run `tests/admission/run.sh --audit snapshot.json`. It lists every existing object the policies would deny.
 
 After the foundation apply, `tests/iam/test_platform_controller_roles.sh` checks the live role with the IAM policy simulator. The live acceptance steps are in the [platform integration checklist](../../docs/testing/platform-integration-checklist.md).

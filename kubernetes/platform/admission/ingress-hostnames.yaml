@@ -1,0 +1,75 @@
+# Ingress hostname ownership. Applied by scripts/bootstrap-platform.sh, never
+# by Argo CD. A squad namespace may only route hosts it owns:
+#   dev:  <service>.<team>.dev.project-hub.click
+#   prod: <service>.<team>.project-hub.click
+# The team and environment come from the namespace labels, which only platform
+# admins can set. A namespace with missing or invalid labels is denied, not
+# skipped. The domain is written here, not read from a ConfigMap, so nothing a
+# workload or Argo CD project can write changes the rule; it must match
+# terraform/foundation (checked by tests/admission/run.sh).
+# scripts/enable-external-dns.sh refers to these names.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ingress-hostnames
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["networking.k8s.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["ingresses"]
+  variables:
+    - name: labels
+      expression: "has(namespaceObject.metadata.labels) ? namespaceObject.metadata.labels : {'': ''}"
+    - name: team
+      expression: "'team' in variables.labels ? variables.labels['team'] : ''"
+    - name: environment
+      expression: "'environment' in variables.labels ? variables.labels['environment'] : ''"
+    # Owned hosts end with this suffix after exactly one DNS label.
+    - name: suffix
+      expression: "'.' + variables.team + (variables.environment == 'dev' ? '.dev' : '') + '.project-hub.click'"
+    - name: annotations
+      expression: "has(object.metadata.annotations) ? object.metadata.annotations : {'': ''}"
+  validations:
+    # "dev" is reserved: a prod team called dev would own <x>.dev.project-hub.click.
+    - expression: >-
+        variables.team.matches('^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$') && variables.team != 'dev' &&
+        variables.environment in ['dev', 'prod']
+      message: "the namespace needs valid team and environment (dev or prod) labels before it can have an Ingress"
+    - expression: "has(object.spec.ingressClassName) && object.spec.ingressClassName == 'traefik'"
+      message: "spec.ingressClassName must be traefik"
+    - expression: "!('kubernetes.io/ingress.class' in variables.annotations)"
+      message: "use spec.ingressClassName, not the kubernetes.io/ingress.class annotation"
+    - expression: "!variables.annotations.exists(k, k.startsWith('external-dns.alpha.kubernetes.io/'))"
+      message: "external-dns annotations are not allowed; DNS names come from the Ingress hosts"
+    - expression: "!has(object.spec.defaultBackend)"
+      message: "spec.defaultBackend is not allowed; every rule must name an owned host"
+    - expression: >-
+        has(object.spec.rules) && size(object.spec.rules) > 0 &&
+        object.spec.rules.all(r, has(r.host) && r.host.endsWith(variables.suffix) &&
+          r.host.substring(0, size(r.host) - size(variables.suffix)).matches('^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$'))
+      messageExpression: "'every rule needs a host of the form <service>' + variables.suffix"
+    - expression: >-
+        !has(object.spec.tls) ||
+        object.spec.tls.all(t, !has(t.hosts) || t.hosts.all(h, h.endsWith(variables.suffix) &&
+          h.substring(0, size(h) - size(variables.suffix)).matches('^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$')))
+      messageExpression: "'every TLS host must be of the form <service>' + variables.suffix"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ingress-hostnames-squads
+spec:
+  policyName: ingress-hostnames
+  validationActions: [Deny]
+  matchResources:
+    # Every namespace except these platform namespaces, matched by their
+    # immutable name label. Squads cannot create namespaces, so they cannot
+    # claim one of these names.
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: [kube-system, kube-public, kube-node-lease, argocd, traefik, aws-load-balancer-controller, monitoring, cert-manager, external-dns]
