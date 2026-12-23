@@ -104,9 +104,10 @@ run() { # [VAR=value...]
   RC=$?
 }
 
-echo "== disabled until configured (the committed state)"
+echo "== disabled configuration is refused"
 expect "committed config names the merged policy and binding" grep -qx 'HOSTNAME_POLICY_BINDING=ingress-hostnames-squads' "$CONFIG"
-expect "committed config leaves the domain and zone empty" grep -qx 'ZONE_ID=' "$CONFIG"
+expect "committed config targets the approved zone" grep -qx 'ZONE_ID=Z0252879EK2ZQHSL3BBK' "$CONFIG"
+printf 'PROJECT_DOMAIN=\nZONE_ID=\nHOSTNAME_POLICY=ingress-hostnames\nHOSTNAME_POLICY_BINDING=ingress-hostnames-squads\n' >"$CONFIG"; commit disabled
 run
 expect "committed config: refused" refused "ExternalDNS stays disabled"
 expect "committed config: no AWS, cluster or helm call" test ! -s "$CALLS"
