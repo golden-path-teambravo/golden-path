@@ -48,7 +48,10 @@ case "$*" in
     [[ "$FAKE_NO_SQUADS" == yes ]] && { echo '{"items":[]}'; exit 0; }
     echo '{"items":[{"metadata":{"name":"links-dev","labels":{"team":"links","environment":"dev"}}},
                     {"metadata":{"name":"links-prod","labels":{"team":"links","environment":"prod"}}},
-                    {"metadata":{"name":"payments-dev","labels":{"team":"payments","environment":"dev"}}}]}' ;;
+                    {"metadata":{"name":"payments-dev","labels":{"team":"payments","environment":"dev"}}},
+                    {"metadata":{"name":"monitoring","labels":{"team":"platform","environment":"shared"}}}'
+    [[ "$FAKE_ODD_NS" == yes ]] && echo ',{"metadata":{"name":"links-staging","labels":{"team":"links","environment":"staging"}}}'
+    echo ']}' ;;
   *"apply --dry-run=server"*)
     body="$(cat)"; ns="$(jq -r .metadata.namespace <<<"$body")"
     echo "dry-run ${ns} $(jq -c '{h: ([.spec.rules[]?.host] + [.spec.tls[]?.hosts[]?]), a: ((.metadata.annotations // {}) | keys), c: .spec.ingressClassName}' <<<"$body")" >>"$CALLS"
@@ -96,7 +99,7 @@ run() { # [VAR=value...]
   env PATH="${BIN}:${PATH}" CALLS="$CALLS" AWS_ACCOUNT_ID=111122223333 CLUSTER_NAME=linkly-eks AWS_REGION=eu-west-2 \
     CHART_DIR="$CHARTS" PYTHON="${PYTHON:-python3}" FAKE_ZONE_NAME=linkly-project.co.uk. FAKE_ZONE_PRIVATE=false FAKE_ASSOC=1 \
     FAKE_POLICY=present FAKE_FAILURE_POLICY=Fail FAKE_ACTIONS='["Deny"]' FAKE_GAP=none FAKE_OTHER=no FAKE_REJECT_OWN=no \
-    FAKE_WEAK=none FAKE_NO_SQUADS=no FAKE_BINDING_POLICY=ingress-hostnames FAKE_BINDING_NAME=ingress-hostnames-binding \
+    FAKE_WEAK=none FAKE_NO_SQUADS=no FAKE_ODD_NS=no FAKE_BINDING_POLICY=ingress-hostnames FAKE_BINDING_NAME=ingress-hostnames-binding \
     "$@" bash "${REPO}/scripts/enable-external-dns.sh" >"$OUT" 2>&1
   RC=$?
 }
@@ -120,6 +123,7 @@ for ns in links-dev links-prod payments-dev; do
   expect "${ns}: 12 dry runs (10 bypass attempts, 2 own hosts)" test "$(grep -c "^dry-run ${ns} " "$CALLS")" -eq 12
   expect "${ns}: outside host tried" logged "dry-run ${ns} {\"h\":\[\"gate-check.outside-project.invalid\"\]"
 done
+expect "platform shared namespace (monitoring) not treated as a squad" not_logged "^dry-run monitoring "
 expect "own host uses the naming scheme (dev)" logged 'dry-run links-dev {"h":\["gate-check.links.dev.linkly-project.co.uk"\],"a":\[\],"c":"traefik"}'
 expect "own host uses the naming scheme (prod)" logged 'dry-run links-prod {"h":\["gate-check.links.linkly-project.co.uk"\],"a":\[\],"c":"traefik"}'
 expect "another squad is a real squad when one exists" logged 'dry-run links-dev {"h":\["gate-check.payments.dev.linkly-project.co.uk"\]'
@@ -146,6 +150,9 @@ expect "binding only warns: nothing installed" installed_nothing
 run FAKE_FAILURE_POLICY=Ignore
 expect "policy fails open: refused" refused "must fail closed"
 expect "policy fails open: nothing installed" installed_nothing
+run FAKE_ODD_NS=yes
+expect "squad namespace with an unexpected environment: refused" refused "namespace links-staging has unexpected environment staging"
+expect "squad namespace with an unexpected environment: nothing installed" installed_nothing
 run FAKE_POLICY=missing
 expect "policy missing: refused" refused "ValidatingAdmissionPolicy ingress-hostnames not found"
 run FAKE_GAP=links-prod
