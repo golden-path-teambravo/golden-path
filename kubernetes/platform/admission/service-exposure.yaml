@@ -1,0 +1,49 @@
+# No public load balancers outside the platform. Applied by
+# scripts/bootstrap-platform.sh, never by Argo CD. The AWS Load Balancer
+# Controller only watches the traefik namespace, but EKS's built-in service
+# controller would still create a public load balancer for any other
+# LoadBalancer Service. Squads reach the internet only through Traefik's
+# Ingress, so their Services must be ClusterIP with no external addresses or
+# cloud load balancer annotations. The rule does not depend on namespace
+# labels, so a missing label cannot bypass it.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: service-exposure
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["services"]
+  validations:
+    - expression: "!has(object.spec.type) || object.spec.type == 'ClusterIP'"
+      message: "Services must be ClusterIP; expose web services through a traefik Ingress"
+    - expression: "!has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0"
+      message: "spec.externalIPs is not allowed"
+    - expression: >-
+        !has(object.spec.loadBalancerIP) && !has(object.spec.loadBalancerClass) &&
+        (!has(object.spec.loadBalancerSourceRanges) || size(object.spec.loadBalancerSourceRanges) == 0)
+      message: "load balancer fields are not allowed"
+    - expression: >-
+        !has(object.metadata.annotations) || !object.metadata.annotations.exists(k,
+          k.startsWith('service.beta.kubernetes.io/') || k.startsWith('service.kubernetes.io/'))
+      message: "cloud load balancer annotations (service.beta.kubernetes.io/, service.kubernetes.io/) are not allowed"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: service-exposure-squads
+spec:
+  policyName: service-exposure
+  validationActions: [Deny]
+  matchResources:
+    # Same platform namespaces as ingress-hostnames-squads; traefik owns the
+    # shared NLB Service.
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: [kube-system, kube-public, kube-node-lease, argocd, traefik, aws-load-balancer-controller, monitoring, cert-manager, external-dns]

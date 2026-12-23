@@ -156,12 +156,15 @@ expect "checks the account first" test "$(line_of "aws ")" = "$(line_of "aws sts
 expect "private kubeconfig, context alias linkly-eks" logged "update-kubeconfig --name linkly-eks --region eu-west-2 --kubeconfig .*/kubeconfig --alias linkly-eks"
 expect "every kubectl call names the context" bash -c "! grep '^kubectl' '$CALLS' | grep -vq -- '--context linkly-eks'"
 expect "namespaces applied server-side, not forced" logged "apply --server-side --field-manager=bootstrap-platform --request-timeout=60s -f .*namespaces.yaml"
+expect "admission policies applied server-side, not forced" logged "apply --server-side --field-manager=bootstrap-platform --request-timeout=60s -f .*kubernetes/platform/admission/"
 expect "no --force-conflicts" not_logged "force-conflicts"
 expect "controller gets cluster, region and VPC" logged "helm upgrade --install aws-load-balancer-controller .*--set-string clusterName=linkly-eks --set-string region=eu-west-2 --set-string vpcId=vpc-0123456789abcdef0"
 expect "Traefik installed without CRDs" logged "helm upgrade --install traefik .*--skip-crds"
 expect "both releases wait for readiness" test "$(grep -c "helm upgrade --install .*--wait --timeout 10m" "$CALLS")" -eq 2
-expect "order: namespaces, controller, Traefik" bash -c "
-  a=\$(grep -n 'apply --server-side' '$CALLS' | cut -d: -f1)
+expect "order: namespaces, admission policies, controller, Traefik" bash -c "
+  n=\$(grep -n 'apply --server-side .*namespaces.yaml' '$CALLS' | cut -d: -f1)
+  a=\$(grep -n 'apply --server-side .*admission/' '$CALLS' | cut -d: -f1)
+  [[ -n \$n && \$n -lt \$a ]] || exit 1
   b=\$(grep -n 'upgrade --install aws-load-balancer-controller' '$CALLS' | cut -d: -f1)
   c=\$(grep -n 'upgrade --install traefik' '$CALLS' | cut -d: -f1)
   [[ \$a -lt \$b && \$b -lt \$c ]]"
