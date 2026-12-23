@@ -106,8 +106,11 @@ binding="$(kc get validatingadmissionpolicybinding "$HOSTNAME_POLICY_BINDING" -o
 jq -e --arg p "$HOSTNAME_POLICY" '.spec.policyName == $p and ((.spec.validationActions // []) | index("Deny") != null)' \
   <<<"$binding" >/dev/null || fail "${HOSTNAME_POLICY_BINDING} must bind ${HOSTNAME_POLICY} with validationActions Deny"
 
+# The platform's own shared namespaces (team=platform, environment=shared, for
+# example monitoring) are not squad namespaces; any other environment stops.
 squads="$(kc get namespaces -l team,environment -o json |
-  jq -r '.items[] | [.metadata.name, .metadata.labels.team, .metadata.labels.environment] | @tsv')"
+  jq -r '.items[] | select(.metadata.labels.team != "platform" or .metadata.labels.environment != "shared")
+    | [.metadata.name, .metadata.labels.team, .metadata.labels.environment] | @tsv')"
 [[ -n "$squads" ]] || fail "no squad namespaces (labels team and environment) found"
 teams="$(cut -f2 <<<"$squads" | sort -u)"
 
