@@ -5,6 +5,7 @@ Renders the pinned charts with the values in kubernetes/platform/ using real
 Usage: test_render.py REPO_ROOT CHART_DIR
 """
 import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -227,6 +228,12 @@ econfig = dict(l.split("=", 1) for l in open(os.path.join(EDNS_DIR, "config.env"
 expect("config names the hostname policy and binding; approved project domain and zone",
        econfig == {"PROJECT_DOMAIN": "project-hub.click", "ZONE_ID": "Z0252879EK2ZQHSL3BBK", "HOSTNAME_POLICY": "ingress-hostnames",
                    "HOSTNAME_POLICY_BINDING": "ingress-hostnames-squads"}, econfig)
+foundation_vars = open(os.path.join(REPO, "terraform", "foundation", "variables.tf"), encoding="utf-8").read()
+fdomain = re.search(r'variable\s+"project_domain"\s*\{[^}]*?default\s*=\s*"([^"]+)"', foundation_vars)
+expect("config domain is the domain of the foundation zone (project_domain)",
+       fdomain is not None and fdomain.group(1) == econfig.get("PROJECT_DOMAIN"), fdomain and fdomain.group(1))
+expect("config zone ID is a Route 53 hosted zone ID, as the script requires",
+       re.fullmatch(r"Z[A-Z0-9]{1,32}", econfig.get("ZONE_ID", "")) is not None)
 hostname_docs = [d for d in yaml.safe_load_all(open(os.path.join(PLATFORM, "admission", "ingress-hostnames.yaml"),
                                                     encoding="utf-8")) if d]
 hpolicy = one(hostname_docs, "ValidatingAdmissionPolicy")
