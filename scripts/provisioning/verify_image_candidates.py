@@ -18,11 +18,14 @@ from scripts.provisioning.verify_service_image import (
 AWS_REGION = "eu-west-2"
 SERVICE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 
-# Fixed identities for the existing workflows-v0.2.0 publisher.
-# The annotated tag object points to the listed commit.
+# Approved publisher releases: annotated tag objects and their target commits.
 APPROVED_PUBLISH_SHAS = frozenset({
+    # workflows-v0.2.0
     "8a02fe13b224d4f3e15e7dca412d36ec44935fb3",
     "f266bb04ff7b9d594bca5f4208a02342b2228c1d",
+    # workflows-v0.2.1
+    "3c01a57e4bd7358f19551984de86cdc7f67a8718",
+    "4f0720835895fa10eb468e8b4aea9b1c262f51b7",
 })
 
 
