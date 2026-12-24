@@ -89,26 +89,26 @@ class TestPrepareImageSync(unittest.TestCase):
             source_run_attempt="2",
         )
 
-    def test_notification_reconciles_all_services_with_explicit_source_identity(self):
-        result = self.notify()
-
-        self.assertEqual(result, [
-            evidence("demo-api"),
-            evidence("other-api"),
-        ])
-        self.assertEqual(self.collect.call_count, 2)
-        self.collect.assert_any_call(
-            service="demo-api",
-            manifest=self.manifests["demo-api"],
-            source_run_id=400,
-            source_run_attempt=2,
-        )
-        self.collect.assert_any_call(
-            service="other-api",
-            manifest=self.manifests["other-api"],
-            source_run_id=None,
-            source_run_attempt=None,
-        )
+    def test_notification_reconciles_current_sources_independently_of_hint(self):
+        for run_id, attempt in (
+            ("400", "2"), ("399", "1"), ("400", "1"), ("999", "99")
+        ):
+            with self.subTest(run_id=run_id, attempt=attempt):
+                self.collect.reset_mock()
+                result = receiver.prepare(
+                    self.manifests,
+                    source_repository="golden-path-teambravo/demo-api",
+                    source_run_id=run_id,
+                    source_run_attempt=attempt,
+                )
+                self.assertEqual(result, [
+                    evidence("demo-api"),
+                    evidence("other-api"),
+                ])
+                self.assertEqual(self.collect.call_count, 2)
+                for call in self.collect.call_args_list:
+                    self.assertIsNone(call.kwargs["source_run_id"])
+                    self.assertIsNone(call.kwargs["source_run_attempt"])
 
     def test_unregistered_repository_is_rejected_before_lookup(self):
         with self.assertRaisesRegex(ValueError, "not a registered service"):
@@ -162,19 +162,18 @@ class TestPrepareImageSync(unittest.TestCase):
                     receiver.prepare({"demo-api": deepcopy(value)})
                 self.collect.assert_not_called()
 
-    def test_unsuccessful_notification_is_rejected(self):
+    def test_unsuccessful_current_sources_are_skipped_after_notification(self):
         for status, conclusion in (
             ("completed", "failure"),
             ("completed", "cancelled"),
             ("in_progress", None),
         ):
             with self.subTest(status=status, conclusion=conclusion):
+                self.collect.side_effect = None
                 self.collect.return_value = evidence(
                     "demo-api", status, conclusion
                 )
-                self.collect.side_effect = None
-                with self.assertRaisesRegex(ValueError, "did not succeed"):
-                    self.notify()
+                self.assertEqual(self.notify(), [])
 
     def test_reconciliation_skips_unsuccessful_source_without_retry(self):
         self.collect.side_effect = None
@@ -201,14 +200,12 @@ class TestPrepareImageSync(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "API unavailable"):
             self.notify()
 
-    def test_notification_with_skipped_publish_is_rejected(self):
+    def test_notification_skips_current_sources_without_successful_publish(self):
         item = evidence("demo-api")
         item["jobs"][0]["conclusion"] = "skipped"
         self.collect.side_effect = None
         self.collect.return_value = item
-
-        with self.assertRaisesRegex(ValueError, "did not succeed"):
-            self.notify()
+        self.assertEqual(self.notify(), [])
 
     def test_reconciliation_skips_successful_ci_without_publishing(self):
         item = evidence("demo-api")
@@ -223,6 +220,22 @@ class TestPrepareImageSync(unittest.TestCase):
         self.assertEqual(result, [])
         self.collect.assert_called_once()
 
+
+    def test_failed_current_service_does_not_block_other_services(self):
+        self.collect.side_effect = lambda **kwargs: evidence(
+            kwargs["service"],
+            conclusion=(
+                "failure" if kwargs["service"] == "demo-api" else "success"
+            ),
+        )
+        self.assertEqual(self.notify(), [evidence("other-api")])
+
+    def test_service_without_current_runs_does_not_block_other_services(self):
+        self.collect.side_effect = lambda **kwargs: (
+            None if kwargs["service"] == "demo-api"
+            else evidence(kwargs["service"])
+        )
+        self.assertEqual(self.notify(), [evidence("other-api")])
 
 class TestLoadManifests(unittest.TestCase):
     def test_reads_json_manifests_and_ignores_readme(self):

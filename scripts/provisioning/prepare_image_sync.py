@@ -83,27 +83,24 @@ def prepare(
     source_run_id="",
     source_run_attempt="",
 ):
-    """Reconcile all services while verifying any notifying source explicitly."""
-    run_id, attempt = parse_notification(
+    """Treat notifications as wake-up hints and reconcile current sources."""
+    parse_notification(
         source_repository,
         source_run_id,
         source_run_attempt,
     )
 
-    # Reject an unknown notifying repository before performing any lookup.
+    # Validate the notification's repository, but never select its claimed run.
     select_sources(manifests, source_repository)
     selected = select_sources(manifests)
     evidence = []
 
     for service, manifest in selected:
-        notified = (
-            source_repository == f"golden-path-teambravo/{service}"
-        )
         item = collect_publish_source(
             service=service,
             manifest=manifest,
-            source_run_id=run_id if notified else None,
-            source_run_attempt=attempt if notified else None,
+            source_run_id=None,
+            source_run_attempt=None,
         )
         if item is None:
             continue
@@ -119,13 +116,7 @@ def prepare(
             and job.get("conclusion") == "success"
             for job in item["jobs"]
         )
-
-        if notified:
-            require(
-                succeeded and published,
-                "Notified publishing run did not succeed",
-            )
-        elif not (succeeded and published):
+        if not (succeeded and published):
             continue
 
         evidence.append(item)
