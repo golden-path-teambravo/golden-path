@@ -60,7 +60,8 @@ jobs:
       SOURCE_RUN_ATTEMPT: ${{ inputs.source_run_attempt || '' }}
 
     outputs:
-      evidence: ${{ steps.evidence.outputs.evidence }}
+      has_evidence: ${{ steps.evidence.outputs.has_evidence }}
+      evidence_artifact_id: ${{ steps.upload_evidence.outputs.artifact-id }}
 
     steps:
       - name: Checkout Platform Repository
@@ -120,24 +121,38 @@ jobs:
         run: |
           set -euo pipefail
 
+          evidence_file="$RUNNER_TEMP/publish-evidence.json"
           if [[ -z "$SERVICE_REPOSITORIES" ]]; then
-            echo 'evidence=[]' >> "$GITHUB_OUTPUT"
-            exit 0
+            printf '[]\n' > "$evidence_file"
+          else
+            python3 -B -m scripts.provisioning.prepare_image_sync \
+              --source-repository "$SOURCE_REPOSITORY" \
+              --source-run-id "$SOURCE_RUN_ID" \
+              --source-run-attempt "$SOURCE_RUN_ATTEMPT" \
+              > "$evidence_file"
           fi
 
-          evidence=$(python3 -B -m scripts.provisioning.prepare_image_sync \
-            --source-repository "$SOURCE_REPOSITORY" \
-            --source-run-id "$SOURCE_RUN_ID" \
-            --source-run-attempt "$SOURCE_RUN_ATTEMPT")
+          jq -e 'type == "array"' "$evidence_file" > /dev/null
+          if jq -e 'length > 0' "$evidence_file" > /dev/null; then
+            echo 'has_evidence=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'has_evidence=false' >> "$GITHUB_OUTPUT"
+          fi
 
-          echo "evidence=$evidence" >> "$GITHUB_OUTPUT"
+      - name: Upload Publishing Evidence
+        if: steps.evidence.outputs.has_evidence == 'true'
+        id: upload_evidence
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: service-publish-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/publish-evidence.json
+          if-no-files-found: error
+          retention-days: 1
 
   images:
     name: Verify Published Service Images
     needs: sources
-    if: >-
-      needs.sources.outputs.evidence != '' &&
-      needs.sources.outputs.evidence != '[]'
+    if: needs.sources.outputs.has_evidence == 'true'
     runs-on: ubuntu-24.04
 
     permissions:
@@ -153,6 +168,14 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Download Publishing Evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.sources.outputs.evidence_artifact_id }}
+          path: ${{ runner.temp }}/publish-evidence
+          merge-multiple: true
+          digest-mismatch: error
+
       - name: Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5
         with:
@@ -163,17 +186,12 @@ jobs:
 
       - name: Verify Exact Published Images
         id: images
-        env:
-          PUBLISH_EVIDENCE: ${{ needs.sources.outputs.evidence }}
         shell: bash
         run: |
           set -euo pipefail
 
-          printf '%s' "$PUBLISH_EVIDENCE" \
-            > "$RUNNER_TEMP/publish-evidence.json"
-
           images=$(python3 -B -m scripts.provisioning.verify_image_candidates \
-            "$RUNNER_TEMP/publish-evidence.json")
+            "$RUNNER_TEMP/publish-evidence/publish-evidence.json")
 
           echo "images=$images" >> "$GITHUB_OUTPUT"
 
