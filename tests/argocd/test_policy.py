@@ -2,13 +2,16 @@
 
 Inputs are converted with the real `kubectl annotate --local`, exactly as the
 bootstrap does, then checked. Run through tests/argocd/run.sh, or directly:
-  python3 test_policy.py REPO_ROOT GITOPS_TREE
-GITOPS_TREE is golden-path-gitops at the pinned commit.
+  python3 test_policy.py REPO_ROOT GITOPS_TREE [PRE81_TREE]
+GITOPS_TREE is the golden-path-gitops tree under test (the pinned commit, or a
+candidate tree while a pin is pending). PRE81_TREE, if given, is the last pin
+before TEAMBRAVO-81, used to show that its dev ApplicationSet is refused.
 """
 import base64, copy, json, os, subprocess, sys, tempfile
 import yaml
 
 REPO, GITOPS = sys.argv[1:3]
+PINNED = sys.argv[3] if len(sys.argv) > 3 else None
 NSDIR = os.path.join(GITOPS, "platform", "namespaces")
 POLICY = os.path.join(REPO, "scripts", "argocd_admin_policy.py")
 TMP = tempfile.mkdtemp()
@@ -63,6 +66,7 @@ def load(path):
 ns_files = sorted(f for f in os.listdir(NSDIR) if f.endswith(".yaml"))
 NS = [load(os.path.join(NSDIR, f)) for f in ns_files]
 APPSET = load(os.path.join(GITOPS, "argocd/applicationsets/dev-services.yaml"))
+PRODSET = load(os.path.join(GITOPS, "argocd/applicationsets/prod-services.yaml"))
 PROJ = [
     load(os.path.join(REPO, "kubernetes/argocd/projects", f))
     for f in ("default.yaml", "dev.yaml", "prod.yaml", "monitoring.yaml")
@@ -87,14 +91,12 @@ stamped = all(o["metadata"]["labels"]["platform.linkly.internal/managed-by"] == 
               and "platform.linkly.internal/policy-check" not in o["metadata"]["annotations"]
               for o in out["items"])
 expect(f"namespaces output: {len(out['items'])} objects stamped, marker removed", True, (0 if stamped else 1, ""))
-expect("dev-services ApplicationSet", True, check("applicationsets", [APPSET]))
+expect("dev-services and prod-services ApplicationSets", True, check("applicationsets", [APPSET, PRODSET]))
 out = json.load(open(os.path.join(TMP, "out.json")))
 expect("ApplicationSet output stamped", True,
-       (0 if out["items"][0]["metadata"]["annotations"]["platform.linkly.internal/gitops-revision"] == REV else 1, ""))
-PROD_APPSET = load(os.path.join(GITOPS, "argocd/applicationsets/prod-services.yaml"))
-expect("dev and prod ApplicationSets", True,
-       check("applicationsets", [APPSET, PROD_APPSET]))
-
+       (0 if all(o["metadata"]["annotations"]["platform.linkly.internal/gitops-revision"] == REV for o in out["items"]) else 1, ""))
+# TEAMBRAVO-81, from #51: each bad prod set is checked next to the approved dev
+# set, so the refusal is for the change and not for a missing ApplicationSet.
 for description, mutate in [
     ("automatic prod sync", lambda s: s["template"]["spec"]["syncPolicy"].update(
         {"automated": {"prune": False, "selfHeal": True}})),
@@ -108,9 +110,9 @@ for description, mutate in [
     ("missing shared-resource protection", lambda s: s["template"]["spec"]["syncPolicy"]["syncOptions"].remove(
         "FailOnSharedResource=true")),
 ]:
-    modified = copy.deepcopy(PROD_APPSET)
+    modified = copy.deepcopy(PRODSET)
     mutate(modified[0]["spec"])
-    expect(f"prod: {description}", False, check("applicationsets", [modified]))
+    expect(f"prod: {description}", False, check("applicationsets", [APPSET, modified]))
 
 expect("default, dev, prod and monitoring AppProjects", True,
        check("projects", PROJ, "-"))
@@ -144,7 +146,7 @@ expect("projects output has no revision annotation", True,
 def aset(mut):
     d = copy.deepcopy(APPSET)
     mut(d[0])
-    return check("applicationsets", [d])
+    return check("applicationsets", [d, PRODSET])
 
 
 def setp(path, value):
@@ -198,7 +200,7 @@ for name, mut in [
     ("finalizer in the template", setp(["spec", "template", "metadata", "finalizers"], ["resources-finalizer.argocd.argoproj.io"])),
     ("project default", setp(T + ["project"], "default")),
     ("project templated", setp(T + ["project"], "{{ index .path.segments 1 }}")),
-    ("project prod (dev-only until TEAMBRAVO-81)", setp(T + ["project"], "prod")),
+    ("dev set with project prod", setp(T + ["project"], "prod")),
     ("destination a -prod namespace", setp(T + ["destination", "namespace"], "{{ index .path.segments 1 }}-prod")),
     ("prune true", setp(T + ["syncPolicy", "automated", "prune"], True)),
     ("prune missing", delp(T + ["syncPolicy", "automated", "prune"])),
@@ -236,11 +238,11 @@ for name, mut in [
 print("== ApplicationSet folder contents")
 other = lambda kind, extra: [{"apiVersion": "argoproj.io/v1alpha1" if kind in ("AppProject", "Application") else "v1", "kind": kind,
                               "metadata": {"name": "x", "namespace": "argocd"}, **extra}]
-expect("AppProject in applicationsets", False, check("applicationsets", [APPSET, other("AppProject", {"spec": {}})]))
-expect("Secret in applicationsets", False, check("applicationsets", [APPSET, other("Secret", {"stringData": {"a": "b"}})]))
-expect("Application in applicationsets", False, check("applicationsets", [APPSET, other("Application", {"spec": {}})]))
-expect("ClusterRoleBinding in applicationsets", False, check("applicationsets", [APPSET, [{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRoleBinding", "metadata": {"name": "x"}, "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "cluster-admin"}, "subjects": []}]]))
-expect("duplicate ApplicationSet name", False, check("applicationsets", [APPSET, APPSET]))
+expect("AppProject in applicationsets", False, check("applicationsets", [APPSET, PRODSET, other("AppProject", {"spec": {}})]))
+expect("Secret in applicationsets", False, check("applicationsets", [APPSET, PRODSET, other("Secret", {"stringData": {"a": "b"}})]))
+expect("Application in applicationsets", False, check("applicationsets", [APPSET, PRODSET, other("Application", {"spec": {}})]))
+expect("ClusterRoleBinding in applicationsets", False, check("applicationsets", [APPSET, PRODSET, [{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRoleBinding", "metadata": {"name": "x"}, "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "cluster-admin"}, "subjects": []}]]))
+expect("duplicate ApplicationSet name", False, check("applicationsets", [APPSET, APPSET, PRODSET]))
 gn = copy.deepcopy(APPSET); del gn[0]["metadata"]["name"]; gn[0]["metadata"]["generateName"] = "x-"
 expect("generateName", False, check("applicationsets", [gn]))
 expect("invalid revision argument", False, check("applicationsets", [APPSET], "main"))
@@ -251,6 +253,111 @@ with open(os.path.join(TMP, "badyaml.yaml"), "w") as f:
     f.write("kind: ApplicationSet\nmetadata: [unclosed\n")
 p = subprocess.run(["kubectl", "annotate", "--local", "-f", os.path.join(TMP, "badyaml.yaml"), "-o", "json", "a=1"], capture_output=True, text=True, env=ENV)
 expect("malformed YAML stops kubectl", False, (p.returncode, p.stderr))
+
+
+# ------------------------------------------ TEAMBRAVO-81: dev and prod sets ---
+print("== TEAMBRAVO-81 ApplicationSet profiles")
+SQUAD_LIST = ["links", "analytics", "accounts", "growth", "integrations", "mobile"]
+expect("prod-services listed before dev-services", True, check("applicationsets", [PRODSET, APPSET]))
+out = {o["metadata"]["name"]: o["spec"] for o in json.load(open(os.path.join(TMP, "out.json")))["items"]}
+P_T = out["prod-services"]["template"]
+D_T = out["dev-services"]["template"]
+expect("prod: Applications <squad>-<service>-prod in project prod and <squad>-prod", True,
+       (0 if P_T["metadata"]["name"] == "{{ index .path.segments 1 }}-{{ .path.basename }}-prod" and P_T["spec"]["project"] == "prod"
+        and P_T["spec"]["destination"]["namespace"] == "{{ index .path.segments 1 }}-prod" else 1, ""))
+expect("prod: reads only values-prod.yaml in the six squad folders", True,
+       (0 if [f["path"] for f in out["prod-services"]["generators"][0]["git"]["files"]] == [f"services/{q}/*/values-prod.yaml" for q in SQUAD_LIST]
+        and P_T["spec"]["sources"][0]["helm"]["valueFiles"] == ["$values/{{ .path.path }}/values-prod.yaml"] else 1, ""))
+expect("prod: manual sync, FailOnSharedResource, no pruning", True,
+       (0 if P_T["spec"]["syncPolicy"] == {"syncOptions": ["CreateNamespace=false", "FailOnSharedResource=true"]} else 1, P_T["spec"]["syncPolicy"]))
+expect("dev: names, release, namespace and values file as before TEAMBRAVO-81", True,
+       (0 if D_T["metadata"]["name"] == "{{ index .path.segments 1 }}-{{ .path.basename }}-dev"
+        and D_T["spec"]["sources"][0]["helm"] == {"releaseName": "{{ .path.basename }}", "valueFiles": ["$values/{{ .path.path }}/values-dev.yaml"]}
+        and D_T["spec"]["destination"]["namespace"] == "{{ index .path.segments 1 }}-dev" else 1, ""))
+expect("dev: automatic sync with self-heal, FailOnSharedResource, no pruning", True,
+       (0 if D_T["spec"]["syncPolicy"] == {"automated": {"enabled": True, "selfHeal": True, "prune": False},
+                                           "syncOptions": ["CreateNamespace=false", "FailOnSharedResource=true"]} else 1, ""))
+
+
+def pset(mut):
+    d = copy.deepcopy(PRODSET)
+    mut(d[0])
+    return check("applicationsets", [APPSET, d])
+
+
+files_of = lambda env, squads: [{"path": f"services/{q}/*/values-{env}.yaml"} for q in squads]
+G = ["spec", "generators", 0, "git", "files"]
+PSRC = T + ["sources", 0, "helm"]
+renamed = lambda doc, name: (doc.__setitem__("metadata", dict(doc["metadata"], name=name)), doc)[1]
+for name, docs in [
+    ("only dev-services (prod missing)", [APPSET]),
+    ("only prod-services (dev missing)", [PRODSET]),
+    ("a third ApplicationSet", [APPSET, PRODSET, [renamed(copy.deepcopy(APPSET[0]), "extra-services")]]),
+    ("unknown ApplicationSet name instead of prod-services", [APPSET, [renamed(copy.deepcopy(PRODSET[0]), "prod")]]),
+    ("dev spec under the name prod-services", [APPSET, [renamed(copy.deepcopy(APPSET[0]), "prod-services")]]),
+    ("prod spec under the name dev-services", [[renamed(copy.deepcopy(PRODSET[0]), "dev-services")], PRODSET]),
+]:
+    expect(name, False, check("applicationsets", docs))
+for name, mut in [
+    ("prod: automatic sync", setp(T + ["syncPolicy", "automated"], {"enabled": True, "selfHeal": True, "prune": False})),
+    ("prod: automated block even if disabled", setp(T + ["syncPolicy", "automated"], {"enabled": False})),
+    ("prod: automated prune", setp(T + ["syncPolicy", "automated"], {"prune": True})),
+    ("prod: project dev", setp(T + ["project"], "dev")),
+    ("prod: project default", setp(T + ["project"], "default")),
+    ("prod: templated project", setp(T + ["project"], "{{ index .path.segments 1 }}")),
+    ("prod: a -dev namespace", setp(T + ["destination", "namespace"], "{{ index .path.segments 1 }}-dev")),
+    ("prod: one fixed namespace for every squad", setp(T + ["destination", "namespace"], "links-prod")),
+    ("prod: namespace from the service folder", setp(T + ["destination", "namespace"], "{{ .path.basename }}-prod")),
+    ("prod: reads dev values", setp(PSRC + ["valueFiles"], ["$values/{{ .path.path }}/values-dev.yaml"])),
+    ("prod: reads dev and prod values", setp(PSRC + ["valueFiles"], ["$values/{{ .path.path }}/values-dev.yaml", "$values/{{ .path.path }}/values-prod.yaml"])),
+    ("prod: generator reads values-dev.yaml", setp(G, files_of("dev", SQUAD_LIST))),
+    ("prod: generator reads every folder (services/*/*)", setp(G, [{"path": "services/*/*/values-prod.yaml"}])),
+    ("prod: generator recursive (**)", setp(G, [{"path": "services/links/**/values-prod.yaml"}])),
+    ("prod: generator missing a squad", setp(G, files_of("prod", SQUAD_LIST[:-1]))),
+    ("prod: generator with an extra squad", setp(G, files_of("prod", SQUAD_LIST + ["payments"]))),
+    ("prod: generator exclude entry", setp(G, files_of("prod", SQUAD_LIST) + [{"path": "services/links/x/values-prod.yaml", "exclude": True}])),
+    ("prod: Application name without -prod", setp(["spec", "template", "metadata", "name"], "{{ index .path.segments 1 }}-{{ .path.basename }}")),
+    ("prod: Application name with -dev", setp(["spec", "template", "metadata", "name"], "{{ index .path.segments 1 }}-{{ .path.basename }}-dev")),
+    ("prod: Application name from the whole path", setp(["spec", "template", "metadata", "name"], "{{ .path.path }}")),
+    ("prod: environment label dev", setp(["spec", "template", "metadata", "labels", "environment"], "dev")),
+    ("prod: release name changed", setp(PSRC + ["releaseName"], "{{ index .path.segments 1 }}-{{ .path.basename }}")),
+    ("prod: FailOnSharedResource missing", setp(T + ["syncPolicy", "syncOptions"], ["CreateNamespace=false"])),
+    ("prod: FailOnSharedResource=false", setp(T + ["syncPolicy", "syncOptions"], ["CreateNamespace=false", "FailOnSharedResource=false"])),
+    ("prod: extra sync option Prune=true", setp(T + ["syncPolicy", "syncOptions"], ["CreateNamespace=false", "FailOnSharedResource=true", "Prune=true"])),
+    ("prod: sync retry added", setp(T + ["syncPolicy", "retry"], {"limit": 5})),
+    ("prod: preserveResourcesOnDeletion false", setp(["spec", "syncPolicy", "preserveResourcesOnDeletion"], False)),
+    ("prod: applicationsSync sync", setp(["spec", "syncPolicy", "applicationsSync"], "sync")),
+    ("prod: chart from a branch", setp(T + ["sources", 0, "targetRevision"], "release")),
+    ("prod: values from a branch", setp(T + ["sources", 1, "targetRevision"], "release")),
+    ("prod: finalizer in the template", setp(["spec", "template", "metadata", "finalizers"], ["resources-finalizer.argocd.argoproj.io"])),
+    ("prod: ownerReferences on the ApplicationSet", setp(["metadata", "ownerReferences"], [{"apiVersion": "v1", "kind": "ConfigMap", "name": "x", "uid": "1"}])),
+]:
+    expect(name, False, pset(mut))
+for name, mut in [
+    ("dev: FailOnSharedResource missing (the pre-81 shape)", setp(T + ["syncPolicy", "syncOptions"], ["CreateNamespace=false"])),
+    ("dev: generator reads every folder (the pre-81 shape)", setp(G, [{"path": "services/*/*/values-dev.yaml"}])),
+    ("dev: generator reads values-prod.yaml", setp(G, files_of("prod", SQUAD_LIST))),
+    ("dev: reads prod values", setp(PSRC + ["valueFiles"], ["$values/{{ .path.path }}/values-prod.yaml"])),
+    ("dev: Application name without -dev", setp(["spec", "template", "metadata", "name"], "{{ index .path.segments 1 }}-{{ .path.basename }}")),
+    ("dev: release name changed (would rename existing resources)", setp(PSRC + ["releaseName"], "{{ index .path.segments 1 }}-{{ .path.basename }}")),
+    ("dev: squad paths in another order", setp(G, files_of("dev", list(reversed(SQUAD_LIST))))),
+    ("dev: team label from the service folder", setp(["spec", "template", "metadata", "labels", "team"], "{{ .path.basename }}")),
+]:
+    expect(name, False, aset(mut))
+code, msg = pset(setp(T + ["syncPolicy", "automated"], {"enabled": True, "selfHeal": True, "prune": False}))
+expect("automatic prod sync refused with a clear reason", True, (0 if code and "automatic prod sync is not approved" in msg else 1, msg))
+if PINNED and os.path.exists(os.path.join(PINNED, "argocd/applicationsets/dev-services.yaml")):
+    old = load(os.path.join(PINNED, "argocd/applicationsets/dev-services.yaml"))
+    expect("the previously pinned (pre-81) dev ApplicationSet, with the new prod one", False, check("applicationsets", [old, PRODSET]))
+    expect("the previously pinned (pre-81) dev ApplicationSet on its own", False, check("applicationsets", [old]))
+with tempfile.TemporaryDirectory() as d:
+    src = open(POLICY, encoding="utf-8").read()
+    bad = os.path.join(d, "policy.py")
+    open(bad, "w", encoding="utf-8").write(src.replace('"integrations", "mobile")', '"integrations", "mobile-apps")', 1))
+    raw, _ = convert([APPSET, PRODSET])
+    p = subprocess.run([sys.executable, bad, "check", "applicationsets", REV, raw, os.path.join(d, "o.json")], capture_output=True, text=True)
+    expect("a squad name with a hyphen in the policy is refused for that reason", True,
+           (0 if p.returncode and "must not contain hyphens" in p.stderr else 1, p.stderr.strip()))
 
 
 # ------------------------------------------------------------ namespaces ---

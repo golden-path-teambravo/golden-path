@@ -205,13 +205,14 @@ These notes clarify the intended design. They do not mean the changes have been 
 - **Safety defaults:**
   - The `default` project is locked.
   - The `dev` project is limited to the six `<squad>-dev` namespaces and the chart's four namespaced kinds.
-  - The `prod` project (TEAMBRAVO-82) has the same limits for the six `<squad>-prod` namespaces. Each project has its own repository Secret for the same read-only deploy key; no unscoped Secret or credential template may cover the GitOps repository. No ApplicationSet creates `prod` Applications until TEAMBRAVO-81.
+  - The `prod` project (TEAMBRAVO-82) has the same limits for the six `<squad>-prod` namespaces. Each project has its own repository Secret for the same read-only deploy key; no unscoped Secret or credential template may cover the GitOps repository. The `prod-services` ApplicationSet (TEAMBRAVO-81) creates one `prod` Application per `services/<squad>/<service>/values-prod.yaml`; prod is synced manually until automatic prod sync is approved.
   - SCM and pull request generators are off.
   - ApplicationSets create and update Applications but never delete them, and workloads are kept if an Application is deleted.
-  - Automatic sync and self-heal are on. Pruning stays off until the team reviews it.
+  - Dev: automatic sync and self-heal are on. Prod: manual sync. Pruning stays off until the team reviews it.
+  - Both ApplicationSets read only the six squad folders, Argo CD's stricter Git file matching is on (so `*` is one folder), and `FailOnSharedResource=true` stops a sync that would take over another Application's resource.
 - **Why:** with a root Application, anyone who could merge to GitOps could create ApplicationSets (which can read Secrets in `argocd`) and change namespace Pod Security labels, a path to cluster admin.
 - **Trade-off:** an ApplicationSet change needs two reviews and a manual admin run.
-- **Current status:** GitOps PRs #1, #2 and #3 are merged, and `gitops-revision` pins `245146048369454d9e0fb39436baa58a3691fbd5`, the merge commit of PR #3. On 14 December 2026 the bootstrap installed Argo CD on `linkly-eks` from that pin. Installation, service discovery, self-healing and the negative security tests passed. On 15 December, after the cluster was rebuilt, the same bootstrap reinstalled it. Automatic sync after a reviewed Git change also passed: GitOps PR #4 was merged, and Argo CD reached 2 healthy replicas 3 min 41 s later, with no manual sync (see the [Argo CD README](../../kubernetes/argocd/README.md#live-validation)).
+- **Current status:** GitOps PRs #1, #2 and #3 are merged. On 14 December 2026 the bootstrap installed Argo CD on `linkly-eks` from the merge commit of PR #3. Installation, service discovery, self-healing and the negative security tests passed. On 15 December, after the cluster was rebuilt, the same bootstrap reinstalled it. Automatic sync after a reviewed Git change also passed: GitOps PR #4 was merged, and Argo CD reached 2 healthy replicas 3 min 41 s later, with no manual sync (see the [Argo CD README](../../kubernetes/argocd/README.md#live-validation)). Those runs used the pin `2451460` (PR #3). The pin is now `058e405`, the merge commit of GitOps PR #7, which adds `prod-services` (TEAMBRAVO-81); its live tests are pending.
 - **Details:** [`kubernetes/argocd/README.md`](../../kubernetes/argocd/README.md).
 
 ### Deployment timings: record measurements, not guesses

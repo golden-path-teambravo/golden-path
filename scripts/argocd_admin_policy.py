@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks for the trusted Argo CD bootstrap (TEAMBRAVO-41, TEAMBRAVO-82).
+"""Checks for the trusted Argo CD bootstrap (TEAMBRAVO-41, TEAMBRAVO-82, TEAMBRAVO-81).
 
 Used by scripts/bootstrap-argocd.sh. Standard library only. Every check fails
 closed: anything not explicitly allowed stops the bootstrap before it changes
@@ -64,6 +64,11 @@ ROLE_RESOURCES = {
 ROLE_VERBS = {"get", "list", "watch", "create", "update", "patch", "delete"}
 PSA_KEYS = {f"pod-security.kubernetes.io/{m}{v}" for m in ("enforce", "warn", "audit") for v in ("", "-version")}
 PSA_LEVELS = {"baseline", "restricted"}
+
+# The two ApplicationSets and their environments (TEAMBRAVO-81). Each must be
+# exactly the shape expected_applicationset_spec() builds for its environment.
+APPSET_ENVS = {"dev-services": "dev", "prod-services": "prod"}
+APPSET_SYNC_OPTIONS = ["CreateNamespace=false", "FailOnSharedResource=true"]
 
 # Exactly what the dev and prod projects may deploy: the kinds the shared chart creates.
 SERVICE_KINDS = [
@@ -409,71 +414,60 @@ def check_source(src, where):
              f"{where}: value file {vf!r} must come from services/ in the GitOps repository")
 
 
-def check_prod_applicationset(o, where):
-    """Accept only the reviewed manual-sync production ApplicationSet."""
-    expected = {
+def expected_applicationset_spec(env):
+    """The approved ApplicationSet spec for env (dev or prod).
+
+    Applications are named <squad>-<service>-<env>, in project <env> and
+    namespace <squad>-<env>, with the service folder as the Helm release name
+    and only that environment's values file. The generator lists the six squad
+    folders, so no other folder name can become a namespace or an Application
+    name. Dev syncs automatically with self-heal; prod has no automated block,
+    so it is synced manually until automatic prod sync is approved. Pruning is
+    never automatic, and FailOnSharedResource stops a sync that would take
+    over another Application's resource.
+    """
+    squad, basename, path = "{{ index .path.segments 1 }}", "{{ .path.basename }}", "{{ .path.path }}"
+    source = {"repoURL": GITOPS_URL, "targetRevision": "main"}
+    sync = {"syncOptions": list(APPSET_SYNC_OPTIONS)}
+    if env == "dev":
+        sync["automated"] = {"enabled": True, "selfHeal": True, "prune": False}
+    return {
         "goTemplate": True,
         "goTemplateOptions": ["missingkey=error"],
-        "generators": [{
-            "git": {
-                "repoURL": GITOPS_URL,
-                "revision": "main",
-                "files": [
-                    {"path": f"services/{squad}/*/values-prod.yaml"}
-                    for squad in (
-                        "links", "analytics", "accounts", "growth",
-                        "integrations", "mobile"
-                    )
-                ],
-            },
-        }],
-        "syncPolicy": {
-            "applicationsSync": "create-update",
-            "preserveResourcesOnDeletion": True,
-        },
+        "generators": [{"git": {
+            "repoURL": GITOPS_URL, "revision": "main",
+            "files": [{"path": f"services/{s}/*/values-{env}.yaml"} for s in SQUADS],
+        }}],
+        "syncPolicy": {"applicationsSync": "create-update", "preserveResourcesOnDeletion": True},
         "template": {
-            "metadata": {
-                "name": "{{ index .path.segments 1 }}-{{ .path.basename }}-prod",
-                "labels": {
-                    "team": "{{ index .path.segments 1 }}",
-                    "environment": "prod",
-                },
-            },
+            "metadata": {"name": f"{squad}-{basename}-{env}", "labels": {"team": squad, "environment": env}},
             "spec": {
-                "project": "prod",
+                "project": env,
                 "sources": [
-                    {
-                        "repoURL": GITOPS_URL,
-                        "targetRevision": "main",
-                        "path": "charts/service",
-                        "helm": {
-                            "releaseName": "{{ .path.basename }}",
-                            "valueFiles": [
-                                "$values/{{ .path.path }}/values-prod.yaml"
-                            ],
-                        },
-                    },
-                    {
-                        "repoURL": GITOPS_URL,
-                        "targetRevision": "main",
-                        "ref": "values",
-                    },
+                    dict(source, path="charts/service",
+                         helm={"releaseName": basename, "valueFiles": [f"$values/{path}/values-{env}.yaml"]}),
+                    dict(source, ref="values"),
                 ],
-                "destination": {
-                    "server": IN_CLUSTER,
-                    "namespace": "{{ index .path.segments 1 }}-prod",
-                },
-                "syncPolicy": {
-                    "syncOptions": [
-                        "CreateNamespace=false",
-                        "FailOnSharedResource=true",
-                    ],
-                },
+                "destination": {"server": IN_CLUSTER, "namespace": f"{squad}-{env}"},
+                "syncPolicy": sync,
             },
         },
     }
-    need(o.get("spec") == expected,
-         f"{where}: production ApplicationSet differs from the approved manual-sync configuration")
+
+
+def differences(got, want, where=""):
+    """Paths at which got differs from want, for a readable refusal."""
+    if isinstance(got, dict) and isinstance(want, dict):
+        out = []
+        for k in sorted(set(got) | set(want), key=str):
+            if k not in got or k not in want:
+                out.append(f"{where}.{k}")
+            else:
+                out += differences(got[k], want[k], f"{where}.{k}")
+        return out
+    if isinstance(got, list) and isinstance(want, list) and len(got) == len(want):
+        return [d for i, (g, w) in enumerate(zip(got, want)) for d in differences(g, w, f"{where}[{i}]")]
+    return [] if got == want else [where or "."]
 
 
 def check_applicationset(o, rev):
@@ -483,11 +477,8 @@ def check_applicationset(o, rev):
     need(o.get("apiVersion") == "argoproj.io/v1alpha1", f"{where}: unexpected apiVersion")
     need(md.get("namespace") == "argocd", f"{where}: must be in namespace argocd")
     need(not md.get("finalizers"), f"{where}: finalizers are not allowed")
+    only_keys(md, {"name", "namespace", "labels", "annotations"}, f"{where}.metadata")
     only_keys(o, {"apiVersion", "kind", "metadata", "spec"}, where)
-    if name == "prod-services":
-        check_prod_applicationset(o, where)
-        stamp(o, rev)
-        return
     spec = o.get("spec") or {}
     only_keys(spec, {"goTemplate", "goTemplateOptions", "generators", "template", "syncPolicy"}, f"{where}.spec")
     need(spec.get("goTemplate") is True and "missingkey=error" in (spec.get("goTemplateOptions") or []),
@@ -515,7 +506,11 @@ def check_applicationset(o, rev):
     ts = tmpl.get("spec") or {}
     only_keys(ts, {"project", "source", "sources", "destination", "syncPolicy", "revisionHistoryLimit"},
               f"{where}.template.spec")
-    need(ts.get("project") == "dev", f"{where}: template project must be the fixed name dev")
+    # The environment comes from the ApplicationSet's fixed name, never from
+    # anything a service author controls.
+    env = APPSET_ENVS.get(name)
+    need(env, f"{where}: only the ApplicationSets {', '.join(sorted(APPSET_ENVS))} are allowed")
+    need(ts.get("project") == env, f"{where}: template project must be the fixed name {env}")
     sources = ts.get("sources") or ([ts["source"]] if "source" in ts else [])
     need(sources and not ("source" in ts and "sources" in ts), f"{where}: use either source or sources")
     for j, src in enumerate(sources):
@@ -523,31 +518,37 @@ def check_applicationset(o, rev):
     dest = ts.get("destination") or {}
     only_keys(dest, {"server", "namespace"}, f"{where}.destination")
     need(dest.get("server") == IN_CLUSTER, f"{where}: destination must be the in-cluster server")
-    need(str(dest.get("namespace", "")).endswith("-dev"), f"{where}: destination namespace must be a -dev namespace")
+    need(str(dest.get("namespace", "")).endswith(f"-{env}"), f"{where}: destination namespace must be a -{env} namespace")
     sp = ts.get("syncPolicy") or {}
     only_keys(sp, {"automated", "syncOptions"}, f"{where}.syncPolicy")
-    auto = sp.get("automated") or {}
-    only_keys(auto, {"enabled", "prune", "selfHeal"}, f"{where}.automated")
-    need(auto.get("enabled", True) is True and auto.get("selfHeal") is True,
-         f"{where}: automatic sync and self-healing are required")
-    need(auto.get("prune") is False, f"{where}: automatic pruning must stay disabled")
-    need(
-        set(sp.get("syncOptions") or []) == {
-            "CreateNamespace=false",
-            "FailOnSharedResource=true",
-        },
-        f"{where}: both approved sync options are required",
-    )
+    if env == "dev":
+        auto = sp.get("automated") or {}
+        only_keys(auto, {"enabled", "prune", "selfHeal"}, f"{where}.automated")
+        need(auto.get("enabled", True) is True and auto.get("selfHeal") is True,
+             f"{where}: automatic sync and self-healing are required")
+        need(auto.get("prune") is False, f"{where}: automatic pruning must stay disabled")
+    else:
+        need("automated" not in sp, f"{where}: automatic prod sync is not approved; prod must be synced manually")
+    need(sp.get("syncOptions") == APPSET_SYNC_OPTIONS,
+         f"{where}: sync options must be exactly {', '.join(APPSET_SYNC_OPTIONS)}")
+    # Finally the whole spec must be exactly the approved shape, so nothing the
+    # checks above do not name (paths, names, value files...) can differ.
+    diff = differences(spec, expected_applicationset_spec(env), "spec")
+    need(not diff, f"{where}: differs from the approved {env} ApplicationSet at {', '.join(diff[:5])}")
     stamp(o, rev)
 
 
 def check_applicationsets(objs, rev):
+    # Application names are <squad>-<service>-<env>; with no hyphen in a squad
+    # name, two folders can never produce the same name.
+    need(all(re.fullmatch(r"[a-z0-9]+", s) for s in SQUADS), "squad names must not contain hyphens")
     names = set()
     for o in objs:
         need(o.get("kind") == "ApplicationSet", f"{o.get('kind')} {o['metadata'].get('name')!r}: only ApplicationSets are allowed")
         need(o["metadata"].get("name") not in names, f"duplicate ApplicationSet {o['metadata'].get('name')}")
         names.add(o["metadata"].get("name"))
         check_applicationset(o, rev)
+    need(names == set(APPSET_ENVS), f"the ApplicationSets {' and '.join(sorted(APPSET_ENVS))} are both required")
 
 
 def check_projects(objs):

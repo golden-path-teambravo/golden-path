@@ -1,2 +1,11 @@
-# Reviewed GitOps commit for the dev and prod ApplicationSets.
+# Reviewed golden-path-gitops commit that the bootstrap applies (TEAMBRAVO-41).
+# One full 40-character lowercase commit SHA on main: the merge commit of an
+# approved pull request. Change it only through a reviewed golden-path PR,
+# together with gitops-admin-manifests. See kubernetes/argocd/README.md.
+#
+# First pin: 245146048369454d9e0fb39436baa58a3691fbd5, the merge commit of
+# golden-path-gitops PR #3 (dev ApplicationSet), on top of PR #1 (shared chart)
+# and PR #2 (namespaces and RBAC).
+# Current pin (TEAMBRAVO-81): the merge commit of golden-path-gitops PR #7
+# (dev and prod ApplicationSets), approved on its final commit cc67587.
 058e405ad21adcbbc28c50909be8a7a1b4acc2b6

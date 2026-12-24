@@ -1,3 +1,12 @@
+# Approved admin manifests at the pinned golden-path-gitops commit (TEAMBRAVO-41).
+# One line per file: "<git blob SHA> <path>", for every *.yaml file in
+# platform/namespaces/ and argocd/applicationsets/. The bootstrap refuses to
+# run if the pinned commit has any other file, is missing one, or any hash
+# differs. Update it in the same reviewed PR as gitops-revision; see
+# kubernetes/argocd/README.md for the command that prints it.
+#
+# At 058e405ad21adcbbc28c50909be8a7a1b4acc2b6: platform/namespaces from
+# golden-path-gitops PR #2, argocd/applicationsets from PR #7.
 7b4aa30f42bec7207762629b3e3537037d4c100f argocd/applicationsets/dev-services.yaml
 488f97d01028699c33c81c13bad9ed61e26dec6a argocd/applicationsets/prod-services.yaml
 d3be7c7f2112821a3e1797bf805ec85a183ebb53 platform/namespaces/accounts.yaml
