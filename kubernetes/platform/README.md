@@ -23,8 +23,9 @@ The AWS Load Balancer Controller creates and deletes the NLB for the `traefik/tr
 |---|---|---|---|---|
 | `aws-load-balancer-controller` | `aws-load-balancer-controller` | `aws-load-balancer-controller` 3.7.1 (`https://aws.github.io/eks-charts`) | v3.7.1 | [values](aws-load-balancer-controller/values.yaml) |
 | `traefik` | `traefik` | `traefik` 43.3.1 (`https://traefik.github.io/charts`) | v3.8.2 | [values](traefik/values.yaml) |
+| `cert-manager` | `cert-manager` | `cert-manager` v1.21.4 (`https://charts.jetstack.io`) | v1.21.4 | [values](cert-manager/values.yaml) |
 
-[`namespaces.yaml`](namespaces.yaml) creates both namespaces with Pod Security `restricted` (enforce, audit and warn). Argo CD does not manage these releases and gets no extra permissions.
+[`namespaces.yaml`](namespaces.yaml) creates the three namespaces with Pod Security `restricted` (enforce, audit and warn). Argo CD does not manage these releases and gets no extra permissions.
 
 AWS side (Terraform):
 
@@ -57,7 +58,7 @@ AWS side (Terraform):
      "$(brew --prefix bash)/bin/bash" scripts/bootstrap-platform.sh
    ```
 
-   The script refuses to run if `kubernetes/platform/` or the script has uncommitted changes. It downloads both charts and checks their SHA-256 before contacting AWS. It then checks the account, that the cluster is `ACTIVE` and that the controller's Pod Identity association exists, and installs into a private kubeconfig. It applies in order: namespaces, the admission policies, the controller, then Traefik. Finally it waits for the NLB address. It deletes nothing and can be run again.
+   The script refuses to run if `kubernetes/platform/` or the script has uncommitted changes. It downloads every chart and checks its SHA-256 before contacting AWS. It then checks the account, that the cluster is `ACTIVE` and that the controller's Pod Identity association exists, and installs into a private kubeconfig. It applies in order: namespaces, the admission policies, the controller, Traefik, then cert-manager (controller, webhook, cainjector and CRDs; no issuer). Finally it waits for the NLB address. It deletes nothing and can be run again.
 4. **Argo CD bootstrap** (`scripts/bootstrap-argocd.sh`), so services with an Ingress are synced after Traefik exists.
 
 ## Testing before DNS records exist
@@ -152,6 +153,59 @@ These are the only Route 53 calls the v0.24.0 AWS provider makes with these flag
 
 **Disable or remove:** `helm uninstall external-dns -n external-dns --kube-context linkly-eks` stops all changes. Records already created stay in place (remove them through a reviewed change), then set `enable_external_dns = false`.
 
+## Certificates (cert-manager, TEAMBRAVO-86)
+
+cert-manager is installed with its CRDs (kept if the release is removed). Leader election runs in the `cert-manager` namespace, so nothing is created in `kube-system`. It has **no AWS permissions**: HTTP-01 needs no Route 53 access, so there is no IAM role or Pod Identity association.
+
+**Issuers are a separate step.** The bootstrap creates no ClusterIssuer, so no certificate can be requested. [`scripts/activate-cluster-issuers.sh`](../../scripts/activate-cluster-issuers.sh) adds them and refuses to run until [`cert-manager/issuer-config.env`](cert-manager/issuer-config.env) sets **both** `PROJECT_DOMAIN` (the TEAMBRAVO-84 domain) and `ACME_EMAIL` (a monitored team address, used by Let's Encrypt for expiry and policy notices). Both are committed empty.
+
+```bash
+# 1. In a reviewed PR, set PROJECT_DOMAIN and ACME_EMAIL in issuer-config.env.
+# 2. Check what would be applied (no AWS or cluster access):
+scripts/activate-cluster-issuers.sh staging --dry-run
+# 3. Staging first (untrusted test certificates, generous rate limits):
+AWS_ACCOUNT_ID=264724983119 CLUSTER_NAME=linkly-eks AWS_REGION=eu-west-2 \
+  scripts/activate-cluster-issuers.sh staging
+# 4. Issue one staging certificate through GitOps (for example for hello-web in links-dev),
+#    then name it. Production is refused until that Certificate was issued by staging:
+AWS_ACCOUNT_ID=264724983119 CLUSTER_NAME=linkly-eks AWS_REGION=eu-west-2 \
+  scripts/activate-cluster-issuers.sh production --staging-certificate links-dev/hello-web-tls
+```
+
+Before applying either issuer, the script dry-runs the objects the HTTP-01 solver creates in **every** squad namespace: an Ingress for the namespace's own host (`cert-check.<squad>.dev.<domain>` or `cert-check.<squad>.<domain>`), a ClusterIP Service and the `acmesolver` Pod. All three must be admitted by the hostname policy, Pod Security (`restricted`) and any ResourceQuota or LimitRange in force, or nothing is applied. Dry runs store nothing.
+
+For production, the staging ClusterIssuer being Ready only proves the ACME account was registered. The script also checks the named Certificate:
+- it uses the `letsencrypt-staging` ClusterIssuer;
+- it is Ready, with a `notAfter` date and revision 1 or higher;
+- its names are all inside the project domain, with no wildcards;
+- its current CertificateRequest is Approved and Ready.
+
+It reads no Secrets.
+
+Both ClusterIssuers (`letsencrypt-staging`, `letsencrypt-production`, from [`cluster-issuer.yaml`](cert-manager/cluster-issuer.yaml)) use one HTTP-01 solver:
+
+- `ingressClassName: traefik`. Let's Encrypt calls `http://<host>/.well-known/acme-challenge/...` through public DNS, the NLB and Traefik, so DNS must point at the NLB and port 80 must stay open, with no redirect to HTTPS.
+- `serviceType: ClusterIP`. The default would be NodePort, which squad namespaces will not allow (TEAMBRAVO-46).
+- `selector.dnsZones: [PROJECT_DOMAIN]`. Only names in the project domain can be solved; any other name requested through these issuers fails.
+
+**Compatibility with the hostname policy and squad quotas.** Each challenge creates, in the Certificate's own namespace (cert-manager v1.21.4, `pkg/issuer/acme/http`):
+- an Ingress for exactly the name being validated, with path `/.well-known/acme-challenge/<token>` and class `traefik`. It has no `external-dns.alpha.kubernetes.io/*` annotations, only `nginx.ingress.kubernetes.io/whitelist-source-range`. A squad's own name passes a hostname policy that keeps squads to their own names, as long as the policy does not reject that nginx annotation or the `ImplementationSpecific` path type. The hostname-policy ticket should include this shape in its tests.
+- a ClusterIP Service on port 8089, so `services.nodeports` and `services.loadbalancers` quotas of 0 are fine;
+- one Pod requesting 10m CPU and 64Mi memory, limited to 100m CPU and 64Mi, with a `restricted`-compliant security context. A squad quota needs that much headroom during issuance and renewal.
+
+The activation script checks all three by dry run (above). If quotas or the hostname policy change later, rerun `activate-cluster-issuers.sh staging` to re-check: reapplying an unchanged issuer changes nothing.
+
+**How a service gets a certificate** (once issuers are active): in its GitOps values, set `ingress.annotations` to `cert-manager.io/cluster-issuer: letsencrypt-staging` (later `letsencrypt-production`) and add `ingress.tls` with the host and a Secret name. cert-manager's ingress-shim then creates the Certificate in the service's namespace, and Traefik serves the Secret. HTTP-01 needs the host to resolve publicly to the NLB first: an ExternalDNS record (TEAMBRAVO-85) or an approved temporary alias record. Without one, the challenge fails and the Certificate stays not Ready.
+
+**Renewal.** cert-manager renews a certificate automatically once two thirds of its lifetime have passed (for a 90-day certificate, about 30 days before expiry), and retries with back-off if a renewal fails. Check with `kubectl get certificates -A`: `READY` should be `True` and `RENEWAL TIME` in the future. To force a renewal (for example after changing issuers), use `cmctl renew <name> -n <namespace>`, or delete the certificate's Secret so it is issued again. A certificate stuck not Ready shows the reason in `kubectl describe certificate`, `order` and `challenge`.
+
+**Rate limits.** Let's Encrypt production limits certificates per registered domain and duplicate certificates per week. Always test with staging first. Never loop on a failing production issuance; fix the cause on staging.
+
+| Residual risk | Mitigation |
+|---|---|
+| Once issuers exist, any Ingress with the annotation in a squad namespace can request a certificate (ingress-shim), using up rate limits | The solver only serves the project domain. Ingresses come from reviewed GitOps PRs. The hostname-ownership policy limits each squad to its own names |
+| The ACME account key (`<issuer>-account-key` Secret in `cert-manager`) identifies the team to Let's Encrypt | Only the platform team can read `cert-manager` Secrets |
+
 ## Rollback and removal
 
 - **Bad upgrade:** `helm rollback <release> --kube-context linkly-eks -n <namespace>`, or check out the previous `charts.lock`/values commit and rerun the bootstrap.
@@ -160,14 +214,14 @@ These are the only Route 53 calls the v0.24.0 AWS provider makes with these flag
 
 ## Upgrading a chart
 
-Change the version and SHA-256 in `charts.lock` (from the official repository `index.yaml`), check the upstream IAM policy for that version against `load_balancer_controller.tf`, then run the offline tests. Traefik's CRDs are never installed (`--skip-crds`).
+Change the version and SHA-256 in `charts.lock` (from the official repository `index.yaml`), check the upstream IAM policy for that version against `load_balancer_controller.tf`, then run the offline tests. Traefik's CRDs are never installed (`--skip-crds`); cert-manager's CRDs are upgraded with its chart, so read its upgrade notes first.
 
 ## Tests
 
 Offline (no AWS, no cluster):
 
 ```bash
-tests/platform/run.sh          # renders both charts and checks the settings above; bootstrap with fake aws/kubectl/helm
+tests/platform/run.sh          # renders the charts and checks the settings above; bootstrap and issuer activation with fake aws/kubectl/helm
 tests/teardown/test_teardown.sh .
 tests/admission/run.sh         # admission policies on a real kube-apiserver in Docker (also in CI)
 GITOPS_DIR=../golden-path-gitops tests/admission/run.sh   # plus squad RBAC checks

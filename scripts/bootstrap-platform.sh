@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Installs the platform controllers on the Linkly EKS cluster from pinned,
-# checksum-verified Helm charts (TEAMBRAVO-83), in this order:
+# checksum-verified Helm charts (TEAMBRAVO-83, 86), in this order:
 #   1. platform namespaces          kubernetes/platform/namespaces.yaml
 #   2. admission policies           kubernetes/platform/admission/ (Ingress
 #      hostname ownership, no squad load balancers)
 #   3. AWS Load Balancer Controller kubernetes/platform/aws-load-balancer-controller/
 #   4. Traefik and its public NLB   kubernetes/platform/traefik/
+#   5. cert-manager and its CRDs    kubernetes/platform/cert-manager/
+#      (no issuers: scripts/activate-cluster-issuers.sh adds them later)
 # Chart versions and SHA-256 hashes are in kubernetes/platform/charts.lock.
 #
 # Every chart is downloaded and checked before AWS or the cluster is contacted.
@@ -90,8 +92,8 @@ while read -r release namespace chart version repo sha; do
   NAMESPACE_OF[$release]="$namespace" CHART_OF[$release]="$chart" VERSION_OF[$release]="$version"
   REPO_OF[$release]="$repo" SHA_OF[$release]="$sha"
 done <"$LOCK_FILE"
-[[ "${RELEASES[*]}" == "aws-load-balancer-controller traefik" ]] ||
-  fail "charts.lock must list aws-load-balancer-controller, then traefik"
+[[ "${RELEASES[*]}" == "aws-load-balancer-controller traefik cert-manager" ]] ||
+  fail "charts.lock must list aws-load-balancer-controller, traefik, then cert-manager"
 
 echo "==> Downloading and verifying charts"
 for release in "${RELEASES[@]}"; do
@@ -162,6 +164,8 @@ install_release aws-load-balancer-controller \
   --set-string "vpcId=${vpc_id}"
 # Traefik's CRDs are not installed: only the Kubernetes Ingress provider is on.
 install_release traefik --skip-crds
+# cert-manager installs its CRDs from the chart (crds.enabled, kept on uninstall).
+install_release cert-manager
 
 echo "==> Waiting for the NLB address"
 nlb=""
