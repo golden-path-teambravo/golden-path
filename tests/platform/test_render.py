@@ -224,8 +224,8 @@ expect("namespace external-dns is restricted",
        ens["metadata"]["name"] == "external-dns" and ens["metadata"]["labels"]["pod-security.kubernetes.io/enforce"] == "restricted")
 econfig = dict(l.split("=", 1) for l in open(os.path.join(EDNS_DIR, "config.env"), encoding="utf-8").read().splitlines()
                if l and not l.startswith("#"))
-expect("config names the hostname policy and binding; domain and zone empty (ExternalDNS disabled)",
-       econfig == {"PROJECT_DOMAIN": "", "ZONE_ID": "", "HOSTNAME_POLICY": "ingress-hostnames",
+expect("config names the hostname policy and binding; approved project domain and zone",
+       econfig == {"PROJECT_DOMAIN": "project-hub.click", "ZONE_ID": "Z0252879EK2ZQHSL3BBK", "HOSTNAME_POLICY": "ingress-hostnames",
                    "HOSTNAME_POLICY_BINDING": "ingress-hostnames-squads"}, econfig)
 hostname_docs = [d for d in yaml.safe_load_all(open(os.path.join(PLATFORM, "admission", "ingress-hostnames.yaml"),
                                                     encoding="utf-8")) if d]

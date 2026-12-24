@@ -34,6 +34,8 @@ Each phase needs its own approval to run. Phases D and E also need the project d
 
 ## D. DNS (TEAMBRAVO-84, 85). Needs the domain.
 
+- [ ] Before merging ExternalDNS activation: foundation apply creates `linkly-external-dns-role` and updates deployment `iam:PassRole`; the updated PR has a successful Platform Plan check.
+
 - [ ] The domain is chosen and approved; Terraform foundation creates the public hosted zone; `prevent_destroy` is set.
 - [ ] Delegation: `dig NS <domain>` from a public resolver returns the four Route 53 name servers in the Terraform output.
 - [ ] **Hostname-ownership policy enforced:** the policy and its binding are active, deny mode is set, and they cover every squad namespace. An Ingress in `links-dev` for a host outside `*.links.dev.<domain>` is rejected.

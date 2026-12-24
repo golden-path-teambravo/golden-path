@@ -104,9 +104,10 @@ run() { # [VAR=value...]
   RC=$?
 }
 
-echo "== disabled until configured (the committed state)"
+echo "== disabled configuration is refused"
 expect "committed config names the merged policy and binding" grep -qx 'HOSTNAME_POLICY_BINDING=ingress-hostnames-squads' "$CONFIG"
-expect "committed config leaves the domain and zone empty" grep -qx 'ZONE_ID=' "$CONFIG"
+expect "committed config targets the approved zone" grep -qx 'ZONE_ID=Z0252879EK2ZQHSL3BBK' "$CONFIG"
+printf 'PROJECT_DOMAIN=\nZONE_ID=\nHOSTNAME_POLICY=ingress-hostnames\nHOSTNAME_POLICY_BINDING=ingress-hostnames-squads\n' >"$CONFIG"; commit disabled
 run
 expect "committed config: refused" refused "ExternalDNS stays disabled"
 expect "committed config: no AWS, cluster or helm call" test ! -s "$CALLS"
@@ -140,7 +141,7 @@ expect "only dry runs before the install (nothing stored)" bash -c "
   [[ -n \$first && \$last -lt \$first ]]"
 expect "release limited to the zone and domain" logged "helm upgrade --install external-dns .*external-dns-1.24.0.tgz .*--set-string domainFilters\[0\]=linkly-project.co.uk --set-string extraArgs.zone-id-filter=Z0123456789ABCDEFGHIJ"
 expect "namespace applied server-side" logged "apply --server-side --field-manager=enable-external-dns"
-sed -i 's/$/\r/' "${REPO}/kubernetes/platform/external-dns/chart.lock" "$CONFIG"; commit crlf
+"${PYTHON:-python3}" -c 'import pathlib,sys; [(lambda p: p.write_bytes(p.read_bytes().replace(b"\n", b"\r\n")))(pathlib.Path(f)) for f in sys.argv[1:]]' "${REPO}/kubernetes/platform/external-dns/chart.lock" "$CONFIG"; commit crlf
 run
 expect "CRLF chart.lock and config (Windows checkout) still work" test "$RC" -eq 0
 git -C "$REPO" reset -q --hard HEAD~1

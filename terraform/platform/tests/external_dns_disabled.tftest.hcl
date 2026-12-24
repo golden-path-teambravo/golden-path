@@ -1,10 +1,3 @@
-# Offline check that the platform neither looks up the ExternalDNS role nor
-# associates it while enable_external_dns is false, the default (TEAMBRAVO-85).
-# This is what lets Platform Plan pass before the role exists. Plan only, with
-# fake credentials: only the roles that must already exist are overridden, so a
-# lookup of the ExternalDNS role would fail. Run from terraform/platform:
-#   terraform init -backend=false && terraform test
-
 provider "aws" {
   region                      = "eu-west-2"
   access_key                  = "offline-test"
@@ -62,8 +55,12 @@ override_data {
   values = { version = "v0.0.0-eksbuild.1" }
 }
 
-run "external_dns_disabled_by_default" {
+run "external_dns_disabled" {
   command = plan
+
+  variables {
+    enable_external_dns = false
+  }
 
   assert {
     condition     = length(data.aws_iam_role.external_dns) == 0
@@ -78,5 +75,33 @@ run "external_dns_disabled_by_default" {
   assert {
     condition     = aws_eks_pod_identity_association.load_balancer_controller.service_account == "aws-load-balancer-controller"
     error_message = "The load balancer controller association is always created."
+  }
+}
+
+run "external_dns_enabled" {
+  command = plan
+
+  variables {
+    enable_external_dns = true
+  }
+
+  override_data {
+    target = data.aws_iam_role.external_dns
+    values = { arn = "arn:aws:iam::111122223333:role/linkly-external-dns-role" }
+  }
+
+  assert {
+    condition     = length(data.aws_iam_role.external_dns) == 1 && length(aws_eks_pod_identity_association.external_dns) == 1
+    error_message = "Enabling ExternalDNS must look up one role and create one association."
+  }
+
+  assert {
+    condition = (
+      aws_eks_pod_identity_association.external_dns[0].cluster_name == module.eks.cluster_name &&
+      aws_eks_pod_identity_association.external_dns[0].namespace == "external-dns" &&
+      aws_eks_pod_identity_association.external_dns[0].service_account == "external-dns" &&
+      aws_eks_pod_identity_association.external_dns[0].role_arn == "arn:aws:iam::111122223333:role/linkly-external-dns-role"
+    )
+    error_message = "ExternalDNS must use the correct cluster, namespace, service account and IAM role."
   }
 }
