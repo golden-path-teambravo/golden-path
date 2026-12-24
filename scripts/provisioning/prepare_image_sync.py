@@ -107,11 +107,19 @@ def prepare(
             run.get("status") == "completed"
             and run.get("conclusion") == "success"
         )
+        published = any(
+            job.get("name") == "publish / Publish Accepted Image"
+            and job.get("status") == "completed"
+            and job.get("conclusion") == "success"
+            for job in item["jobs"]
+        )
 
         if source_repository:
-            require(succeeded, "Notified publishing run did not succeed")
-        elif not succeeded:
-            # Leave GitOps unchanged; never select an older successful run.
+            require(
+                succeeded and published,
+                "Notified publishing run did not succeed",
+            )
+        elif not (succeeded and published):
             continue
 
         evidence.append(item)

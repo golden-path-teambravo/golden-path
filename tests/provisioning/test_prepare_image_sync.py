@@ -24,6 +24,11 @@ def evidence(service, status="completed", conclusion="success"):
     return {
         "service": service,
         "run": {"status": status, "conclusion": conclusion},
+        "jobs": [{
+            "name": "publish / Publish Accepted Image",
+            "status": "completed",
+            "conclusion": "success",
+        }],
     }
 
 
@@ -185,6 +190,28 @@ class TestPrepareImageSync(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "API unavailable"):
             self.notify()
+
+    def test_notification_with_skipped_publish_is_rejected(self):
+        item = evidence("demo-api")
+        item["jobs"][0]["conclusion"] = "skipped"
+        self.collect.side_effect = None
+        self.collect.return_value = item
+
+        with self.assertRaisesRegex(ValueError, "did not succeed"):
+            self.notify()
+
+    def test_reconciliation_skips_successful_ci_without_publishing(self):
+        item = evidence("demo-api")
+        item["jobs"][0]["conclusion"] = "skipped"
+        self.collect.side_effect = None
+        self.collect.return_value = item
+
+        result = receiver.prepare({
+            "demo-api": self.manifests["demo-api"]
+        })
+
+        self.assertEqual(result, [])
+        self.collect.assert_called_once()
 
 
 class TestLoadManifests(unittest.TestCase):

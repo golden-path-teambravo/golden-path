@@ -1,10 +1,9 @@
 name: Sync Service Images
 
-# Finds the newest image each requested service has published to ECR and
-# proposes it to GitOps (TEAMBRAVO-108). A service's first image gets its
-# initial values PR; later images get an image update PR. Every PR still needs
-# review before merge. The GitOps App key stays in this repository: service
-# repositories only publish their own images.
+# Verifies service publishing runs and exact ECR image tags before proposing
+# GitOps changes. Successful service publishing dispatches this workflow;
+# scheduled reconciliation remains the fallback. GitOps write credentials
+# stay in the protected platform environment.
 
 on:
   # Every 5 minutes during the team's testing windows only (UTC = UK time in
@@ -13,7 +12,23 @@ on:
     - cron: "*/5 17-19 * * 1-5"
     - cron: "*/5 12-16 * * 6"
     - cron: "*/5 18-20 * * 0"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      source_repository:
+        description: "Source service repository; omit for reconciliation"
+        required: false
+        type: string
+        default: ""
+      source_run_id:
+        description: "Completed service publishing run ID"
+        required: false
+        type: string
+        default: ""
+      source_run_attempt:
+        description: "Service publishing run attempt"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -28,11 +43,100 @@ env:
   AWS_ACCOUNT_ID: "264724983119"
 
 jobs:
-  images:
-    name: Find Newest Service Images
+  sources:
+    name: Collect Service Publishing Evidence
     if: >-
       github.repository == 'golden-path-teambravo/golden-path' &&
       github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: self-service
+
+    permissions:
+      contents: read
+
+    env:
+      SOURCE_REPOSITORY: ${{ inputs.source_repository || '' }}
+      SOURCE_RUN_ID: ${{ inputs.source_run_id || '' }}
+      SOURCE_RUN_ATTEMPT: ${{ inputs.source_run_attempt || '' }}
+
+    outputs:
+      evidence: ${{ steps.evidence.outputs.evidence }}
+
+    steps:
+      - name: Checkout Platform Repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+
+      - name: Select Registered Service Repositories
+        id: services
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 -B - <<'PY'
+          import os
+          from pathlib import Path
+          from scripts.provisioning.prepare_image_sync import (
+              load_manifests,
+              parse_notification,
+              select_sources,
+          )
+
+          parse_notification(
+              os.environ["SOURCE_REPOSITORY"],
+              os.environ["SOURCE_RUN_ID"],
+              os.environ["SOURCE_RUN_ATTEMPT"],
+          )
+          selected = select_sources(
+              load_manifests(Path("terraform/resources/services")),
+              os.environ["SOURCE_REPOSITORY"],
+          )
+          repositories = ",".join(service for service, _ in selected)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"repositories={repositories}\n")
+          PY
+
+      - name: Generate Service Read Token
+        if: steps.services.outputs.repositories != ''
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.REPO_PUBLISHER_APP_ID }}
+          private-key: ${{ secrets.REPO_PUBLISHER_PRIVATE_KEY }}
+          owner: golden-path-teambravo
+          repositories: ${{ steps.services.outputs.repositories }}
+          permission-contents: read
+          permission-actions: read
+
+      - name: Collect Publishing Evidence
+        id: evidence
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          SERVICE_REPOSITORIES: ${{ steps.services.outputs.repositories }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ -z "$SERVICE_REPOSITORIES" ]]; then
+            echo 'evidence=[]' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          evidence=$(python3 -B -m scripts.provisioning.prepare_image_sync \
+            --source-repository "$SOURCE_REPOSITORY" \
+            --source-run-id "$SOURCE_RUN_ID" \
+            --source-run-attempt "$SOURCE_RUN_ATTEMPT")
+
+          echo "evidence=$evidence" >> "$GITHUB_OUTPUT"
+
+  images:
+    name: Verify Published Service Images
+    needs: sources
+    if: >-
+      needs.sources.outputs.evidence != '' &&
+      needs.sources.outputs.evidence != '[]'
     runs-on: ubuntu-24.04
 
     permissions:
@@ -48,7 +152,6 @@ jobs:
         with:
           persist-credentials: false
 
-      # Read-only: this role can only describe images in linkly/* repositories.
       - name: Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5
         with:
@@ -57,54 +160,29 @@ jobs:
           allowed-account-ids: "264724983119"
           role-session-name: ${{ github.run_id }}
 
-      - name: Find Newest Images
+      - name: Verify Exact Published Images
         id: images
+        env:
+          PUBLISH_EVIDENCE: ${{ needs.sources.outputs.evidence }}
+        shell: bash
         run: |
           set -euo pipefail
 
-          REGISTRY="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
-          images='[]'
+          printf '%s' "$PUBLISH_EVIDENCE" \
+            > "$RUNNER_TEMP/publish-evidence.json"
 
-          # Every service created by a service request has a manifest here (TEAMBRAVO-109).
-          # nullglob: an empty directory means no services, not a literal "*.json".
-          shopt -s nullglob
-          for manifest in terraform/resources/services/*.json; do
-            service=$(basename "$manifest" .json)
-            issue=$(jq -r '.request_issue // empty' "$manifest")
-            [[ -n "$issue" ]] || continue
-
-            team=$(jq -r '.team' "$manifest")
-
-            if ! digest=$(aws ecr describe-images --repository-name "linkly/$service" \
-              --query 'sort_by(imageDetails, &imagePushedAt)[-1].imageDigest' \
-              --output text 2>&1); then
-              if [[ "$digest" == *RepositoryNotFoundException* ]]; then
-                echo "linkly/$service does not exist yet: its infrastructure PR has not been applied."
-                continue
-              fi
-              echo "::error::Could not read the images for $service."
-              exit 1
-            fi
-
-            if [[ "$digest" == "None" ]]; then
-              echo "$service has not published an image yet."
-              continue
-            fi
-
-            images=$(jq -c \
-              --arg service "$service" --arg team "$team" --argjson issue "$issue" \
-              --arg digest "$digest" --arg repository "$REGISTRY/linkly/$service" \
-              '. + [{service: $service, team: $team, issue: $issue, digest: $digest, repository: $repository}]' \
-              <<< "$images")
-          done
+          images=$(python3 -B -m scripts.provisioning.verify_image_candidates \
+            "$RUNNER_TEMP/publish-evidence.json")
 
           echo "images=$images" >> "$GITHUB_OUTPUT"
-          echo "Services with a published image: $(jq length <<< "$images")"
 
   plan:
     name: Plan GitOps Updates
     needs: images
-    if: needs.images.outputs.images != '[]'
+    if: >-
+      needs.images.result == 'success' &&
+      needs.images.outputs.images != '' &&
+      needs.images.outputs.images != '[]'
     runs-on: ubuntu-24.04
 
     # The GitOps App key is only available in this protected environment.
