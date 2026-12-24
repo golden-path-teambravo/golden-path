@@ -8,7 +8,10 @@ the GitOps values come from a real temporary git repository, and the Traefik
 NLB is a local HTTP server. Nothing reaches a cluster or the network.
 """
 
+import contextlib
 import http.server
+import importlib.util
+import io
 import json
 import os
 import shutil
@@ -16,7 +19,10 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+import types
 import unittest
+from unittest import mock
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 SCRIPT = os.path.join(REPO, "scripts", "verify_deployment.py")
@@ -26,7 +32,7 @@ NEWER = "sha256:" + "c" * 64
 REPOSITORY = "264724983119.dkr.ecr.eu-west-2.amazonaws.com/hello-web"
 
 FAKE_KUBECTL = r'''#!/usr/bin/env python3
-import hashlib, json, os, sys
+import hashlib, json, os, sys, time
 argv = sys.argv[1:]
 if argv[:1] == ["--context"]:
     argv = argv[2:]
@@ -40,6 +46,10 @@ if isinstance(answer, list):  # successive answers; the last one repeats
     n = int(open(counter).read()) if os.path.exists(counter) else 0
     open(counter, "w").write(str(n + 1))
     answer = answer[min(n, len(answer) - 1)]
+time.sleep(float(os.environ.get("FAKE_KUBECTL_DELAY", "0")))
+if isinstance(answer, dict) and "_sleep" in answer:  # a slow call: {"_sleep": seconds, "answer": ...}
+    time.sleep(answer["_sleep"])
+    answer = answer.get("answer")
 if answer is None:
     print(f"Error from server (NotFound): {key}", file=sys.stderr)
     sys.exit(1)
@@ -55,6 +65,8 @@ class Route(http.server.BaseHTTPRequestHandler):
     hosts = set()
 
     def do_GET(self):
+        if self.headers.get("Host") == "slow.links.dev.project-hub.click":
+            time.sleep(15)
         if self.headers.get("Host") == "redirect.links.dev.project-hub.click":
             self.send_response(302)
             self.send_header("Location", "http://example.invalid/healthz")
@@ -162,23 +174,39 @@ class VerifyDeployment(unittest.TestCase):
         self.scenario["-n links-dev get deployment hello-web -o json"] = self.deployment(web=False, replicas=1)
         self.scenario["-n links-dev get pods -l app.kubernetes.io/name=service -o json"] = {"items": [pod("hello-web-1", NEW)]}
 
-    def run_verifier(self, *extra, timeout="2", expected=None):
+    def verifier_args(self, *extra, timeout="2", expected=None):
         if expected is None:
             expected = ["--expected-revision", self.rev]
+        return ["--team", "links", "--service", "hello-web", "--env", "dev",
+                "--gitops-dir", self.gitops, "--kubectl", self.kubectl, "--timeout", timeout,
+                "--poll-interval", "0", "--worker-window", "1", "--trusted-ref", "main", *expected, *extra]
+
+    def scenario_env(self, env=None):
         scenario = os.path.join(self.tmp, "scenario.json")
         with open(scenario, "w") as fh:
             json.dump(self.scenario, fh)
         self.calls = os.path.join(self.tmp, "calls")
         open(self.calls, "w").close()
-        p = subprocess.run([sys.executable, SCRIPT, "--team", "links", "--service", "hello-web", "--env", "dev",
-                            "--gitops-dir", self.gitops, "--kubectl", self.kubectl, "--timeout", timeout,
-                            "--poll-interval", "0", "--worker-window", "1", "--trusted-ref", "main",
-                            *expected, *extra],
-                           capture_output=True, text=True, env={**os.environ, "FAKE_SCENARIO": scenario,
-                                                               "FAKE_CALLS": self.calls})
+        return {**os.environ, "FAKE_SCENARIO": scenario, "FAKE_CALLS": self.calls, **(env or {})}
+
+    def run_verifier(self, *extra, timeout="2", expected=None, env=None):
+        start = time.monotonic()
+        p = subprocess.run([sys.executable, SCRIPT, *self.verifier_args(*extra, timeout=timeout, expected=expected)],
+                           capture_output=True, text=True, env=self.scenario_env(env))
+        self.elapsed = time.monotonic() - start
         self.rc, self.stderr = p.returncode, p.stderr
         self.report = json.loads(p.stdout) if p.stdout.strip().startswith("{") else None
         return self.report
+
+    def slow_git(self, subcommand, seconds):
+        """PATH entry for a git whose <subcommand> takes <seconds> before it runs."""
+        bindir = os.path.join(self.tmp, "bin")
+        os.makedirs(bindir, exist_ok=True)
+        with open(os.path.join(bindir, "git"), "w") as fh:
+            fh.write(f'#!/bin/sh\nfor a in "$@"; do [ "$a" = {subcommand} ] && sleep {seconds}; done\n'
+                     f'exec {shutil.which("git")} "$@"\n')
+        os.chmod(os.path.join(bindir, "git"), 0o755)
+        return {"PATH": bindir + os.pathsep + os.environ["PATH"]}
 
     def read_calls(self):
         with open(self.calls) as fh:
@@ -441,6 +469,94 @@ class VerifyDeployment(unittest.TestCase):
         self.assertEqual(d["pods"][0]["containers"][0]["restarts"], 4)
         self.assertEqual(d["warning_events"][0]["reason"], "BackOff")
         self.assertNotIn("logs", self.read_calls())
+
+    # --- the time limit (Eid's second review of PR #104) ------------------
+    def assert_timed_out(self, stage, text, within):
+        self.assert_fails(stage, f"timed out after {self.timeout}s")
+        self.assertIn(text, self.report["checks"][0]["detail"])
+        self.assertEqual(len(self.report["checks"]), 1)
+        self.assertIn("diagnostics", self.report)
+        self.assertLess(self.elapsed, within, f"took {self.elapsed:.1f}s")
+
+    def test_slow_git_command_is_stopped_at_the_deadline(self):
+        self.timeout = 2
+        self.run_verifier(timeout="2", env=self.slow_git("fetch", 30))
+        self.assert_timed_out("release", "git fetch did not finish", within=10)
+
+    def test_slow_kubectl_command_is_stopped_at_the_deadline(self):
+        self.timeout = 2
+        key = "-n argocd get application links-hello-web-dev -o json"
+        self.scenario[key] = {"_sleep": 30, "answer": self.scenario[key]}
+        report_file = os.path.join(self.tmp, "report.json")
+        self.run_verifier("--report", report_file, timeout="2")
+        self.assert_timed_out("sync", "kubectl -n argocd get application links-hello-web-dev did not finish",
+                              within=10)
+        self.assertEqual(self.report["diagnostics"]["pods"][0]["containers"][0]["reason"], "CrashLoopBackOff")
+        self.assertIn("FAIL: links-hello-web-dev", self.stderr)
+        with open(report_file) as fh:
+            self.assertEqual(json.load(fh), self.report)
+
+    def test_commands_share_one_time_budget(self):
+        # Each call takes 1s; a full web check makes about nine calls. With one shared budget the run
+        # stops at the 3s limit (plus two diagnostics calls), not after every call has had its own 3s.
+        self.run_verifier(timeout="3", env={"FAKE_KUBECTL_DELAY": "1"})
+        self.assertEqual(self.rc, 1, self.stderr)
+        self.assertEqual(self.report["result"], "fail")
+        self.assertIn("timed out after 3s", self.report["checks"][0]["detail"])
+        self.assertLess(self.elapsed, 7, f"took {self.elapsed:.1f}s")
+        self.assertLess(self.read_calls().count("\n"), 8)
+
+    def test_slow_traefik_request_gets_only_the_remaining_time(self):
+        self.timeout = 3
+        self.scenario["-n links-dev get ingress hello-web -o json"] = \
+            {"spec": {"rules": [{"host": "slow.links.dev.project-hub.click"}]}}
+        self.run_verifier(timeout="3")
+        self.assert_timed_out("web", "Traefik NLB request for slow.links.dev.project-hub.click failed", within=8)
+
+    def test_worker_window_longer_than_the_time_left_fails_without_waiting(self):
+        self.timeout = 2
+        self.worker_scenario()
+        self.run_verifier("--worker-window", "30", timeout="2")
+        self.assert_timed_out("worker", "not enough time left for the 30s worker window", within=10)
+
+    def test_deadline_expiring_during_the_final_check_is_not_a_pass(self):
+        """The clock passes the deadline while the last revision check runs."""
+        spec = importlib.util.spec_from_file_location("verify_deployment_under_test", SCRIPT)
+        vd = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(vd)
+        offset = [0.0]
+        clock = types.SimpleNamespace(monotonic=lambda: time.monotonic() + offset[0], sleep=time.sleep)
+        original, calls = vd.Verifier.check_sync, []
+
+        def check_sync(verifier):
+            result = original(verifier)
+            calls.append(result[0])
+            if len(calls) == 2:  # the re-check just before reporting
+                offset[0] += 3600
+            return result
+
+        out = io.StringIO()
+        with mock.patch.object(vd, "time", clock), mock.patch.object(vd.Verifier, "check_sync", check_sync), \
+                mock.patch.dict(os.environ, self.scenario_env()), contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(io.StringIO()):
+            rc = vd.main(["verify_deployment.py", *self.verifier_args(timeout="600")])
+        report = json.loads(out.getvalue().split("\n\n")[0])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(rc, 1)
+        self.assertEqual(report["result"], "fail")
+        self.assertEqual(report["checks"][0]["check"], "web")
+        self.assertIn("timed out after 600s: all checks passed, but too late", report["checks"][0]["detail"])
+        self.assertIn("diagnostics", report)
+
+    def test_passes_within_the_deadline_with_slow_commands(self):
+        r = self.run_verifier(timeout="20", env={"FAKE_KUBECTL_DELAY": "0.2", **self.slow_git("fetch", 1)})
+        self.assertEqual(self.rc, 0, json.dumps(r, indent=1))
+        self.assertEqual(r["result"], "pass")
+        self.assertNotIn("diagnostics", r)
+        self.worker_scenario()
+        r = self.run_verifier(timeout="10", env={"FAKE_KUBECTL_DELAY": "0.2"})
+        self.assertEqual(self.rc, 0, json.dumps(r, indent=1))
+        self.assertEqual(r["checks"][3]["check"], "worker: process stable")
 
     def test_bad_arguments(self):
         p = subprocess.run([sys.executable, SCRIPT, "--team", "Links", "--service", "x", "--env", "dev",

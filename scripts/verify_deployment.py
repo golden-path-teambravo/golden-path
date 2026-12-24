@@ -41,8 +41,20 @@ A pass needs all of these:
   worker     every pod stays Ready with no restart for --worker-window seconds.
              This shows the process stays up; it is not proof that queue
              messages are processed
-Everything must pass within --timeout seconds of starting; otherwise it fails
-with diagnostics (pod states, exit codes, restart counts, warning events).
+Everything must pass within --timeout seconds of starting (the verification
+deadline, on a monotonic clock); otherwise it fails with diagnostics (pod
+states, exit codes, restart counts, warning events). Every git and kubectl
+command is killed if it is still running at the deadline, the HTTP request and
+the waits get only the time that is left, and the deadline is checked again
+just before a pass is reported, so a pass is never reported after it. The
+diagnostics after a failure share one further DIAGNOSTICS_SECONDS budget.
+
+The deadline is not a hard limit on how long the process runs. Each socket
+operation of the HTTP request is limited to the time left, but the DNS lookup
+of the NLB hostname is not, and a server that sends its reply very slowly can
+take longer. A killed git command can leave a helper process (such as the
+remote helper of a fetch) running briefly after the verifier has moved on.
+To cap the run time, run it under an external limit such as timeout(1).
 
 Exit codes: 0 pass, 1 fail, 2 could not run (bad arguments, missing tools).
 """
@@ -63,6 +75,7 @@ NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 REV_RE = re.compile(r"^[0-9a-f]{40}$")
 RUNNING_PHASES = ("Running", "Terminating")
+DIAGNOSTICS_SECONDS = 10
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -83,6 +96,14 @@ class Failed(Exception):
     """A check failed for good; no point waiting."""
 
 
+class TimedOut(Failed):
+    """The time limit ran out while doing <what>."""
+
+    def __init__(self, timeout, what):
+        super().__init__(f"timed out after {timeout}s: {what}")
+        self.what = what
+
+
 class Verifier:
     def __init__(self, args):
         self.args = args
@@ -90,16 +111,31 @@ class Verifier:
         self.namespace = f"{args.team}-{args.env}"
         self.kubectl_base = [args.kubectl] + (["--context", args.context] if args.context else [])
 
+    # --- time limit --------------------------------------------------------
+    def remaining(self, what):
+        """Seconds left before the deadline; TimedOut if none are."""
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise TimedOut(self.args.timeout, what)
+        return left
+
+    def run_command(self, argv, what):
+        """Runs a command with only the time that is left; it is killed if that runs out."""
+        try:
+            return subprocess.run(argv, capture_output=True, text=True, timeout=self.remaining(what))
+        except subprocess.TimeoutExpired:
+            raise TimedOut(self.args.timeout, f"{what} did not finish") from None
+
     # --- reading -----------------------------------------------------------
     def kubectl(self, *argv, raw=False):
-        p = subprocess.run(self.kubectl_base + list(argv), capture_output=True, text=True)
+        p = self.run_command(self.kubectl_base + list(argv), f"kubectl {' '.join(argv[:5])}")
         if p.returncode:
             last = (p.stderr.strip().splitlines() or ["no output"])[-1]
             raise Unavailable(f"kubectl {' '.join(argv[:3])} failed: {last[:300]}")
         return p.stdout if raw else json.loads(p.stdout)
 
     def git(self, *argv):
-        return subprocess.run(["git", "-C", self.args.gitops_dir, *argv], capture_output=True, text=True)
+        return self.run_command(["git", "-C", self.args.gitops_dir, *argv], f"git {argv[0]}")
 
     def has_commit(self, revision):
         """True if the checkout has the commit, fetching origin once if it does not."""
@@ -241,7 +277,7 @@ class Verifier:
         for host in hosts:
             request = urllib.request.Request(f"http://{lb_host}{path}", headers={"Host": host})
             try:
-                with OPENER.open(request, timeout=10) as r:
+                with OPENER.open(request, timeout=min(10, self.remaining(f"GET {path} with Host {host}"))) as r:
                     code = r.status
             except urllib.error.HTTPError as e:
                 code = e.code
@@ -255,6 +291,9 @@ class Verifier:
 
     def check_worker(self, ready):
         before = {p["metadata"]["uid"]: restarts(p) for p in ready}
+        window = f"the {self.args.worker_window}s worker window"
+        if self.remaining(window) <= self.args.worker_window:
+            raise TimedOut(self.args.timeout, f"not enough time left for {window}")
         time.sleep(self.args.worker_window)
         _, after_pods = self.check_rollout(self.deployment, self.image)
         after = {p["metadata"]["uid"]: restarts(p) for p in after_pods}
@@ -265,9 +304,9 @@ class Verifier:
 
     # --- run ---------------------------------------------------------------
     def run(self):
-        deadline = time.monotonic() + self.args.timeout
+        self.deadline = time.monotonic() + self.args.timeout
         report = {"application": self.app, "namespace": self.namespace, "result": "fail", "checks": []}
-        stage, last = "release", ""
+        stage, last, last_stage = "release", "", ""
         try:
             want_repository, want_digest = self.resolve_expected()
         except Failed as e:
@@ -301,15 +340,22 @@ class Verifier:
                 # Nothing changed while checking: same revision still current.
                 if self.check_sync()[0] != revision:
                     raise Unavailable("a newer revision was synced while checking")
+                self.remaining("all checks passed, but too late")  # never report a pass after the deadline
                 report["checks"] = [{"check": n, "result": "pass", "detail": d} for n, d in checks]
                 report["result"] = "pass"
                 return report
+            except TimedOut as e:
+                if last:  # report the check that was still waiting, as when the poll loop runs out
+                    stage, last = last_stage, f"timed out after {self.args.timeout}s: {last} (then {e.what})"
+                else:
+                    last = str(e)
+                break
             except Failed as e:
                 last = str(e)
                 break
             except Unavailable as e:
-                last = str(e)
-                if time.monotonic() + self.args.poll_interval > deadline:
+                last, last_stage = str(e), stage
+                if time.monotonic() + self.args.poll_interval > self.deadline:
                     last = f"timed out after {self.args.timeout}s: {last}"
                     break
                 time.sleep(self.args.poll_interval)
@@ -324,6 +370,7 @@ class Verifier:
     def diagnostics(self):
         """Pod states and warning events: no logs, environment or Secrets."""
         out = {"pods": [], "warning_events": []}
+        self.deadline = time.monotonic() + DIAGNOSTICS_SECONDS  # bounded even after the time limit has run out
         try:
             prefix = getattr(self, "deployment", self.args.service)
             pods = self.kubectl("-n", self.namespace, "get", "pods", "-o", "json").get("items", [])
@@ -346,7 +393,7 @@ class Verifier:
                 if str((e.get("involvedObject") or {}).get("name", "")).startswith(prefix):
                     out["warning_events"].append({"object": e["involvedObject"].get("name"),
                                                   "reason": e.get("reason"), "message": str(e.get("message", ""))[:200]})
-        except (Unavailable, KeyError, ValueError) as e:
+        except (Unavailable, Failed, KeyError, ValueError) as e:
             out["error"] = str(e)[:300]
         return out
 
@@ -372,7 +419,9 @@ def main(argv):
                     help="the expected revision and Argo CD's revision must be on this ref (default origin/main)")
     ap.add_argument("--context", help="kubectl context (default: the current one)")
     ap.add_argument("--kubectl", default="kubectl")
-    ap.add_argument("--timeout", type=int, default=600, help="seconds to wait for everything to pass (default 600)")
+    ap.add_argument("--timeout", type=int, default=600,
+                    help="verification deadline in seconds (default 600); not a hard limit on run time, "
+                         "see the notes at the top of this script")
     ap.add_argument("--poll-interval", type=int, default=10)
     ap.add_argument("--worker-window", type=int, default=90, help="seconds a worker must stay up (default 90)")
     ap.add_argument("--report", help="also write the JSON report to this file")
