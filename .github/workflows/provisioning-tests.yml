@@ -1,0 +1,37 @@
+name: Provisioning Tests
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "scripts/provisioning/**"
+      - "tests/provisioning/**"
+      - "templates/**"
+      - "scripts/check-gitops-freshness.sh"
+      - "tests/gitops/test-freshness.sh"
+      - ".github/workflows/sync-service-images.yml"
+      - ".github/workflows/provisioning-tests.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Provisioning and Freshness Tests
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+
+      - name: Run Provisioning Tests
+        run: |
+          python3 -B -m unittest discover \
+            -s tests/provisioning \
+            -p 'test_*.py' \
+            -v
+
+      - name: Run Freshness Tests
+        run: bash tests/gitops/test-freshness.sh

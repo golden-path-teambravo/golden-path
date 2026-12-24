@@ -111,20 +111,21 @@ def approved_request(item, token):
 
 
 def record_image(item):
-    """Save the verified image as image_published before the initial GitOps PR.
-
-    If an image is already saved for this request, propose that one, so the
-    initial PR always matches the recorded image.
-    """
+    """Record the verified image, reusing only an identical saved reference."""
     published = f"{item['repository']}@{item['digest']}"
     recorded = read_progress(item["issue"])["steps"]["image_published"]["reference"]
+
     if recorded is None:
         record_success(item["issue"], "image_published", published)
         return item
-    repository, digest = recorded.rsplit("@", 1)
-    if repository != item["repository"]:
-        raise ValueError(f"Request #{item['issue']} recorded an image for another repository")
-    return {**item, "digest": digest}
+
+    if recorded != published:
+        raise ValueError(
+            f"Request #{item['issue']} recorded a different initial image; "
+            "refusing to replace the verified candidate"
+        )
+
+    return item
 
 
 def plan(images, gitops_token, platform_token):
