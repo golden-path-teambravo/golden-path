@@ -104,25 +104,45 @@ def progress_with(image_reference):
 
 class TestRecordImage(unittest.TestCase):
     def test_saves_the_verified_image(self):
-        with mock.patch.object(image_sync, "read_progress", return_value=progress_with(None)), \
-             mock.patch.object(image_sync, "record_success") as record:
+        with mock.patch.object(
+            image_sync, "read_progress", return_value=progress_with(None)
+        ), mock.patch.object(image_sync, "record_success") as record:
             self.assertEqual(record_image(IMAGE), IMAGE)
+
         record.assert_called_once_with(58, "image_published", PUBLISHED)
 
-    def test_reuses_the_image_already_saved(self):
+    def test_reuses_an_identical_saved_image(self):
+        with mock.patch.object(
+            image_sync, "read_progress", return_value=progress_with(PUBLISHED)
+        ), mock.patch.object(image_sync, "record_success") as record:
+            self.assertEqual(record_image(IMAGE), IMAGE)
+
+        record.assert_not_called()
+
+    def test_different_saved_digest_is_refused(self):
         older = "sha256:" + "b" * 64
         saved = f"{IMAGE['repository']}@{older}"
-        with mock.patch.object(image_sync, "read_progress", return_value=progress_with(saved)), \
-             mock.patch.object(image_sync, "record_success") as record:
-            self.assertEqual(record_image(IMAGE)["digest"], older)
+
+        with mock.patch.object(
+            image_sync, "read_progress", return_value=progress_with(saved)
+        ), mock.patch.object(image_sync, "record_success") as record:
+            with self.assertRaisesRegex(ValueError, "different initial image"):
+                record_image(IMAGE)
+
         record.assert_not_called()
 
     def test_image_for_another_repository_is_refused(self):
-        saved = "264724983119.dkr.ecr.eu-west-2.amazonaws.com/linkly/other-api@" + DIGEST
-        with mock.patch.object(image_sync, "read_progress", return_value=progress_with(saved)), \
-             mock.patch.object(image_sync, "record_success") as record:
+        saved = (
+            "264724983119.dkr.ecr.eu-west-2.amazonaws.com/linkly/other-api@"
+            + DIGEST
+        )
+
+        with mock.patch.object(
+            image_sync, "read_progress", return_value=progress_with(saved)
+        ), mock.patch.object(image_sync, "record_success") as record:
             with self.assertRaises(ValueError):
                 record_image(IMAGE)
+
         record.assert_not_called()
 
 
