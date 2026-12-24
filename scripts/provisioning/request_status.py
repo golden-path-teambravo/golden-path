@@ -17,6 +17,7 @@ LABELS = {
     "repository_created": "Service repository",
     "source_published": "Starter source published",
     "team_recorded": "Team ownership",
+    "governance_applied": "Squad access and repository protections",
     "resource_request_created": "AWS infrastructure request (ECR and any SQS/S3)",
     "infrastructure_applied": "AWS infrastructure applied",
     "image_published": "Initial image published",
@@ -49,6 +50,10 @@ FAILURES = {
     "source": (
         "Starter source generation, publishing or verification did not complete.",
         "Check the workflow run for the failed source step. Ask an authorised approver to use `/retry` after correction.",
+    ),
+    "governance": (
+        "Squad access or repository protections could not be applied.",
+        "Check the setup run. A missing squad team, a failed first CI run or a missing App permission are the usual causes. An authorised approver can use `/retry` after correction.",
     ),
     "team": (
         "Team ownership could not be verified.",
@@ -113,6 +118,9 @@ def verified_steps(progress):
 def next_action(done):
     if "request_validated" not in done:
         return "Complete and approve the service request."
+    # governance_applied (TEAMBRAVO-113) is not required here: setup stops
+    # before the infrastructure request when it fails, and older requests
+    # created before it was added must still show their next step.
     if not {"repository_created", "source_published", "team_recorded"} <= done.keys():
         return "Wait for repository setup to finish. If it fails, an authorised approver can use `/retry`."
     if "image_published" not in done:

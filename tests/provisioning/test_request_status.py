@@ -74,6 +74,19 @@ class TestRequestStatus(unittest.TestCase):
         self.assertIn("/retry", body)
         self.assertIn(self.repository, body)
 
+    def test_governance_failure_and_recorded_protections(self):
+        body = self.render("failure", "governance")
+        self.assertIn("Squad access or repository protections could not be applied", body)
+        self.assertIn("/retry", body)
+        self.assertIn("Squad access and repository protections | Pending", body)
+
+        self.progress["steps"]["governance_applied"] = {
+            "status": "succeeded",
+            "reference": "https://github.com/golden-path-teambravo/example-service/settings/branches",
+        }
+        body = self.render()
+        self.assertIn("Squad access and repository protections | Recorded", body)
+
     def test_arbitrary_failure_message_is_rejected(self):
         with self.assertRaises(ValueError):
             self.render("failure", "secret-token-from-api")

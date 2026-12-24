@@ -27,6 +27,10 @@ REFERENCE_PATTERNS = {
     "team_recorded":
         r"team:(accounts|analytics|growth|integrations|links|mobile)",
 
+    # Squad write access and main-branch protections applied (TEAMBRAVO-113).
+    "governance_applied":
+        rf"{ORG_URL}/{SERVICE}/settings/branches",
+
     "ecr_request_created":
         rf"{ORG_URL}/golden-path/(issues|pull)/[1-9][0-9]*",
 

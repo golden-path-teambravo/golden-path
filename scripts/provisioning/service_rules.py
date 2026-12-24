@@ -5,12 +5,20 @@ import base64
 import json
 import re
 import subprocess
+import time
 from pathlib import Path
 from urllib.parse import urlencode
 
 
 ORGANISATION = "golden-path-teambravo"
 REQUIRED_CHECK = "build / Test and Build"
+
+# Squads that may own a service: GitHub teams with these slugs (TEAMBRAVO-113).
+SQUAD_TEAMS = {"accounts", "analytics", "growth", "integrations", "links", "mobile"}
+
+# How long provisioning waits for the first CI run on main.
+CHECK_TIMEOUT_SECONDS = 900
+CHECK_POLL_SECONDS = 20
 
 REPOSITORY_SETTINGS = {
     "allow_merge_commit": False,
@@ -35,7 +43,8 @@ def github_api(endpoint, method="GET", data=None):
         check=True,
     )
 
-    return json.loads(result.stdout)
+    # Some calls (PUT team access) answer 204 with no body.
+    return json.loads(result.stdout) if result.stdout.strip() else {}
 
 def repository_endpoint(repository):
     """Validate the target repository and return its API endpoint."""
@@ -153,6 +162,111 @@ def branch_protection(check_name, app_id):
         "required_conversation_resolution": True,
     }
 
+def grant_team_access(repository, team_slug):
+    """Give the owning squad team write (push) access, and nothing more.
+
+    Safe to repeat. Only this team's access to this repository is set; other
+    teams, collaborators and settings are left unchanged.
+    """
+
+    repository_endpoint(repository)
+
+    if team_slug not in SQUAD_TEAMS:
+        raise ValueError("Team is not an approved squad.")
+
+    try:
+        github_api(f"orgs/{ORGANISATION}/teams/{team_slug}")
+    except subprocess.CalledProcessError as error:
+        raise ValueError(
+            f"GitHub team {team_slug} does not exist or cannot be read. "
+            "Ask an organisation owner to create it."
+        ) from error
+
+    github_api(
+        f"orgs/{ORGANISATION}/teams/{team_slug}/repos/{ORGANISATION}/{repository}",
+        method="PUT",
+        data={"permission": "push"},
+    )
+
+    teams = github_api(f"{repository_endpoint(repository)}/teams")
+    granted = [
+        team for team in teams
+        if team["slug"] == team_slug and team["permission"] in {"push", "maintain", "admin"}
+    ]
+
+    if len(granted) != 1:
+        raise ValueError("Team write access could not be verified.")
+
+def wait_for_required_check(repository, sha, timeout=CHECK_TIMEOUT_SECONDS,
+                            poll=CHECK_POLL_SECONDS, sleep=time.sleep,
+                            clock=time.monotonic):
+    """Wait for the required CI check on a commit to finish, then require success."""
+
+    if not re.fullmatch(r"[a-f0-9]{40}", sha):
+        raise ValueError("Invalid commit SHA.")
+
+    query = urlencode({"check_name": REQUIRED_CHECK, "filter": "latest"})
+    endpoint = f"{repository_endpoint(repository)}/commits/{sha}/check-runs?{query}"
+    deadline = clock() + timeout
+
+    while True:
+        matches = [
+            check for check in github_api(endpoint)["check_runs"]
+            if check["name"] == REQUIRED_CHECK
+            and check["app"]["slug"] == "github-actions"
+        ]
+
+        if len(matches) > 1:
+            raise ValueError("Expected exactly one matching GitHub Actions check.")
+
+        if matches and matches[0]["status"] == "completed":
+            if matches[0]["conclusion"] != "success":
+                raise ValueError("The first CI run on main did not pass.")
+            return
+
+        if clock() >= deadline:
+            raise ValueError("Timed out waiting for the first CI run on main.")
+
+        sleep(poll)
+
+def verify_governance(repository):
+    """Read the live settings back and fail on anything weaker than the policy."""
+
+    endpoint = repository_endpoint(repository)
+    problems = []
+
+    info = github_api(endpoint)
+    for setting, expected in REPOSITORY_SETTINGS.items():
+        if info.get(setting) != expected:
+            problems.append(setting)
+
+    protection = github_api(f"{endpoint}/branches/main/protection")
+    checks = protection.get("required_status_checks") or {}
+    reviews = protection.get("required_pull_request_reviews") or {}
+
+    def enabled(name):
+        return (protection.get(name) or {}).get("enabled")
+
+    expectations = {
+        "required status check": REQUIRED_CHECK in [
+            check.get("context") for check in checks.get("checks", [])
+        ],
+        "branch up to date": checks.get("strict") is True,
+        "administrator protection": enabled("enforce_admins") is True,
+        "approvals": (reviews.get("required_approving_review_count") or 0) >= 1,
+        "CODEOWNERS review": reviews.get("require_code_owner_reviews") is True,
+        "stale approval dismissal": reviews.get("dismiss_stale_reviews") is True,
+        "last push approval": reviews.get("require_last_push_approval") is True,
+        "linear history": enabled("required_linear_history") is True,
+        "force pushes disabled": enabled("allow_force_pushes") is False,
+        "deletion disabled": enabled("allow_deletions") is False,
+        "conversation resolution": enabled("required_conversation_resolution") is True,
+    }
+    problems.extend(name for name, ok in expectations.items() if not ok)
+
+    if problems:
+        raise ValueError(f"Repository governance is not in place: {', '.join(problems)}.")
+
 def configure_repository(repository, team_slug, apply=False):
     """Validate and optionally apply repository governance."""
 
@@ -214,6 +328,17 @@ def main():
     configure.add_argument("team")
     configure.add_argument("--apply", action="store_true")
 
+    grant = commands.add_parser("grant-team")
+    grant.add_argument("repository")
+    grant.add_argument("team")
+
+    wait = commands.add_parser("wait-check")
+    wait.add_argument("repository")
+    wait.add_argument("sha")
+
+    verify = commands.add_parser("verify")
+    verify.add_argument("repository")
+
     args = parser.parse_args()
 
     if args.command == "render-codeowners":
@@ -226,6 +351,18 @@ def main():
             args.team,
             args.apply,
         )
+
+    elif args.command == "grant-team":
+        grant_team_access(args.repository, args.team)
+        print(f"{args.team} has write access to {args.repository}.")
+
+    elif args.command == "wait-check":
+        wait_for_required_check(args.repository, args.sha)
+        print(f"{REQUIRED_CHECK} passed on {args.sha}.")
+
+    elif args.command == "verify":
+        verify_governance(args.repository)
+        print("Repository governance verified.")
 
 
 if __name__ == "__main__":
