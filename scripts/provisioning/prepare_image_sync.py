@@ -83,21 +83,27 @@ def prepare(
     source_run_id="",
     source_run_attempt="",
 ):
-    """Collect evidence without approving an image or writing to GitOps."""
+    """Reconcile all services while verifying any notifying source explicitly."""
     run_id, attempt = parse_notification(
         source_repository,
         source_run_id,
         source_run_attempt,
     )
-    selected = select_sources(manifests, source_repository)
+
+    # Reject an unknown notifying repository before performing any lookup.
+    select_sources(manifests, source_repository)
+    selected = select_sources(manifests)
     evidence = []
 
     for service, manifest in selected:
+        notified = (
+            source_repository == f"golden-path-teambravo/{service}"
+        )
         item = collect_publish_source(
             service=service,
             manifest=manifest,
-            source_run_id=run_id,
-            source_run_attempt=attempt,
+            source_run_id=run_id if notified else None,
+            source_run_attempt=attempt if notified else None,
         )
         if item is None:
             continue
@@ -114,7 +120,7 @@ def prepare(
             for job in item["jobs"]
         )
 
-        if source_repository:
+        if notified:
             require(
                 succeeded and published,
                 "Notified publishing run did not succeed",

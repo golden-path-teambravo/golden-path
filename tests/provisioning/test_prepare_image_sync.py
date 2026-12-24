@@ -89,15 +89,25 @@ class TestPrepareImageSync(unittest.TestCase):
             source_run_attempt="2",
         )
 
-    def test_notification_collects_only_the_matching_service(self):
+    def test_notification_reconciles_all_services_with_explicit_source_identity(self):
         result = self.notify()
 
-        self.assertEqual(result, [evidence("demo-api")])
-        self.collect.assert_called_once_with(
+        self.assertEqual(result, [
+            evidence("demo-api"),
+            evidence("other-api"),
+        ])
+        self.assertEqual(self.collect.call_count, 2)
+        self.collect.assert_any_call(
             service="demo-api",
             manifest=self.manifests["demo-api"],
             source_run_id=400,
             source_run_attempt=2,
+        )
+        self.collect.assert_any_call(
+            service="other-api",
+            manifest=self.manifests["other-api"],
+            source_run_id=None,
+            source_run_attempt=None,
         )
 
     def test_unregistered_repository_is_rejected_before_lookup(self):

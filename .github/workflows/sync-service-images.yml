@@ -88,10 +88,11 @@ jobs:
               os.environ["SOURCE_RUN_ID"],
               os.environ["SOURCE_RUN_ATTEMPT"],
           )
-          selected = select_sources(
-              load_manifests(Path("terraform/resources/services")),
-              os.environ["SOURCE_REPOSITORY"],
-          )
+          manifests = load_manifests(Path("terraform/resources/services"))
+
+          # Validate the notifying repository, then cover the full sync scope.
+          select_sources(manifests, os.environ["SOURCE_REPOSITORY"])
+          selected = select_sources(manifests)
           repositories = ",".join(service for service, _ in selected)
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
