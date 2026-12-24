@@ -89,7 +89,7 @@ jobs:
         id: upload-sbom
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: image-sbom-${{ github.run_attempt }}
+          name: ${{ inputs.image_artifact || 'build' }}-sbom-${{ github.run_attempt }}
           path: sbom.cdx.json
           if-no-files-found: error
 
