@@ -40,7 +40,7 @@ The automation must only target newly provisioned service repositories.
 
 ## Service provisioning integration
 
-The service repository generation workflow should perform the following steps:
+The Service Repository workflow (`.github/workflows/service-repository.yml`) performs these steps for every approved request (TEAMBRAVO-113):
 
 1. Create the service repository.
 2. Generate the service template and shared CI workflow caller.
@@ -53,6 +53,25 @@ The service repository generation workflow should perform the following steps:
 9. Make the repository available to developers.
 
 Provisioning must not report success if governance configuration fails.
+
+In the workflow:
+
+| Step | Command | Recorded as |
+| --- | --- | --- |
+| Generate CODEOWNERS before the first push | `service_rules.py render-codeowners` | part of `source_published` |
+| Wait up to 15 minutes for `build / Test and Build` to pass on the starter commit | `service_rules.py wait-check` | — |
+| Apply the settings and branch protection | `service_rules.py configure --apply --before-team-access` | — |
+| Give the squad team write (push) access | `service_rules.py grant-team` | — |
+| Read back the protections (required check bound to the GitHub Actions app), CODEOWNERS (no errors) and squad access (exactly push; maintain or admin fails) | `service_rules.py verify` | `governance_applied` |
+
+`main` is protected **before** the squad gets write access, so nobody can push straight to `main` while the first CI run is going, and a failed setup never leaves write access on an unprotected repository. GitHub reports a team without write access as a CODEOWNERS error, so the CODEOWNERS content is checked before protection and its errors are checked in `verify`, once the squad has access.
+
+If any step fails, the request status shows "Squad access or repository protections could not be applied" and an authorised approver can use `/retry`; every step is safe to repeat and never widens access beyond the squad's write permission.
+
+Requirements:
+
+- A GitHub team per squad, with the same slug as the squad: `accounts`, `analytics`, `growth`, `integrations`, `links`, `mobile`. An organisation owner creates them.
+- `linkly-repo-publisher` has **Checks: read** (to read the first CI check) and organisation **Members: read** (to give the squad team access), as well as the permissions in `docs/architecture/github-app-access.md`.
 
 ### Generate CODEOWNERS
 

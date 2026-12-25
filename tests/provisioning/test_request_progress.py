@@ -210,6 +210,21 @@ class TestRequestProgress(unittest.TestCase):
             "succeeded",
         )
 
+    def test_governance_applied_accepts_only_the_services_branch_settings(self):
+        progress.validate_reference(
+            "governance_applied",
+            "https://github.com/golden-path-teambravo/orders/settings/branches",
+        )
+        for reference in (
+            "https://github.com/someone/orders/settings/branches",
+            "https://github.com/golden-path-teambravo/orders/settings",
+            "https://github.com/golden-path-teambravo/Orders/settings/branches",
+            "team:links",
+        ):
+            with self.subTest(reference=reference):
+                with self.assertRaises(ValueError):
+                    progress.validate_reference("governance_applied", reference)
+
     def test_infrastructure_applied_accepts_only_a_platform_run(self):
         progress.validate_reference(
             "infrastructure_applied",
