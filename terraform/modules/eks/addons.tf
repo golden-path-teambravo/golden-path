@@ -27,7 +27,8 @@ resource "aws_eks_addon" "vpc_cni" {
   # Add-on tags do not propagate to the network interfaces created by the CNI.
   configuration_values = jsonencode({
     env = {
-      ADDITIONAL_ENI_TAGS = jsonencode(var.tags)
+      ADDITIONAL_ENI_TAGS      = jsonencode(var.tags)
+      ENABLE_PREFIX_DELEGATION = "true"
     }
   })
 
