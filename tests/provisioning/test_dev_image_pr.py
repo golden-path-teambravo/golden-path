@@ -44,12 +44,13 @@ def encoded(text):
 
 
 class FakeGitHub:
-    def __init__(self, pr=None, files=None, base_text=VALUES, head_text=None, moved_to=None):
+    def __init__(self, pr=None, files=None, base_text=VALUES, head_text=None, moved_to=None, later=None):
         self.pr = pr or pull_request()
         self.files = files if files is not None else [{"filename": PATH, "status": "modified"}]
         self.base_text = base_text
         self.head_text = head_text if head_text is not None else VALUES.replace(OLD, NEW)
         self.moved_to = moved_to
+        self.later = later
         self.pr_reads = 0
 
     def __call__(self, endpoint):
@@ -59,6 +60,8 @@ class FakeGitHub:
                 moved = copy.deepcopy(self.pr)
                 moved["head"]["sha"] = self.moved_to
                 return moved
+            if self.later and self.pr_reads > 1:
+                return self.later
             return self.pr
         if endpoint.startswith(f"repos/{REPO}/pulls/7/files"):
             return self.files
@@ -104,6 +107,15 @@ class Rejected(unittest.TestCase):
         head = VALUES.replace(OLD, NEW).replace("linkly/rowaida-demo", "linkly/someone-else")
         self.assertRejected("more than image.digest", head_text=head)
 
+    def test_a_type_change_in_another_field(self):
+        # j166a's #120 review: 1 == True in Python, so loaded values hid this.
+        self.assertRejected("more than image.digest",
+                            head_text=VALUES.replace(OLD, NEW).replace("replicaCount: 1", "replicaCount: true"))
+
+    def test_a_comment_or_formatting_change(self):
+        self.assertRejected("more than image.digest",
+                            head_text=VALUES.replace(OLD, NEW) + "# extra\n")
+
     def test_wrong_digest(self):
         self.assertRejected("published digest", head_text=VALUES.replace(OLD, "sha256:" + "e" * 64))
 
@@ -145,6 +157,20 @@ class Rejected(unittest.TestCase):
 
     def test_branch_moved_while_checking(self):
         self.assertRejected("changed while", moved_to="f" * 40)
+
+    def test_retargeted_while_checking(self):
+        # j166a's #120 review: the head stays the same but the target changes.
+        later = pull_request(base={"ref": "dev", "sha": BASE})
+        self.assertRejected("does not target main", later=later)
+
+    def test_main_moved_while_checking(self):
+        later = pull_request(base={"ref": "main", "sha": "e" * 40})
+        self.assertRejected("changed while", later=later)
+
+    def test_closed_or_made_draft_while_checking(self):
+        for later in (pull_request(state="closed"), pull_request(draft=True)):
+            with self.subTest(later=later):
+                self.assertRejected(later=later)
 
     def test_bad_inputs_are_refused_before_any_call(self):
         for args in (("7", "Mobile", SERVICE, NEW), ("7", TEAM, SERVICE, "latest"), ("7;", TEAM, SERVICE, NEW)):

@@ -13,7 +13,7 @@ opened or updated:
 
 | Step | What it does |
 |---|---|
-| Verify Dev Image Pull Request | `scripts/provisioning/dev_image_pr.py` reads the pull request from GitHub and checks it was opened by `teambravo-gitops[bot]` on `ci/image-<squad>-<service>` in the GitOps repository, targets `main`, is open and not a draft, changes exactly one file (this service's **existing** `values-dev.yaml`), and that the only difference from `main` is `image.digest`, set to the digest that was just published. It also checks the pull request did not move while it was being checked. Any failure stops the job and leaves the pull request for review |
+| Verify Dev Image Pull Request | `scripts/provisioning/dev_image_pr.py` reads the pull request from GitHub and checks it was opened by `teambravo-gitops[bot]` on `ci/image-<squad>-<service>` in the GitOps repository, targets `main`, is open and not a draft, changes exactly one file (this service's **existing** `values-dev.yaml`), and that the file is `main`'s file byte for byte with only the `image.digest` value replaced by the digest that was just published (so a change of type, such as `1` to `true`, also counts as a difference). Before returning it reads the pull request again and stops if the branch, the target or `main` moved, or the pull request was closed or made a draft. Any failure stops the job and leaves the pull request for review |
 | Generate Approver Token | Token for the separate approver App, only after the check passed |
 | Approve and Enable Auto-Merge | The approver App approves the **exact commit that was checked** and enables squash auto-merge with `--match-head-commit`, so only that commit can merge, and only once the required checks pass |
 

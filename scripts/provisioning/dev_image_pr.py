@@ -12,7 +12,6 @@ Prints `pr_number=` and `head_sha=` lines for $GITHUB_OUTPUT.
 
 import argparse
 import base64
-import copy
 import json
 import re
 import subprocess
@@ -81,27 +80,48 @@ def check_files(files, team, service):
         )
 
 
+def single_field(mapping, name):
+    """Return the one value node for `name` in a YAML mapping node."""
+
+    if not isinstance(mapping, yaml.MappingNode):
+        raise ValueError(f"Expected a mapping around {name}.")
+
+    matches = [
+        value for key, value in mapping.value
+        if isinstance(key, yaml.ScalarNode) and key.value == name
+    ]
+    if len(matches) != 1:
+        raise ValueError(f"Expected exactly one {name} field.")
+    return matches[0]
+
+
+def expected_text(base_text, digest):
+    """main's file with only the image.digest scalar replaced.
+
+    Built the same way as scripts/update-gitops-image.py, so a genuine update
+    matches byte for byte. Comparing text rather than loaded values keeps YAML
+    types: `replicaCount: 1` changed to `replicaCount: true` is a difference.
+    """
+
+    document = yaml.compose(base_text, Loader=yaml.SafeLoader)
+    node = single_field(single_field(document, "image"), "digest")
+
+    if not isinstance(node, yaml.ScalarNode):
+        raise ValueError("image.digest on main is not a single value.")
+    if node.value == digest:
+        raise ValueError("main already has this digest; nothing to approve.")
+
+    return base_text[:node.start_mark.index] + f'"{digest}"' + base_text[node.end_mark.index:]
+
+
 def check_values(base_text, head_text, digest):
     """The only difference is image.digest, set to the published digest."""
 
-    base = yaml.safe_load(base_text)
-    head = yaml.safe_load(head_text)
-
-    for name, values in (("main", base), ("pull request", head)):
-        if not isinstance(values, dict) or not isinstance(values.get("image"), dict):
-            raise ValueError(f"The {name} values file has no image section.")
-
-    if head["image"].get("digest") != digest:
-        raise ValueError("The pull request does not set the published digest.")
-
-    if base["image"].get("digest") == digest:
-        raise ValueError("main already has this digest; nothing to approve.")
-
-    expected = copy.deepcopy(base)
-    expected["image"]["digest"] = digest
-
-    if head != expected:
-        raise ValueError("The pull request changes more than image.digest.")
+    if head_text != expected_text(base_text, digest):
+        raise ValueError(
+            "The pull request changes more than image.digest, "
+            "or does not set it to the published digest."
+        )
 
 
 def verify(pr_number, team, service, digest, api=None):
@@ -134,9 +154,12 @@ def verify(pr_number, team, service, digest, api=None):
 
     check_values(read(base_sha), read(head_sha), digest)
 
-    # The approval is for this commit only. If the branch moved while we
-    # checked, stop: the next run checks the new commit.
-    if api(f"repos/{GITOPS_REPO}/pulls/{pr_number}")["head"]["sha"] != head_sha:
+    # The approval is for this commit against this main. If the branch moved,
+    # the PR was retargeted or main moved while we checked, stop: the next run
+    # checks again.
+    latest = api(f"repos/{GITOPS_REPO}/pulls/{pr_number}")
+    check_pull_request(latest, team, service)
+    if latest["head"]["sha"] != head_sha or latest["base"]["sha"] != base_sha:
         raise ValueError("The pull request changed while it was being checked.")
 
     return head_sha
