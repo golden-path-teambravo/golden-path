@@ -1,8 +1,12 @@
 """Offline tests: new service repositories get squad access and protections (TEAMBRAVO-113)."""
 
+import base64
 import subprocess
 import unittest
+from pathlib import Path
 from unittest.mock import patch
+
+import yaml
 
 from scripts.provisioning import service_rules as sr
 
@@ -149,6 +153,99 @@ class VerifyGovernance(unittest.TestCase):
             with self.subTest(settings=settings, branch=branch):
                 with self.assertRaisesRegex(ValueError, "not in place"):
                     self.verify(settings, branch)
+
+
+class ProtectBeforeAccess(unittest.TestCase):
+    """Eid's #116 review: main is protected before the squad gets write access."""
+
+    def setup_api(self, codeowners_errors=(), teams=None):
+        calls = []
+        endpoint = "repos/golden-path-teambravo/orders"
+
+        def api(path, method="GET", data=None):
+            calls.append((method, path))
+            if method != "GET":
+                return {}
+            if path == endpoint:
+                return dict(sr.REPOSITORY_SETTINGS, default_branch="main")
+            if path.endswith("/commits/main"):
+                return {"sha": SHA}
+            if "/contents/.github/CODEOWNERS" in path:
+                return {"content": base64.b64encode(sr.generate_codeowners("links").encode()).decode()}
+            if "/codeowners/errors" in path:
+                return {"errors": list(codeowners_errors)}
+            if "/check-runs" in path:
+                return {"check_runs": [check()]}
+            if path.endswith("/branches/main/protection"):
+                return protection()
+            if path.endswith("/teams"):
+                return teams if teams is not None else [{"slug": "links", "permission": "push"}]
+            raise AssertionError(path)
+
+        return api, calls
+
+    def test_protection_before_access_skips_the_codeowners_errors_check(self):
+        # Until the squad has access GitHub reports its team as a CODEOWNERS error.
+        api, calls = self.setup_api(codeowners_errors=[{"message": "Unknown owner"}])
+        with patch.object(sr, "github_api", side_effect=api), patch("builtins.print"):
+            sr.configure_repository("orders", "links", apply=True, before_team_access=True)
+        self.assertNotIn("codeowners/errors", " ".join(path for _, path in calls))
+        self.assertIn(("PUT", "repos/golden-path-teambravo/orders/branches/main/protection"), calls)
+
+    def test_wrong_codeowners_still_blocks_protection_before_access(self):
+        api, calls = self.setup_api()
+
+        def wrong(path, method="GET", data=None):
+            if "/contents/.github/CODEOWNERS" in path:
+                return {"content": base64.b64encode(b"* @someone/else\n").decode()}
+            return api(path, method, data)
+
+        with patch.object(sr, "github_api", side_effect=wrong), patch("builtins.print"):
+            with self.assertRaisesRegex(ValueError, "CODEOWNERS"):
+                sr.configure_repository("orders", "links", apply=True, before_team_access=True)
+        self.assertEqual([c for c in calls if c[0] != "GET"], [])
+
+    def test_finished_setup_passes_verification(self):
+        api, _ = self.setup_api()
+        with patch.object(sr, "github_api", side_effect=api):
+            sr.verify_setup("orders", "links")
+
+    def test_verification_fails_without_squad_access_or_with_codeowners_errors(self):
+        for errors, teams in (([{"message": "Unknown owner"}], None), ((), [])):
+            with self.subTest(errors=errors, teams=teams):
+                api, _ = self.setup_api(codeowners_errors=errors, teams=teams)
+                with patch.object(sr, "github_api", side_effect=api):
+                    with self.assertRaises(ValueError):
+                        sr.verify_setup("orders", "links")
+
+
+class WorkflowOrder(unittest.TestCase):
+    """The setup steps run in this order, and any failure stops the rest."""
+
+    STEPS = ["first-ci", "governance", "team-access", "verify-setup", "record-governance"]
+
+    def setUp(self):
+        workflow = Path(__file__).resolve().parents[2] / ".github/workflows/service-repository.yml"
+        self.steps = yaml.safe_load(workflow.read_text())["jobs"]["create"]["steps"]
+        self.ids = [step.get("id") for step in self.steps]
+
+    def step(self, step_id):
+        return self.steps[self.ids.index(step_id)]
+
+    def test_main_is_protected_before_the_squad_gets_access(self):
+        positions = [self.ids.index(step_id) for step_id in self.STEPS]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("--before-team-access", self.step("governance")["run"])
+
+    def test_a_failed_step_stops_the_steps_after_it(self):
+        # No condition or continue-on-error: if protection fails, access is never granted.
+        for step_id in self.STEPS:
+            with self.subTest(step=step_id):
+                self.assertNotIn("if", self.step(step_id))
+                self.assertNotIn("continue-on-error", self.step(step_id))
+
+    def test_setup_is_verified_after_access_is_granted(self):
+        self.assertIn('verify "$SERVICE" "$TEAM"', self.step("verify-setup")["run"])
 
 
 class GitHubApi(unittest.TestCase):

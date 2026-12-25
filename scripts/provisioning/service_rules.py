@@ -114,8 +114,13 @@ def get_required_check_app_id(repository, sha):
 
     return check["app"]["id"]
 
-def verify_codeowners(repository, team_slug, sha):
-    """Verify that the expected CODEOWNERS file exists and is valid."""
+def verify_codeowners(repository, team_slug, sha, check_errors=True):
+    """Verify that the expected CODEOWNERS file exists and is valid.
+
+    GitHub reports a team without write access as a CODEOWNERS error, so
+    provisioning checks the content before the squad has access and the
+    errors once access is granted (check_errors=False, then verify_setup).
+    """
 
     endpoint = repository_endpoint(repository)
 
@@ -127,6 +132,9 @@ def verify_codeowners(repository, team_slug, sha):
 
     if content != generate_codeowners(team_slug):
         raise ValueError("CODEOWNERS does not match the expected configuration.")
+
+    if not check_errors:
+        return
 
     result = github_api(
         f"{endpoint}/codeowners/errors?ref={sha}"
@@ -161,6 +169,21 @@ def branch_protection(check_name, app_id):
         "allow_deletions": False,
         "required_conversation_resolution": True,
     }
+
+def verify_setup(repository, team_slug):
+    """Check the finished setup: protections, valid CODEOWNERS and squad access."""
+
+    verify_governance(repository)
+
+    sha = github_api(f"{repository_endpoint(repository)}/commits/main")["sha"]
+    verify_codeowners(repository, team_slug, sha)
+
+    teams = github_api(f"{repository_endpoint(repository)}/teams")
+    if not any(
+        team["slug"] == team_slug and team["permission"] in {"push", "maintain", "admin"}
+        for team in teams
+    ):
+        raise ValueError("Team write access could not be verified.")
 
 def grant_team_access(repository, team_slug):
     """Give the owning squad team write (push) access, and nothing more.
@@ -267,8 +290,12 @@ def verify_governance(repository):
     if problems:
         raise ValueError(f"Repository governance is not in place: {', '.join(problems)}.")
 
-def configure_repository(repository, team_slug, apply=False):
-    """Validate and optionally apply repository governance."""
+def configure_repository(repository, team_slug, apply=False, before_team_access=False):
+    """Validate and optionally apply repository governance.
+
+    before_team_access: protect main before the squad gets write access
+    (TEAMBRAVO-113). CODEOWNERS errors are then checked by verify_setup.
+    """
 
     endpoint = repository_endpoint(repository)
 
@@ -279,7 +306,7 @@ def configure_repository(repository, team_slug, apply=False):
 
     sha = github_api(f"{endpoint}/commits/main")["sha"]
 
-    verify_codeowners(repository, team_slug, sha)
+    verify_codeowners(repository, team_slug, sha, check_errors=not before_team_access)
 
     app_id = get_required_check_app_id(repository, sha)
 
@@ -327,6 +354,8 @@ def main():
     configure.add_argument("repository")
     configure.add_argument("team")
     configure.add_argument("--apply", action="store_true")
+    configure.add_argument("--before-team-access", action="store_true",
+                           help="protect main before the squad has access")
 
     grant = commands.add_parser("grant-team")
     grant.add_argument("repository")
@@ -338,6 +367,7 @@ def main():
 
     verify = commands.add_parser("verify")
     verify.add_argument("repository")
+    verify.add_argument("team")
 
     args = parser.parse_args()
 
@@ -350,6 +380,7 @@ def main():
             args.repository,
             args.team,
             args.apply,
+            args.before_team_access,
         )
 
     elif args.command == "grant-team":
@@ -361,8 +392,8 @@ def main():
         print(f"{REQUIRED_CHECK} passed on {args.sha}.")
 
     elif args.command == "verify":
-        verify_governance(args.repository)
-        print("Repository governance verified.")
+        verify_setup(args.repository, args.team)
+        print("Repository setup verified.")
 
 
 if __name__ == "__main__":

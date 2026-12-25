@@ -59,9 +59,12 @@ In the workflow:
 | Step | Command | Recorded as |
 | --- | --- | --- |
 | Generate CODEOWNERS before the first push | `service_rules.py render-codeowners` | part of `source_published` |
-| Give the squad team write (push) access | `service_rules.py grant-team` | — |
 | Wait up to 15 minutes for `build / Test and Build` to pass on the starter commit | `service_rules.py wait-check` | — |
-| Apply the settings and branch protection, then read them back | `service_rules.py configure --apply` and `verify` | `governance_applied` |
+| Apply the settings and branch protection | `service_rules.py configure --apply --before-team-access` | — |
+| Give the squad team write (push) access | `service_rules.py grant-team` | — |
+| Read back the protections, CODEOWNERS (no errors) and squad access | `service_rules.py verify` | `governance_applied` |
+
+`main` is protected **before** the squad gets write access, so nobody can push straight to `main` while the first CI run is going, and a failed setup never leaves write access on an unprotected repository. GitHub reports a team without write access as a CODEOWNERS error, so the CODEOWNERS content is checked before protection and its errors are checked in `verify`, once the squad has access.
 
 If any step fails, the request status shows "Squad access or repository protections could not be applied" and an authorised approver can use `/retry`; every step is safe to repeat and never widens access beyond the squad's write permission.
 

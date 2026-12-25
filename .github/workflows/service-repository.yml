@@ -464,16 +464,11 @@ jobs:
               ;;
           esac
 
-      # TEAMBRAVO-113: the squad can push and re-run CI, and main is protected
-      # (docs/runbooks/service-repository-governance.md). Each step is safe to
-      # repeat, so /retry resumes here after a failure.
-      - name: Grant Squad Team Access
-        id: team-access
-        env:
-          GH_TOKEN: ${{ steps.publish-token.outputs.token }}
-          SERVICE: ${{ steps.request.outputs.service }}
-          TEAM: ${{ steps.request.outputs.team }}
-        run: python3 scripts/provisioning/service_rules.py grant-team "$SERVICE" "$TEAM"
+      # TEAMBRAVO-113 (docs/runbooks/service-repository-governance.md).
+      # Order matters: main is protected before the squad gets write access,
+      # so nobody can push straight to main while CI runs, and a failed setup
+      # never leaves write access on an unprotected repository. Each step is
+      # safe to repeat, so /retry resumes here after a failure.
 
       # Branch protection needs a real passing check on main to pin to.
       - name: Wait for First CI on Main
@@ -495,10 +490,24 @@ jobs:
           GH_TOKEN: ${{ steps.publish-token.outputs.token }}
           SERVICE: ${{ steps.request.outputs.service }}
           TEAM: ${{ steps.request.outputs.team }}
-        run: |
-          set -euo pipefail
-          python3 scripts/provisioning/service_rules.py configure "$SERVICE" "$TEAM" --apply
-          python3 scripts/provisioning/service_rules.py verify "$SERVICE"
+        run: python3 scripts/provisioning/service_rules.py configure "$SERVICE" "$TEAM" --apply --before-team-access
+
+      - name: Grant Squad Team Access
+        id: team-access
+        env:
+          GH_TOKEN: ${{ steps.publish-token.outputs.token }}
+          SERVICE: ${{ steps.request.outputs.service }}
+          TEAM: ${{ steps.request.outputs.team }}
+        run: python3 scripts/provisioning/service_rules.py grant-team "$SERVICE" "$TEAM"
+
+      # Read everything back: protections, valid CODEOWNERS and squad access.
+      - name: Verify Repository Setup
+        id: verify-setup
+        env:
+          GH_TOKEN: ${{ steps.publish-token.outputs.token }}
+          SERVICE: ${{ steps.request.outputs.service }}
+          TEAM: ${{ steps.request.outputs.team }}
+        run: python3 scripts/provisioning/service_rules.py verify "$SERVICE" "$TEAM"
 
       - name: Record Protections Progress
         id: record-governance
@@ -531,9 +540,10 @@ jobs:
                 (steps.generate-source.outcome == 'failure' ||
                  steps.publish-source.outcome == 'failure') && 'source' ||
                 steps.owning-team.outcome == 'failure' && 'team' ||
-                (steps.team-access.outcome == 'failure' ||
-                 steps.first-ci.outcome == 'failure' ||
-                 steps.governance.outcome == 'failure') && 'governance' ||
+                (steps.first-ci.outcome == 'failure' ||
+                 steps.governance.outcome == 'failure' ||
+                 steps.team-access.outcome == 'failure' ||
+                 steps.verify-setup.outcome == 'failure') && 'governance' ||
                 'setup' }}
         run: python3 -m scripts.provisioning.request_status "$ISSUE" setup "$STATUS_OUTCOME" "$STATUS_REASON"
 
