@@ -10,9 +10,10 @@ the result as a GitHub check run on the GitOps commit:
   (`scripts/verify_service_access.py`, TEAMBRAVO-117).
 
 The EKS API endpoint only accepts the approved addresses, so the checks run
-in the cluster and only their results leave it. Promotion
-(`scripts/promotion/require_deploy_check.py`) and the request issue
-(`scripts/provisioning/record_verification.py`) read these check runs.
+in the cluster and only their results leave it. Two separate changes consume
+these check runs: the promotion gate in `promote-image.yml` (TEAMBRAVO-116)
+and the request-issue reporting workflow (TEAMBRAVO-116/117). Neither is part
+of this change, and this change works without them.
 
 Installed by `scripts/bootstrap-deploy-verifier.sh`; the manifests come from
 `scripts/deploy-verifier/render.py`. Argo CD does not manage anything here, and
@@ -69,7 +70,11 @@ exact Job that `verify_service_access.job_manifest()` builds:
   token (`EXPECT=none`);
 - `PREFIX` under `_linkly-access-test/<12 hex>/`;
 - only a `/tmp` emptyDir; no host namespaces, privileges or added
-  capabilities; read-only root filesystem; non-root.
+  capabilities; read-only root filesystem; non-root;
+- no other field at all. The Job, pod template, pod, container, security
+  contexts, settings, mounts and volumes may only carry the fields listed in
+  `render.py` (so no lifecycle hooks, exec probes, DNS settings, node or
+  runtime selection, finalizers or annotations), and the Job is not suspended.
 
 The access runner can therefore not run a service's identity against another
 service's resources, or run anything but the probe. It may delete only Jobs
@@ -86,29 +91,57 @@ and confirms a test catches it).
 | App | the verifier App (`vars.DEPLOY_VERIFIER_APP_ID`); consumers ignore runs from any other App |
 | `head_sha` | the release commit R: the latest first-parent commit on GitOps `main` that changed `services/<team>/<service>/values-<env>.yaml` |
 | `external_id` | `deploy-check/<team>/<service>/<env>/<R>/<digest>` on success; `.../<R>` otherwise; `access-check/<team>/<service>/<env>/<R>` |
-| conclusion | `success` only if the tool passed for R within the deadline; `failure`; `neutral` for a release replaced before it was verified |
+| conclusion | `success` only if the tool passed for R within the deadline; otherwise `failure`, also for a release replaced before it was verified |
 
 Rules the runner keeps:
 
-- **No release is missed.** Every run lists the latest release of every values
-  file plus every release since `INSTALLED_AT`. Each one gets exactly one check
-  run. Several releases between two polls all get results: older ones are
-  `neutral` ("superseded").
+- **Every release gets a pass or fail.** Every run lists the latest release of
+  every values file plus every release committed in the last 7 days (and not
+  before 2026-12-26), including releases made while the cluster was down. Each
+  one gets exactly one check run. Several releases between two polls all get
+  results: older ones fail as "superseded", because they were never shown to
+  work. Promotion only ever uses the latest release.
 - **One result per release.** A completed check run is never changed. If two
   check runs exist for one release, the runner leaves both alone and exits 1,
   and promotion refuses.
 - **The deadline is fixed per release.** It is 600 s from the start of the
-  first Argo CD sync that contains R (or from `INSTALLED_AT`, if later). Each
-  attempt gets only the time left, so retries never extend it.
-- An automatically synced application has 900 s from the release to start
-  syncing it. A missing Application also counts. After that, the release
-  fails. A manually synced (prod) release waits, queued, until someone syncs it.
+  first Argo CD sync that contains R (or from `INSTALLED_AT`, if later). The
+  clock is stored as the check run's `started_at` when verification begins and
+  is never moved later: not by retries, missed polls, restarts, Argo CD history
+  roll-off or a new installation. Each attempt gets only the time left.
+- An automatically synced (dev) application has 900 s from the release to
+  start syncing it. A missing dev Application also counts. After that, the
+  release fails. A manually synced (prod) release waits, queued, until someone
+  syncs it, also while its Application does not exist yet.
 - **Bound to the release.** Success needs the tool's report to name R and a
   valid digest. The digest is in `external_id`, and promotion compares it with
   the digest in the values file at R.
 - The access check runs once per release, only after exactly one passing deploy
   check. An access check still in progress after 15 minutes was interrupted,
   and is run again.
+
+## Guarantees during outages
+
+The runner fails closed: it never reports success without fresh evidence.
+
+| Outage | What happens |
+|---|---|
+| GitHub API down, or the App cannot mint a token | The run exits without results. A check run in progress stays in progress. Promotion finds no passing check and refuses. |
+| A GitHub write fails part-way | The run stops; the next run picks the release up again. A release never gets a second check run, and a completed one is never changed. |
+| Cluster or runners down (also between windows) | No results. The deadline keeps running, so a release synced but not verified before the outage fails afterwards; it is never reported green late. |
+| Missed polls or a restarted runner | The stored clock and the Lease keep the deadline and prevent overlapping runs. |
+| Promotion's own GitHub read fails | Promotion refuses; a reporting failure can never authorise promotion. |
+
+What cannot be guaranteed while GitHub or the cluster is down: results appear
+only after it recovers, and a release whose 600 s ran out during the outage
+fails even if it is healthy (verify again by releasing it again). A release
+older than 7 days that was superseded while the verifier was down for the whole
+of that time gets no result; it can never be promoted, because promotion uses
+only the latest release.
+
+The runner makes about one GitHub API call per release in the 7-day window
+plus one per values file, every 2 minutes, which stays well inside the App's
+hourly limit for Linkly's release rate.
 
 ## Install
 
@@ -200,10 +233,18 @@ roughly $0.40 for a 5-hour window. The pods are small and short-lived.
 - A worker check shows the process stays up. It is not proof that queue
   messages are processed.
 - Multi-platform image indexes fail closed. Linkly images are single-platform.
-- The access runner mounts the same App key as the deploy runner, so it could
-  create `deploy-check` runs. Both run reviewed code from the same commit.
+- **Open decision (blocks promotion use):** the access runner mounts the same
+  App key as the deploy runner. Code running in the access runner could mint a
+  token and create a passing `deploy-check` run, which the promotion gate would
+  trust. Both run reviewed code from the same commit, and only cluster admins
+  can create pods or read Secrets in this namespace, but the trust boundary
+  should be a separate App for the access runner (or no key in the access pod
+  at all) before the promotion gate is enabled.
 - Both runners can read pod specs (and the access runner pod logs) in squad
   namespaces. Squads must keep secrets out of plain environment values and
   logs.
-- The `monitoring` AppProject can create ClusterRoleBindings. That is a path to
-  reading any Secret, including this one, and is tracked separately.
+- The `monitoring` AppProject can create ClusterRoleBindings, webhooks and
+  Jobs in `kube-system`. That is a path to reading any Secret, including this
+  one. Its values are pinned to a reviewed GitOps commit and only the platform
+  bootstrap creates that Application; narrowing it is for the monitoring owner
+  and is tracked separately.

@@ -87,8 +87,8 @@ class SyncStartTest(unittest.TestCase):
 
 
 class PlanReleaseTest(unittest.TestCase):
-    def plan(self, release=(C, T - 200), latest=C, runs=(), a=None, t=T, installed=INSTALLED):
-        return run.plan_release(release, latest, list(runs), a, t, installed, same)
+    def plan(self, release=(C, T - 200), latest=C, runs=(), a=None, t=T, installed=INSTALLED, env="dev"):
+        return run.plan_release(release, latest, list(runs), a, t, installed, same, env)
 
     def test_completed_run_is_final(self):
         for conclusion in ("success", "failure", "neutral"):
@@ -133,6 +133,31 @@ class PlanReleaseTest(unittest.TestCase):
         p = self.plan(release=(C, T - run.AWAIT_SYNC - 1), a=None)
         self.assertEqual(p["action"], "timeout")
         self.assertIn("does not exist", p["reason"])
+
+    def test_missing_prod_application_waits(self):
+        # Prod is synced by hand: an Application not created yet is not a late automated sync.
+        p = self.plan(release=(C, T - 99999), a=None, env="prod")
+        self.assertEqual(p["action"], "queue")
+        self.assertIn("does not exist", p["reason"])
+
+    def test_started_clock_is_never_moved_later(self):
+        a = app(history=[(C, T - 100)])
+        # A re-installation after the check run started does not restart the clock.
+        started = {"status": "in_progress", "started_at": iso(T - 400)}
+        p = self.plan(a=a, runs=[started], installed=T - 50)
+        self.assertEqual((p["action"], p["clock"]), ("verify", T - 400))
+        self.assertEqual(self.plan(a=a, runs=[started], installed=T - 50, t=T + 200)["action"], "timeout")
+        # Argo CD's history no longer shows the sync: the started clock still applies.
+        p = self.plan(a=app(history=[]), runs=[started])
+        self.assertEqual((p["action"], p["clock"]), ("verify", T - 400))
+        self.assertEqual(self.plan(a=None, runs=[started], t=T + 200)["action"], "timeout")
+        # A queued run's started_at is only its creation time, not a clock.
+        queued = {"status": "queued", "started_at": iso(T - 5000)}
+        p = self.plan(a=a, runs=[queued])
+        self.assertEqual((p["action"], p["clock"]), ("verify", T - 100))
+        # An earlier sync start than the stored clock still counts.
+        p = self.plan(a=a, runs=[{"status": "in_progress", "started_at": iso(T - 10)}])
+        self.assertEqual(p["clock"], T - 100)
 
     def test_manual_app_waits_for_a_sync(self):
         p = self.plan(release=(C, T - 99999), a=app(history=[(B, T - 99999)], automated=False))
@@ -247,7 +272,8 @@ class Harness(unittest.TestCase):
         self.work = os.path.join(self.tmp, "src")
         os.makedirs(self.work)
         fakes.git(self.work, "init", "-q", "-b", "main")
-        self.commit("services/links/hello-web/values-dev.yaml", "1", when=T - 5000)
+        # The initial release is older than the coverage window.
+        self.commit("services/links/hello-web/values-dev.yaml", "1", when=T - run.COVERAGE_WINDOW - 5000)
         # Code: the stand-ins for the two tools, as the ConfigMap would mount them.
         self.code = os.path.join(self.tmp, "code")
         fakes.write_exec(os.path.join(self.code, "scripts", "verify_deployment.py"), fakes.VERIFY_DEPLOYMENT)
@@ -315,7 +341,37 @@ class Harness(unittest.TestCase):
 
 
 class DeployModeTest(Harness):
+    def test_releases_before_the_coverage_window_are_not_reported(self):
+        r2 = self.commit("services/links/hello-web/values-dev.yaml", "2", when=T - run.COVERAGE_WINDOW + 100)
+        r3 = self.commit("services/links/hello-web/values-dev.yaml", "3", when=T - 1000)
+        old = fakes.git(self.work, "rev-list", "--max-parents=0", "HEAD")
+        self.set_k8s(applications=[self.app("links-hello-web-dev", history=[(r3, T - 300)])])
+        self.set_verify({r3: {"result": "pass", "expected_digest": "sha256:" + "3" * 64}})
+        self.main("deploy")
+        heads = {r["head_sha"] for r in self.github.runs_named("deploy-check/links/hello-web/dev")}
+        self.assertEqual(heads, {r2, r3})
+        self.assertNotIn(old, heads)
+        self.assertEqual(run.coverage_start(0), run.COVERAGE_SINCE)
+
+    def test_queued_release_starts_its_clock_when_verification_begins(self):
+        r2 = self.commit("services/links/hello-web/values-dev.yaml", "2", when=T - 200)
+        self.set_k8s(applications=[self.app("links-hello-web-dev", history=[])])
+        self.main("deploy")
+        (r,) = self.github.runs_named("deploy-check/links/hello-web/dev")
+        self.assertEqual(r["status"], "queued")
+        self.set_k8s(applications=[self.app("links-hello-web-dev", history=[(r2, T + 50)])])
+        self.set_verify({r2: {"result": "fail", "detail": "timed out after 180s: rollout not complete"}})
+        self.main("deploy", t=T + 60)
+        (r,) = self.github.runs_named("deploy-check/links/hello-web/dev")
+        self.assertEqual((r["status"], r["started_at"]), ("in_progress", iso(T + 50)))
+        # Argo CD's history loses the sync: the deadline is still counted from the stored clock.
+        self.set_k8s(applications=[self.app("links-hello-web-dev", history=[])])
+        self.main("deploy", t=T + 50 + run.DEADLINE)
+        (r,) = self.github.runs_named("deploy-check/links/hello-web/dev")
+        self.assertEqual((r["status"], r["conclusion"]), ("completed", "failure"))
+
     def test_every_release_since_installation_gets_one_result(self):
+        r1 = self.commit("services/links/hello-web/values-dev.yaml", "4", when=INSTALLED - 1000)
         r2 = self.commit("services/links/hello-web/values-dev.yaml", "2", when=T - 2000)
         r3 = self.commit("services/links/hello-web/values-dev.yaml", "3", when=T - 1000)
         old = fakes.git(self.work, "rev-list", "--max-parents=0", "HEAD")
@@ -324,9 +380,12 @@ class DeployModeTest(Harness):
         self.assertEqual(self.main("deploy"), 0, self.output)
         name = "deploy-check/links/hello-web/dev"
         runs = {r["head_sha"]: r for r in self.github.runs_named(name)}
-        self.assertEqual(set(runs), {r2, r3})                      # the release before installation is not reported
-        self.assertNotIn(old, runs)
-        self.assertEqual((runs[r2]["status"], runs[r2]["conclusion"]), ("completed", "neutral"))
+        # Every release in the coverage window gets a result, also one from before the installation.
+        self.assertEqual(set(runs), {r1, r2, r3})
+        self.assertNotIn(old, runs)                                # older than the window
+        for r in (r1, r2):
+            self.assertEqual((runs[r]["status"], runs[r]["conclusion"]), ("completed", "failure"))
+            self.assertIn("superseded", runs[r]["output"]["title"])
         self.assertEqual(runs[r2]["external_id"], f"{name}/{r2}")
         self.assertEqual((runs[r3]["status"], runs[r3]["conclusion"]), ("completed", "success"))
         self.assertEqual(runs[r3]["external_id"], f"{name}/{r3}/sha256:{'3' * 64}")
@@ -344,7 +403,7 @@ class DeployModeTest(Harness):
 
     def test_latest_release_before_installation_is_reported(self):
         r1 = fakes.git(self.work, "rev-parse", "HEAD")
-        self.set_k8s(applications=[self.app("links-hello-web-dev", history=[(r1, T - 4900)])])
+        self.set_k8s(applications=[self.app("links-hello-web-dev", history=[(r1, T - run.COVERAGE_WINDOW - 4900)])])
         self.set_verify({r1: {"result": "pass"}})
         self.assertEqual(self.main("deploy", t=INSTALLED + 10), 0, self.output)
         (r,) = self.github.runs_named("deploy-check/links/hello-web/dev")

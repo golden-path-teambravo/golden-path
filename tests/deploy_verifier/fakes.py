@@ -129,7 +129,7 @@ class GitHub:
                     run = next(r for r in fake.runs if r["id"] == int(rest[1]))
                     if str(run["app"]["id"]) != fake.app_id:
                         return self.reply(403, {"message": "Invalid app_id"})
-                    for k in ("status", "conclusion", "external_id", "output"):
+                    for k in ("status", "conclusion", "external_id", "output", "started_at"):
                         if k in body:
                             run[k] = body[k]
                     return self.reply(200, run)

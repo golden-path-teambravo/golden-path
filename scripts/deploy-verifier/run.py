@@ -17,8 +17,8 @@ kubernetes/platform/deploy-verifier/README.md for the design and operation.
                   run access-check/<team>/<service>/<env> on that commit.
 
 The results are GitHub check runs from the dedicated verifier App, so only this
-runner can create them. That is the contract scripts/promotion and
-scripts/provisioning/record_verification.py rely on:
+runner (code holding the App key) can create them. This is the contract that the promotion gate and the
+request-issue reporting (separate changes) rely on:
 
   name         deploy-check/<team>/<service>/<env>, access-check/...
   head_sha     the release commit R (the latest commit to that values file)
@@ -26,19 +26,25 @@ scripts/provisioning/record_verification.py rely on:
                access-check/<team>/<service>/<env>/<R>
   conclusion   success only if the tool passed for R within the deadline
 
-Releases are never missed: each run lists every release since the verifier
-was installed, plus the latest release of every values file, and gives each
-one exactly one check run. A release that was replaced before it was verified
-gets a neutral "superseded" result. A Kubernetes Lease plus the CronJob's
-concurrencyPolicy Forbid keep runs from overlapping; a run never creates a
-second check run for a release, and a completed check run is never changed.
+Every release gets a pass or fail: each run lists the latest release of every
+values file plus every release of the last COVERAGE_WINDOW (never before
+COVERAGE_SINCE), also those committed while the verifier was not running, and
+gives each one exactly one check run. A release that was replaced before it
+was verified fails ("superseded"): it was never shown to work. A Kubernetes
+Lease plus the CronJob's concurrencyPolicy Forbid keep runs from overlapping;
+a run never creates a second check run for a release, and a completed check
+run is never changed.
 
 Deadline: a release must pass within DEADLINE seconds of the start of the first
 Argo CD sync that contains it (or of the verifier's installation, if later).
-An automatically synced application that has not started such a sync within
-AWAIT_SYNC seconds of the release (or the installation) fails. A manually
-synced (prod) release waits, queued, until someone syncs it. Each attempt gets
-only the time left before the deadline, so a pass is never reported after it.
+The clock is written to the check run's started_at when verification begins
+and is never moved later, even if Argo CD's history no longer shows the sync
+or the verifier is installed again. An automatically synced application that
+has not started such a sync within AWAIT_SYNC seconds of the release (or the
+installation) fails. A manually synced (prod) release waits, queued, until
+someone syncs it, also while its Application does not exist yet. Each attempt
+gets only the time left before the deadline, so a pass is never reported after
+it.
 
 Nothing secret is printed: the App key is read from the mounted Secret, tokens
 stay in memory and reach git only through environment variables.
@@ -73,6 +79,8 @@ MIN_ATTEMPT = 20       # an attempt with less time left is not started
 ACCESS_TIMEOUT = 200   # seconds each access Job may take
 ACCESS_STALE = 900     # an access check still in progress after this was interrupted: run it again
 ACCESS_START_BUDGET = 360  # no new access check starts this long after the run began (the CronJob allows 840)
+COVERAGE_WINDOW = 7 * 86400  # older releases that are not the latest are not looked at again
+COVERAGE_SINCE = 1798243200  # 2026-12-26T00:00:00Z: no release before this gets a check run
 LEASE_SECONDS = {"deploy": 300, "access": 900}
 OUTPUT_LIMIT = 60000   # GitHub allows 65535 characters per output field
 
@@ -201,7 +209,12 @@ def clone(cfg, token, repository, dest):
     return dest
 
 
-def releases(repo, installed_at):
+def coverage_start(t):
+    """Releases committed from this time on are reported (besides each file's latest)."""
+    return max(COVERAGE_SINCE, t - COVERAGE_WINDOW)
+
+
+def releases(repo, since):
     """{(team, service, env): [(sha, commit time), ...] newest first}: the releases to report."""
     out = {}
     paths = git("ls-tree", "-r", "--name-only", "main", "--", "services", cwd=repo).stdout.split()
@@ -213,8 +226,8 @@ def releases(repo, installed_at):
         commits = [(sha, int(ts)) for sha, ts in (ln.split() for ln in log_lines if ln.strip())]
         if not commits:
             continue
-        # The latest release, plus every release since the verifier was installed.
-        out[(m.group(1), m.group(2), m.group(4))] = [c for i, c in enumerate(commits) if i == 0 or c[1] >= installed_at]
+        # The latest release, plus every release in the coverage window.
+        out[(m.group(1), m.group(2), m.group(4))] = [c for i, c in enumerate(commits) if i == 0 or c[1] >= since]
     return out
 
 
@@ -252,7 +265,8 @@ def put_run(gh, cfg, existing, name, sha, external_id, status, title, summary, t
             "output": {"title": title[:255], "summary": clip(summary), **({"text": clip(text)} if text else {})}}
     if conclusion:
         body.update(conclusion=conclusion, completed_at=iso(now()))
-    if started_at and not existing:
+    # The deadline clock: set when verification begins (also from queued), never moved afterwards.
+    if started_at and (not existing or existing.get("status") != "in_progress"):
         body["started_at"] = iso(started_at)
     if existing:
         if existing.get("status") == "completed":
@@ -280,7 +294,7 @@ def sync_start(app, sha, contains):
     return min(times) if times else None
 
 
-def plan_release(release, latest, runs, app, t, installed_at, contains):
+def plan_release(release, latest, runs, app, t, installed_at, contains, env="dev"):
     """What to do for one release now: a dict with action and the facts behind it.
 
     actions: done (already final), conflict (more than one check run), supersede,
@@ -294,21 +308,29 @@ def plan_release(release, latest, runs, app, t, installed_at, contains):
         return {"action": "done"}
     if sha != latest:
         return {"action": "supersede", "reason": f"superseded by {latest} before it was verified"}
-    automated = app is None or bool(((app.get("spec") or {}).get("syncPolicy") or {}).get("automated"))
+    # Prod is synced by hand: until its Application exists, it is waiting for a person, not late.
+    if app is None:
+        automated = env != "prod"
+    else:
+        automated = bool(((app.get("spec") or {}).get("syncPolicy") or {}).get("automated"))
     start = sync_start(app, sha, contains) if app else None
-    if start is None:
+    # The clock this check run already started with (its started_at): never moved later.
+    pinned = parse_time(run.get("started_at")) if run and run.get("status") == "in_progress" else None
+    if start is None and pinned is None:
+        missing = " (the Argo CD Application does not exist)" if app is None else ""
         if not automated:
-            return {"action": "queue", "reason": "waiting for a manual Argo CD sync of this release"}
+            return {"action": "queue", "reason": f"waiting for a manual Argo CD sync of this release{missing}"}
         clock = max(committed, installed_at)
         deadline = clock + AWAIT_SYNC
-        missing = " (the Argo CD Application does not exist)" if app is None else ""
         if t >= deadline:
             return {"action": "timeout", "clock": clock, "deadline": deadline,
                     "reason": f"Argo CD did not start a sync containing this release within {AWAIT_SYNC}s "
                               f"of {iso(clock)}{missing}"}
         return {"action": "queue", "clock": clock, "deadline": deadline,
                 "reason": f"waiting for Argo CD to sync this release{missing}"}
-    clock = max(start, installed_at)
+    clock = max(start, installed_at) if start is not None else pinned
+    if pinned is not None:
+        clock = min(clock, pinned)
     deadline = clock + DEADLINE
     left = deadline - t
     if left <= 0:
@@ -366,14 +388,14 @@ def run_deploy(cfg):
     apps = {a["metadata"]["name"]: a for a in json.loads(
         kubectl(cfg, "-n", "argocd", "get", "applications.argoproj.io", "-o", "json").stdout).get("items", [])}
     todo, problems = [], 0
-    for (team, service, env), commits in sorted(releases(base, cfg.installed_at).items()):
+    for (team, service, env), commits in sorted(releases(base, coverage_start(now())).items()):
         name = f"deploy-check/{team}/{service}/{env}"
         latest = commits[0][0]
         for release in reversed(commits):  # oldest first
             sha = release[0]
             runs = our_runs(gh, cfg, app_id, sha, name)
             plan = plan_release(release, latest, runs, apps.get(f"{team}-{service}-{env}"), now(),
-                                cfg.installed_at, contains)
+                                cfg.installed_at, contains, env)
             existing = runs[0] if runs else None
             ext = f"{name}/{sha}"
             action = plan["action"]
@@ -383,8 +405,9 @@ def run_deploy(cfg):
             if action == "conflict":
                 problems += 1  # promotion refuses; never resolved automatically
             elif action == "supersede":
-                put_run(gh, cfg, existing, name, sha, ext, "completed", "Not verified: superseded",
-                        deploy_summary(team, service, env, sha, cfg, plan, note=plan["reason"]), conclusion="neutral")
+                put_run(gh, cfg, existing, name, sha, ext, "completed",
+                        f"Not verified: superseded by {latest[:12]} before it was verified",
+                        deploy_summary(team, service, env, sha, cfg, plan, note=plan["reason"]), conclusion="failure")
             elif action == "queue":
                 if not existing or existing.get("status") != "queued":
                     put_run(gh, cfg, existing, name, sha, ext, "queued", "Waiting for Argo CD",
