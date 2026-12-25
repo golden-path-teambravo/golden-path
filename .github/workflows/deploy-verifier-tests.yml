@@ -1,0 +1,66 @@
+name: Deploy verifier tests
+
+# Tests the in-cluster release checks (TEAMBRAVO-116, TEAMBRAVO-117): the runner
+# and its GitHub App client against a local fake GitHub API, the access probe
+# against a fake AWS CLI, and the RBAC and admission guard against a real
+# kube-apiserver and etcd (official images pinned by digest in
+# tests/deploy_verifier/cluster_check.py). No cloud, cluster or GitHub App access.
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - scripts/deploy-verifier/**
+      - scripts/bootstrap-deploy-verifier.sh
+      - scripts/access-test/**
+      - scripts/verify_service_access.py
+      - scripts/verify_deployment.py
+      - kubernetes/platform/deploy-verifier/**
+      - tests/deploy_verifier/**
+      - tests/access/**
+      - tests/deploy/**
+      - .github/workflows/deploy-verifier-tests.yml
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: Runner, access and deployment tests
+    # Pinned: the PyYAML hash is for the CPython 3.12 wheel this image ships.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+
+      - name: Install PyYAML (hash-pinned)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes --only-binary :all: --no-deps \
+            -r scripts/deploy-verifier/requirements.txt
+
+      - name: Run unit tests
+        run: |
+          for suite in tests/deploy_verifier tests/access tests/deploy; do
+            "$RUNNER_TEMP/venv/bin/python" -B -m unittest discover -s "$suite" -t .
+          done
+
+      - name: ShellCheck
+        run: shellcheck scripts/access-test/probe.sh scripts/bootstrap-deploy-verifier.sh
+
+  cluster:
+    name: RBAC and admission guard (kube-apiserver)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+
+      - name: Run cluster checks with guard mutants
+        run: python3 -B tests/deploy_verifier/cluster_check.py --mutants
