@@ -26,7 +26,7 @@ on:
         type: string
 
       verification_evidence:
-        description: "Link to healthy dev deployment evidence"
+        description: "Link to the passing deploy-check/<team>/<service>/dev check run"
         required: true
         type: string
 
@@ -67,6 +67,7 @@ jobs:
           repositories: golden-path-gitops
           permission-contents: write
           permission-pull-requests: write
+          permission-checks: read
 
       - name: Checkout GitOps Repository
         uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
@@ -76,6 +77,27 @@ jobs:
           token: ${{ steps.app-token.outputs.token }}
           path: gitops
           persist-credentials: false
+
+      - name: Checkout Platform Repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          path: platform
+          persist-credentials: false
+
+      # TEAMBRAVO-116: only a release the in-cluster deploy verifier passed in
+      # dev, for exactly this digest, on the latest dev release, can be promoted.
+      - name: Require Passing Dev Deploy Check
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          DEPLOY_VERIFIER_APP_ID: ${{ vars.DEPLOY_VERIFIER_APP_ID }}
+        run: |
+          python3 -B platform/scripts/promotion/require_deploy_check.py \
+            --gitops-repo "$GITOPS_REPO" \
+            --team "$TEAM" \
+            --service "$SERVICE_NAME" \
+            --verified-digest "$VERIFIED_DIGEST" \
+            --evidence "$VERIFICATION_EVIDENCE" \
+            --app-id "$DEPLOY_VERIFIER_APP_ID"
 
       - name: Install Dependencies
         working-directory: gitops
