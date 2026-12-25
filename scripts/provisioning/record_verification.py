@@ -2,7 +2,8 @@
 
 Run by .github/workflows/record-verification.yml from the repository root:
   GITOPS_TOKEN=<checks:read on golden-path-gitops> GH_TOKEN=<GITHUB_TOKEN> \
-  DEPLOY_VERIFIER_APP_ID=<App ID> python3 -B -m scripts.provisioning.record_verification
+  DEPLOY_VERIFIER_APP_ID=<App ID> ACCESS_VERIFIER_APP_ID=<App ID> \
+  python3 -B -m scripts.provisioning.record_verification
 
 For each approved resource request in terraform/resources/services/*.json that
 names its request issue, and each of its environments, it reads the deploy
@@ -14,8 +15,10 @@ verifier's check runs on the latest GitOps release of that service
     issue with its result; a passing one records access_verified
 
 Progress records successes only, each step once, and never overwrites a step
-(request_progress.record_success). Only check runs from the verifier App
-count. Issue comments are written with the workflow's GITHUB_TOKEN, so they
+(request_progress.record_success). Each kind of check run counts only from
+the App whose runner reports it: deploy-check from DEPLOY_VERIFIER_APP_ID,
+access-check from ACCESS_VERIFIER_APP_ID (two separate GitHub Apps, each key
+held by one runner). A run from the other App, or any other, is ignored. Issue comments are written with the workflow's GITHUB_TOKEN, so they
 come from github-actions[bot] like the rest of the request's progress.
 """
 
@@ -44,8 +47,11 @@ COMMENT_LIMIT = 60000
 class GitOps:
     """Read-only access to the verifier's check runs on golden-path-gitops."""
 
-    def __init__(self, token, app_id, api="https://api.github.com"):
-        self.token, self.app_id, self.api = token, str(app_id), api.rstrip("/")
+    def __init__(self, token, deploy_app_id, access_app_id, api="https://api.github.com"):
+        if str(deploy_app_id) == str(access_app_id):
+            raise ValueError("DEPLOY_VERIFIER_APP_ID and ACCESS_VERIFIER_APP_ID must name separate GitHub Apps")
+        self.token, self.api = token, api.rstrip("/")
+        self.app_ids = {"deploy-check": str(deploy_app_id), "access-check": str(access_app_id)}
 
     def get(self, path, params):
         url = f"{self.api}{path}?{urllib.parse.urlencode(params)}"
@@ -68,12 +74,13 @@ class GitOps:
         return sha if SHA_RE.match(sha) else None
 
     def run(self, kind, team, service, env, release):
-        """The one completed check run of this kind from the verifier App, or None."""
+        """The one completed check run of this kind from the App that reports it, or None."""
+        app_id = self.app_ids[kind]
         name = f"{kind}/{team}/{service}/{env}"
         data = self.get(f"/repos/{GITOPS}/commits/{release}/check-runs",
-                        {"check_name": name, "filter": "all", "app_id": self.app_id, "per_page": 100})
+                        {"check_name": name, "filter": "all", "app_id": app_id, "per_page": 100})
         runs = [r for r in data.get("check_runs") or [] if r.get("name") == name and r.get("head_sha") == release
-                and str((r.get("app") or {}).get("id")) == self.app_id and RUN_URL.match(str(r.get("html_url")))]
+                and str((r.get("app") or {}).get("id")) == app_id and RUN_URL.match(str(r.get("html_url")))]
         if len(runs) != 1 or runs[0].get("status") != "completed":
             return None  # none yet, still running, or a conflict the verifier leaves for a person
         return runs[0]
@@ -166,16 +173,22 @@ def record(gitops, requests, run_id):
 
 
 def main():
-    token, app_id = os.environ.get("GITOPS_TOKEN", ""), os.environ.get("DEPLOY_VERIFIER_APP_ID", "")
-    run_id = os.environ.get("GITHUB_RUN_ID", "")
-    if not token or not re.fullmatch(r"[1-9][0-9]*", app_id) or not re.fullmatch(r"[1-9][0-9]*", run_id):
-        print("error: GITOPS_TOKEN, DEPLOY_VERIFIER_APP_ID and GITHUB_RUN_ID must be set", file=sys.stderr)
+    token, run_id = os.environ.get("GITOPS_TOKEN", ""), os.environ.get("GITHUB_RUN_ID", "")
+    deploy_app = os.environ.get("DEPLOY_VERIFIER_APP_ID", "")
+    access_app = os.environ.get("ACCESS_VERIFIER_APP_ID", "")
+    if not token or not all(re.fullmatch(r"[1-9][0-9]*", v) for v in (deploy_app, access_app, run_id)):
+        print("error: GITOPS_TOKEN, DEPLOY_VERIFIER_APP_ID, ACCESS_VERIFIER_APP_ID and GITHUB_RUN_ID must be set",
+              file=sys.stderr)
+        return 2
+    if deploy_app == access_app:
+        print("error: DEPLOY_VERIFIER_APP_ID and ACCESS_VERIFIER_APP_ID must name separate GitHub Apps",
+              file=sys.stderr)
         return 2
     if os.environ.get("GITHUB_REPOSITORY") != REPOSITORY:
         print("error: runs only in the golden-path repository", file=sys.stderr)
         return 2
     try:
-        changes = record(GitOps(token, app_id), load_requests(), run_id)
+        changes = record(GitOps(token, deploy_app, access_app), load_requests(), run_id)
     except (RuntimeError, ValueError, KeyError, OSError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1

@@ -15,7 +15,8 @@ from scripts.provisioning import record_verification as rv
 from scripts.provisioning import request_progress as progress
 from scripts.provisioning import request_status as status
 
-APP = "424242"
+APP = "424242"           # the deploy verifier App
+ACCESS_APP = "434343"    # the access verifier App
 R = "c" * 40
 RUNS = "https://github.com/golden-path-teambravo/golden-path-gitops/runs/"
 
@@ -134,10 +135,12 @@ class RecordTest(unittest.TestCase):
 
 
 class GitOpsTest(unittest.TestCase):
-    def runs(self, *runs):
-        g = rv.GitOps("t", APP)
-        with patch.object(g, "get", return_value={"check_runs": list(runs)}):
-            return g.run("deploy-check", "mobile", "orders", "dev", R)
+    def runs(self, *runs, kind="deploy-check"):
+        g = rv.GitOps("t", APP, ACCESS_APP)
+        with patch.object(g, "get", return_value={"check_runs": list(runs)}) as get:
+            found = g.run(kind, "mobile", "orders", "dev", R)
+        self.asked_app = get.call_args.args[1]["app_id"]
+        return found
 
     def test_only_one_completed_run_from_the_verifier(self):
         self.assertEqual(self.runs(check_run(1))["id"], 1)
@@ -151,8 +154,23 @@ class GitOpsTest(unittest.TestCase):
         bad["html_url"] = "https://evil.example/runs/1"
         self.assertIsNone(self.runs(bad))
 
+    def test_each_check_counts_only_from_its_own_app(self):
+        # A passing deploy-check created with the access App's key is ignored ...
+        self.assertIsNone(self.runs(check_run(1, app=ACCESS_APP)))
+        self.assertEqual(self.asked_app, APP)
+        # ... and so is an access-check created with the deploy App's key.
+        self.assertIsNone(self.runs(check_run(1, kind="access-check", app=APP), kind="access-check"))
+        self.assertEqual(self.asked_app, ACCESS_APP)
+        self.assertEqual(self.runs(check_run(2, kind="access-check", app=ACCESS_APP), kind="access-check")["id"], 2)
+        # The other App's run does not even count as a conflicting duplicate.
+        self.assertEqual(self.runs(check_run(1), check_run(3, app=ACCESS_APP))["id"], 1)
+
+    def test_one_app_for_both_checks_is_refused(self):
+        with self.assertRaises(ValueError):
+            rv.GitOps("t", APP, APP)
+
     def test_latest_release(self):
-        g = rv.GitOps("t", APP)
+        g = rv.GitOps("t", APP, ACCESS_APP)
         with patch.object(g, "get", return_value=[{"sha": R}]) as get:
             self.assertEqual(g.latest_release("mobile", "orders", "prod"), R)
         self.assertEqual(get.call_args.args[1]["path"], "services/mobile/orders/values-prod.yaml")
@@ -182,12 +200,22 @@ class LoadRequestsTest(unittest.TestCase):
 
 class MainTest(unittest.TestCase):
     def test_settings_are_required(self):
-        base = {"GITOPS_TOKEN": "t", "DEPLOY_VERIFIER_APP_ID": APP, "GITHUB_RUN_ID": "5",
-                "GITHUB_REPOSITORY": progress.REPOSITORY}
-        for missing in ("GITOPS_TOKEN", "DEPLOY_VERIFIER_APP_ID", "GITHUB_RUN_ID", "GITHUB_REPOSITORY"):
+        base = {"GITOPS_TOKEN": "t", "DEPLOY_VERIFIER_APP_ID": APP, "ACCESS_VERIFIER_APP_ID": ACCESS_APP,
+                "GITHUB_RUN_ID": "5", "GITHUB_REPOSITORY": progress.REPOSITORY}
+        for missing in ("GITOPS_TOKEN", "DEPLOY_VERIFIER_APP_ID", "ACCESS_VERIFIER_APP_ID", "GITHUB_RUN_ID",
+                        "GITHUB_REPOSITORY"):
             env = {k: v for k, v in base.items() if k != missing}
             with patch.dict(os.environ, env, clear=True), contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(rv.main(), 2, missing)
+
+    def test_one_app_for_both_checks_is_refused(self):
+        env = {"GITOPS_TOKEN": "t", "DEPLOY_VERIFIER_APP_ID": APP, "ACCESS_VERIFIER_APP_ID": APP,
+               "GITHUB_RUN_ID": "5", "GITHUB_REPOSITORY": progress.REPOSITORY}
+        err = io.StringIO()
+        with patch.dict(os.environ, env, clear=True), contextlib.redirect_stderr(err), \
+                patch.object(rv, "record", side_effect=AssertionError("must not run")):
+            self.assertEqual(rv.main(), 2)
+        self.assertIn("separate GitHub Apps", err.getvalue())
 
 
 class StatusTest(unittest.TestCase):
@@ -223,7 +251,8 @@ class WorkflowTest(unittest.TestCase):
         env = self.steps["Record Results on Request Issues"]["env"]
         self.assertEqual(env, {"GITOPS_TOKEN": "${{ steps.app-token.outputs.token }}",
                                "GH_TOKEN": "${{ github.token }}",
-                               "DEPLOY_VERIFIER_APP_ID": "${{ vars.DEPLOY_VERIFIER_APP_ID }}"})
+                               "DEPLOY_VERIFIER_APP_ID": "${{ vars.DEPLOY_VERIFIER_APP_ID }}",
+                               "ACCESS_VERIFIER_APP_ID": "${{ vars.ACCESS_VERIFIER_APP_ID }}"})
         self.assertFalse(self.steps["Checkout Repository"]["with"]["persist-credentials"])
 
 
