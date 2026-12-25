@@ -1603,13 +1603,115 @@ throughput, latency, high availability or sustained workload performance.
 | Recommend worker count and size | Complete |
 | Remove temporary test workloads | Complete |
 
+## 16. Prefix delegation validation — TEAMBRAVO-107
+
+**Test date:** 25 December 2026
+
+**Ticket:** [TEAMBRAVO-107](https://pilot-program.coderco.io/production-simulation/browse/TEAMBRAVO-107/)
+
+**Implementation:** [golden-path PR #119](https://github.com/golden-path-teambravo/golden-path/pull/119)
+
+**Deployment:** [Terraform Apply run 51818145725](https://github.com/golden-path-teambravo/golden-path/actions/runs/51818145725)
+
+### Configuration and migration
+
+Prefix delegation was enabled through the Terraform-managed VPC CNI
+add-on before provisioning a fresh cluster.
+
+No existing workers required migration. The managed node group retained
+three t3.medium workers using the EKS-managed Amazon Linux 2023 AMI.
+
+EKS automatically configured 110 allocatable pod slots per worker.
+No custom AMI or explicit kubelet override was required.
+
+- ENABLE_PREFIX_DELEGATION: true.
+- WARM_PREFIX_TARGET: 1.
+- Cluster pod slots: increased from 51 to 330.
+- IPv4 /28 prefixes successfully assigned in all three private subnets.
+- CoreDNS and application pods received addresses from those prefixes.
+
+### Workload baseline
+
+Argo CD, platform controllers, monitoring and the deployed dev/prod demo
+applications were running.
+
+All 13 Argo CD Applications reported Synced and Healthy before testing.
+The baseline contained 45 Running pods, distributed 14/15/16 across
+the workers, leaving 285 pod slots.
+
+Alertmanager initially failed to start because slack-webhooks was
+missing after the rebuild. Restoring the Secret resolved the mount
+failure. This was unrelated to prefix allocation.
+
+### Rolling deployment
+
+A controlled restart of links-prod/hello-web-service began at
+17:43:20 UTC.
+
+The Deployment had two replicas, maxSurge 25% and maxUnavailable 25%,
+allowing one surge pod and zero unavailable replicas.
+
+Each application pod requested 100m CPU and 128Mi memory.
+
+The rollout completed successfully. Both replacement pods were Ready
+with zero restarts. All workers remained Ready.
+
+Captured warning events showed temporary startup readiness failures.
+No IP allocation or scheduling failures appeared in the captured
+rollout events.
+
+A PodSecurity warning identified existing workload security-context
+gaps. It did not block admission and requires separate follow-up.
+
+### Post-rollout request headroom
+
+| Worker subnet | CPU requests | CPU headroom | Memory requests | Memory headroom |
+|---|---:|---:|---:|---:|
+| 10.0.10.0/24 | 825m | 1105m | 1318Mi | 1975.82Mi |
+| 10.0.11.0/24 | 900m | 1030m | 1222Mi | 2071.81Mi |
+| 10.0.12.0/24 | 980m | 950m | 1792Mi | 1501.81Mi |
+| Total | 2705m | 3085m | 4332Mi | 5549.44Mi |
+
+All workers reported MemoryPressure, DiskPressure and PIDPressure False.
+
+### Rollback
+
+For this simulation's teardown/rebuild workflow:
+
+1. Coordinate a maintenance window with the team.
+2. Revert the prefix-delegation configuration through a reviewed PR.
+3. Retire the prefix-enabled workers through the approved teardown
+   workflow before provisioning replacement workers.
+4. Provision fresh workers using the reverted configuration.
+5. Verify actual pod limits, CNI health, IP allocation and workloads.
+
+Do not treat disabling prefix delegation on running workers as a
+complete rollback. Existing prefixes and worker bootstrap settings
+require coordinated replacement.
+
+The previous configuration provided only 17 pod slots per worker.
+Reassess workload placement and rollout headroom before restoring it.
+
+Rollback was documented but not executed.
+
+### Limitations
+
+- The live baseline differs from the original projected eight-service
+  platform and does not establish capacity for that complete workload.
+- Continuous availability and peak surge count were not captured.
+- The restart tested replacement pods using the existing image.
+- Request headroom is not measured runtime utilisation.
+- Sustained load, concurrent rollouts and worker failure were not tested.
+- 330 pod slots do not establish achievable workload capacity.
+
 ## Related tickets
 
-- TEAMBRAVO-29: Worker capacity assessment.
-- TEAMBRAVO-21: Shared EKS cluster.
-- TEAMBRAVO-41: Argo CD.
-- TEAMBRAVO-42: Shared application Helm chart.
-- TEAMBRAVO-83: Traefik and Network Load Balancer.
-- TEAMBRAVO-84: Route 53.
-- TEAMBRAVO-85: Automatic DNS configuration.
-- TEAMBRAVO-87 through TEAMBRAVO-90: Observability implementation.
+- [TEAMBRAVO-29](https://pilot-program.coderco.io/production-simulation/browse/TEAMBRAVO-29/): Worker capacity assessment.
+- [TEAMBRAVO-21](https://pilot-program.coderco.io/production-simulation/browse/TEAMBRAVO-21/): Shared EKS cluster.
+- [TEAMBRAVO-41](https://pilot-program.coderco.io/production-simulation/browse/TEAMBRAVO-41/): Argo CD.
+- [TEAMBRAVO-42](https://pilot-program.coderco.io/production-simulation/browse/TEAMBRAVO-42/): Shared application Helm chart.
+- [TEAMBRAVO-83](https://pilot-program.coderco.io/production-simulation/browse/TEAMBRAVO-83/): Traefik and Network Load Balancer.
+- [TEAMBRAVO-84](https://pilot-program.coderco.io/production-simulation/browse/TEAMBRAVO-84/): Route 53.
+- [TEAMBRAVO-85](https://pilot-program.coderco.io/production-simulation/browse/TEAMBRAVO-85/): Automatic DNS configuration.
+- [TEAMBRAVO-87](https://pilot-program.coderco.io/production-simulation/browse/TEAMBRAVO-87/), [TEAMBRAVO-88](https://pilot-program.coderco.io/production-simulation/browse/TEAMBRAVO-88/), [TEAMBRAVO-89](https://pilot-program.coderco.io/production-simulation/browse/TEAMBRAVO-89/) and [TEAMBRAVO-90](https://pilot-program.coderco.io/production-simulation/browse/TEAMBRAVO-90/): Observability implementation.
+- [TEAMBRAVO-107](https://pilot-program.coderco.io/production-simulation/browse/TEAMBRAVO-107/): Enable prefix delegation and test pod capacity.
