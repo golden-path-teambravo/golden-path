@@ -26,6 +26,10 @@ echo "aws $*" >>"$CALLS"
 case "$*" in
   "sts get-caller-identity"*) echo 111122223333 ;;
   *"describe-cluster"*) echo ACTIVE ;;
+  *"update-kubeconfig"*)
+    # The issuer file (it holds the email) must not exist yet during the checks.
+    kc=""; prev=""; for a in "$@"; do [[ "$prev" == --kubeconfig ]] && kc="$a"; prev="$a"; done
+    if [[ -e "$(dirname "$kc")/issuer.yaml" ]]; then echo "issuer file present during the checks" >>"$CALLS"; fi ;;
 esac
 EOF
 cat >"${BIN}/kubectl" <<'EOF'
@@ -33,7 +37,14 @@ cat >"${BIN}/kubectl" <<'EOF'
 echo "kubectl $*" >>"$CALLS"
 [[ -z "${ACME_EMAIL:-}" ]] || echo "kubectl inherited ACME_EMAIL=${ACME_EMAIL}" >>"$CALLS"
 case "$*" in
-  *"apply --server-side"*) cp "${@: -1}" "${CALLS}.applied" ;;
+  *"apply --server-side"*)
+    cp "${@: -1}" "${CALLS}.applied"; stat -c %a "${@: -1}" >"${CALLS}.applied.mode"
+    if [[ "${FAKE_APPLY_FAIL:-no}" == yes ]]; then
+      # Like an API validation error, which quotes the rejected value.
+      em=""; while IFS= read -r l; do [[ "$l" == "    email: "* ]] && em="${l#    email: }"; done <"${@: -1}"
+      echo "The ClusterIssuer \"letsencrypt-staging\" is invalid: spec.acme.email: Invalid value: ${em}: rejected" >&2; exit 1
+    fi
+    echo "clusterissuer.cert-manager.io/letsencrypt-staging serverside-applied" ;;
   *"apply --dry-run=server"*)
     body="$(cat)"; ns="$(jq -r '.items[0].metadata.namespace' <<<"$body")"
     echo "solver-dry-run ${ns} $(jq -c '[.items[] | .kind + ":" + (.spec.type // .spec.rules[0].host // .spec.containers[0].resources.limits.memory)]' <<<"$body")" >>"$CALLS"
@@ -112,7 +123,7 @@ run() { # ARGS... (VAR=value before -- overrides the fakes; ACME_EMAIL= runs wit
   env PATH="${BIN}:${PATH}" CALLS="$CALLS" AWS_ACCOUNT_ID=111122223333 CLUSTER_NAME=linkly-eks \
     AWS_REGION=eu-west-2 FAKE_STAGING_READY=no FAKE_SOLVER_REJECT=none FAKE_NO_SQUADS=no FAKE_EXTRA_NS= FAKE_ONLY_EXTRA=no FAKE_CERT=good FAKE_CR=good \
     ACME_EMAIL="$TEST_EMAIL" ${envs[@]+"${envs[@]}"} \
-    bash "${REPO}/scripts/activate-cluster-issuers.sh" "$@" >"$OUT" 2>&1 </dev/null
+    bash ${BASH_OPT:+"$BASH_OPT"} "${REPO}/scripts/activate-cluster-issuers.sh" "$@" >"$OUT" 2>&1 </dev/null
   RC=$?
   # Checked after every run: the address is never printed or passed as an argument.
   if grep -qF -- "$TEST_EMAIL" "$OUT" || grep -qF -- "$TEST_EMAIL" "$CALLS"; then
@@ -330,6 +341,21 @@ assert email not in text, "the typed address was echoed"
 assert email not in open(calls).read(), "the typed address reached a command line"
 assert applied["spec"]["acme"]["email"] == email
 PY
+echo "== tracing, temporary file and failure paths"
+set_config project-hub.click
+BASH_OPT=-x run -- staging --dry-run
+expect "bash -x --dry-run: tracing switched off, email not shown" bash -c "[[ $RC -eq 0 ]] && grep -q 'shell tracing is off' '$OUT'"
+BASH_OPT=-x run -- staging
+expect "bash -x: applies, email only in the issuer" bash -c "[[ $RC -eq 0 ]] && [[ \"\$(python3 -c 'import sys, yaml; print(yaml.safe_load(open(sys.argv[1]))[\"spec\"][\"acme\"][\"email\"])' '${CALLS}.applied')\" == '$TEST_EMAIL' ]]"
+run SHELLOPTS=xtrace -- staging
+expect "xtrace in an exported SHELLOPTS: tracing switched off" bash -c "[[ $RC -eq 0 ]] && grep -q 'shell tracing is off' '$OUT'"
+run -- staging
+expect "issuer file is mode 600" test "$(cat "${CALLS}.applied.mode")" = 600
+expect "issuer file is written only after the cluster checks" not_logged "issuer file present during the checks"
+expect "a successful apply is reported" output_has "serverside-applied"
+run FAKE_APPLY_FAIL=yes -- staging
+expect "apply error quoting the email: refused, email replaced" bash -c "[[ $RC -ne 0 ]] && grep -q 'applying ClusterIssuer letsencrypt-staging failed: .*Invalid value: \"<not shown>\"' '$OUT'"
+
 expect "the contact email never appeared in output or arguments (${LEAKS} runs leaked)" test "$LEAKS" -eq 0
 
 echo
