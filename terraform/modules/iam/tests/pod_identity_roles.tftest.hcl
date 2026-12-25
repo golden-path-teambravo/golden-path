@@ -543,3 +543,62 @@ run "external_dns_rejects_unnormalised_domain" {
 
   expect_failures = [var.external_dns_zone]
 }
+
+# Service role boundary (TEAMBRAVO-117): the access test may list and delete
+# object versions only under its own prefix, and never in the state bucket
+run "service_boundary_access_test_cleanup" {
+  command = apply
+
+  assert {
+    condition = [
+      for s in jsondecode(aws_iam_policy.service_boundary.policy).Statement : flatten([s.Resource])
+      if try(s.Sid, "") == "CleanUpAccessTestVersions" && s.Effect == "Allow" &&
+      flatten([s.Action]) == ["s3:DeleteObjectVersion"] && !can(s.Condition)
+    ] == [["arn:aws:s3:::linkly-*/_linkly-access-test/*"]]
+    error_message = "DeleteObjectVersion must be allowed on linkly-*/_linkly-access-test/* only."
+  }
+
+  assert {
+    condition = [
+      for s in jsondecode(aws_iam_policy.service_boundary.policy).Statement : flatten([s.Resource])
+      if try(s.Sid, "") == "ListAccessTestVersions" && s.Effect == "Allow" &&
+      flatten([s.Action]) == ["s3:ListBucketVersions"] &&
+      keys(s.Condition) == ["StringLike"] && keys(s.Condition.StringLike) == ["s3:prefix"] &&
+      flatten([s.Condition.StringLike["s3:prefix"]]) == ["_linkly-access-test/*"]
+    ] == [["arn:aws:s3:::linkly-*"]]
+    error_message = "ListBucketVersions must be allowed on linkly-* buckets only with s3:prefix _linkly-access-test/*."
+  }
+
+  # No other statement grants version actions or any S3 wildcard
+  assert {
+    condition = alltrue(flatten([
+      for s in jsondecode(aws_iam_policy.service_boundary.policy).Statement : [
+        for a in flatten([s.Action]) :
+        !strcontains(a, "*") && (!contains(["s3:DeleteObjectVersion", "s3:ListBucketVersions"], a) ||
+        contains(["CleanUpAccessTestVersions", "ListAccessTestVersions"], try(s.Sid, "")))
+      ] if s.Effect == "Allow"
+    ]))
+    error_message = "Only the two access-test statements may allow S3 version actions, and no Allow may use a wildcard action."
+  }
+
+  # Application objects keep exactly the permissions they had
+  assert {
+    condition = jsonencode([
+      for s in jsondecode(aws_iam_policy.service_boundary.policy).Statement : [sort(flatten([s.Action])), flatten([s.Resource])]
+      if try(s.Sid, "") == "UseServiceObjects"
+    ]) == jsonencode([[["s3:DeleteObject", "s3:GetObject", "s3:PutObject"], ["arn:aws:s3:::linkly-*/*"]]])
+    error_message = "The application object permissions must not change."
+  }
+
+  assert {
+    condition = anytrue([
+      for s in jsondecode(aws_iam_policy.service_boundary.policy).Statement :
+      s.Effect == "Deny" && flatten([s.Action]) == ["s3:*"] &&
+      toset(flatten([s.Resource])) == toset([
+        "arn:aws:s3:::linkly-tfstate-111122223333-eu-west-2",
+        "arn:aws:s3:::linkly-tfstate-111122223333-eu-west-2/*",
+      ])
+    ])
+    error_message = "The boundary must still deny every S3 action on the state bucket."
+  }
+}

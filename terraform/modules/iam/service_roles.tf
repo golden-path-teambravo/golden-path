@@ -38,6 +38,29 @@ data "aws_iam_policy_document" "service_boundary" {
     resources = ["arn:aws:s3:::${var.project_name}-*/*"]
   }
 
+  # Automatic access tests (TEAMBRAVO-117) remove every object version and
+  # delete marker they create. Only keys under the test prefix: application
+  # data keeps the permissions above and nothing more.
+  statement {
+    sid       = "CleanUpAccessTestVersions"
+    effect    = "Allow"
+    actions   = ["s3:DeleteObjectVersion"]
+    resources = ["arn:aws:s3:::${var.project_name}-*/_linkly-access-test/*"]
+  }
+
+  statement {
+    sid       = "ListAccessTestVersions"
+    effect    = "Allow"
+    actions   = ["s3:ListBucketVersions"]
+    resources = ["arn:aws:s3:::${var.project_name}-*"]
+
+    condition {
+      test     = "StringLike"
+      variable = "s3:prefix"
+      values   = ["_linkly-access-test/*"]
+    }
+  }
+
   # The state bucket also matches the project prefix: services never touch it
   statement {
     sid     = "DenyStateBucket"
