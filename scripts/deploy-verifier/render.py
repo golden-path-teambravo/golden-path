@@ -124,6 +124,18 @@ ENV_NAMES = ["EXPECT", "ROLE", "PREFIX", "QUEUE_URL", "OTHER_QUEUE_URL", "CANARY
              "BUCKET", "OTHER_BUCKET", "CANARY_BUCKET", "HOME", "AWS_REGION", "AWS_PAGER"]
 
 
+# Fields the access-test Job may have, after the API server's defaulting.
+JOB_SPEC_KEYS = ["template", "backoffLimit", "activeDeadlineSeconds", "ttlSecondsAfterFinished", "completions",
+                 "parallelism", "completionMode", "suspend", "podReplacementPolicy", "selector", "manualSelector"]
+POD_KEYS = ["restartPolicy", "serviceAccountName", "serviceAccount", "automountServiceAccountToken",
+            "securityContext", "containers", "volumes", "dnsPolicy", "schedulerName", "terminationGracePeriodSeconds"]
+CONTAINER_KEYS = ["name", "image", "command", "env", "securityContext", "resources", "volumeMounts",
+                  "terminationMessagePath", "terminationMessagePolicy", "imagePullPolicy"]
+CONTAINER_SECURITY_KEYS = ["allowPrivilegeEscalation", "readOnlyRootFilesystem", "capabilities", "runAsNonRoot",
+                           "runAsUser", "runAsGroup"]
+POD_SECURITY_KEYS = ["runAsNonRoot", "runAsUser", "runAsGroup", "seccompProfile"]
+
+
 def cel(value):
     """A CEL string or list literal (JSON string escapes are valid CEL)."""
     return json.dumps(value)
@@ -187,8 +199,6 @@ def guard(probe):
         (f"variables.c.image == {cel(vsa.IMAGE)}", "only the pinned AWS CLI image"),
         (f"has(variables.c.command) && variables.c.command == {cel(['/bin/sh', '-c', probe])}",
          "only the reviewed probe script"),
-        ("!has(variables.c.args) && !has(variables.c.envFrom) && !has(variables.c.ports) && "
-         "!has(variables.c.volumeDevices) && !has(variables.c.workingDir)", "no args, envFrom, ports or devices"),
         (f"variables.env.all(e, e.name in {cel(ENV_NAMES)} && !has(e.valueFrom))",
          "only the probe's settings, as plain values"),
         ("variables.names.all(n, variables.names.filter(m, m == n).size() == 1)", "each setting once"),
@@ -220,9 +230,6 @@ def guard(probe):
          "variables.pod.volumes[0].name == 'tmp' && has(variables.pod.volumes[0].emptyDir)", "only the tmp emptyDir"),
         ("has(variables.c.volumeMounts) && variables.c.volumeMounts.all(m, m.name == 'tmp' && m.mountPath == '/tmp')",
          "only /tmp is mounted"),
-        ("(!has(variables.pod.hostNetwork) || !variables.pod.hostNetwork) && "
-         "(!has(variables.pod.hostPID) || !variables.pod.hostPID) && "
-         "(!has(variables.pod.hostIPC) || !variables.pod.hostIPC)", "no host namespaces"),
         ("has(variables.c.securityContext) && "
          "(!has(variables.c.securityContext.privileged) || !variables.c.securityContext.privileged) && "
          "has(variables.c.securityContext.allowPrivilegeEscalation) && "
@@ -234,6 +241,30 @@ def guard(probe):
         ("(has(variables.pod.securityContext) && has(variables.pod.securityContext.runAsNonRoot) && "
          "variables.pod.securityContext.runAsNonRoot) || (has(variables.c.securityContext.runAsNonRoot) && "
          "variables.c.securityContext.runAsNonRoot)", "must run as non-root"),
+        # Allowlists: any other field (args, envFrom, ports, lifecycle hooks, exec
+        # probes, host namespaces, DNS, node or runtime settings, finalizers...)
+        # could run code or change the pod.
+        (f"dyn(object.spec).all(k, k in {cel(JOB_SPEC_KEYS)}) && "
+         "(!has(object.spec.suspend) || !object.spec.suspend)", "no other Job fields, not suspended"),
+        ("!has(object.metadata.finalizers) && (!has(object.spec.template.metadata) || ("
+         f"dyn(object.spec.template.metadata).all(k, k in {cel(['labels', 'creationTimestamp'])}) && "
+         "!has(object.spec.template.metadata.finalizers)))", "no finalizers or pod annotations"),
+        (f"dyn(variables.pod).all(k, k in {cel(POD_KEYS)}) && "
+         "(!has(variables.pod.dnsPolicy) || variables.pod.dnsPolicy == 'ClusterFirst') && "
+         "(!has(variables.pod.schedulerName) || variables.pod.schedulerName == 'default-scheduler') && "
+         "(!has(variables.pod.terminationGracePeriodSeconds) || variables.pod.terminationGracePeriodSeconds <= 30)",
+         "no other pod fields"),
+        (f"dyn(variables.c).all(k, k in {cel(CONTAINER_KEYS)})",
+         "no other container fields (no lifecycle hooks or probes)"),
+        (f"dyn(variables.c.securityContext).all(k, k in {cel(CONTAINER_SECURITY_KEYS)}) && "
+         f"(!has(variables.pod.securityContext) || dyn(variables.pod.securityContext).all(k, k in {cel(POD_SECURITY_KEYS)})) && "
+         "(!has(variables.pod.securityContext.seccompProfile) || variables.pod.securityContext.seccompProfile.type == 'RuntimeDefault')",
+         "no other security settings"),
+        ("variables.env.all(e, dyn(e).all(k, k in ['name', 'value'])) && "
+         "variables.c.volumeMounts.all(m, dyn(m).all(k, k in ['name', 'mountPath'])) && "
+         "variables.pod.volumes.all(v, dyn(v).all(k, k in ['name', 'emptyDir']) && "
+         "(!has(v.emptyDir) || dyn(v.emptyDir).all(k, k == 'sizeLimit')))",
+         "plain settings, mounts and volumes only"),
     ]
     create = {
         "apiVersion": "admissionregistration.k8s.io/v1", "kind": "ValidatingAdmissionPolicy",

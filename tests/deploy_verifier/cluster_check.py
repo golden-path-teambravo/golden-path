@@ -305,6 +305,42 @@ def guard_cases():
         "no TTL": mutate(lambda j: j["spec"].pop("ttlSecondsAfterFinished")),
         "many pods": mutate(lambda j: j["spec"].update(parallelism=5, completions=5)),
         "restartPolicy OnFailure": mutate(lambda j: pod(j).update(restartPolicy="OnFailure")),
+        # Fields outside the checks above that could run code or change the pod.
+        "a postStart hook": mutate(lambda j: ctr(j).update(lifecycle={"postStart": {"exec": {
+            "command": ["aws", "sqs", "receive-message", "--queue-url", "x"]}}})),
+        "a preStop hook": mutate(lambda j: ctr(j).update(lifecycle={"preStop": {"exec": {"command": ["sh"]}}})),
+        "an exec liveness probe": mutate(lambda j: ctr(j).update(livenessProbe={"exec": {"command": ["sh", "-c", "aws s3 ls"]}})),
+        "an exec readiness probe": mutate(lambda j: ctr(j).update(readinessProbe={"exec": {"command": ["sh"]}})),
+        "an exec startup probe": mutate(lambda j: ctr(j).update(startupProbe={"exec": {"command": ["sh"]}})),
+        "a working directory": mutate(lambda j: ctr(j).update(workingDir="/tmp")),
+        "stdin": mutate(lambda j: ctr(j).update(stdin=True)),
+        "custom DNS servers": mutate(lambda j: pod(j).update(dnsPolicy="None", dnsConfig={"nameservers": ["10.0.0.1"]})),
+        "host aliases": mutate(lambda j: pod(j).update(hostAliases=[{"ip": "10.0.0.1", "hostnames": ["sts.amazonaws.com"]}])),
+        "a node name": mutate(lambda j: pod(j).update(nodeName="node-1")),
+        "a node selector": mutate(lambda j: pod(j).update(nodeSelector={"kubernetes.io/hostname": "node-1"})),
+        "tolerations": mutate(lambda j: pod(j).update(tolerations=[{"operator": "Exists"}])),
+        "a priority class": mutate(lambda j: pod(j).update(priorityClassName="system-node-critical")),
+        "a runtime class": mutate(lambda j: pod(j).update(runtimeClassName="other")),
+        "a shared process namespace": mutate(lambda j: pod(j).update(shareProcessNamespace=True)),
+        "pod sysctls": mutate(lambda j: pod(j)["securityContext"].update(sysctls=[{"name": "kernel.shm_rmid_forced", "value": "1"}])),
+        "an unconfined seccomp profile": mutate(lambda j: pod(j)["securityContext"].update(seccompProfile={"type": "Unconfined"})),
+        "a container seccomp profile": mutate(lambda j: ctr(j)["securityContext"].update(seccompProfile={"type": "Unconfined"})),
+        "a long grace period": mutate(lambda j: pod(j).update(terminationGracePeriodSeconds=3600)),
+        "image pull secrets": mutate(lambda j: pod(j).update(imagePullSecrets=[{"name": "app"}])),
+        "a pod annotation": mutate(lambda j: j["spec"]["template"]["metadata"].update(annotations={"a": "b"})),
+        "a Job finalizer": mutate(lambda j: j["metadata"].update(finalizers=["example.com/keep"])),
+        "a pod finalizer": mutate(lambda j: j["spec"]["template"]["metadata"].update(finalizers=["example.com/keep"])),
+        "a pod deadline": mutate(lambda j: pod(j).update(activeDeadlineSeconds=10)),
+        "a pod failure policy": mutate(lambda j: j["spec"].update(podFailurePolicy={"rules": [
+            {"action": "Ignore", "onExitCodes": {"operator": "In", "values": [1]}}]})),
+        "suspended": mutate(lambda j: j["spec"].update(suspend=True)),
+        "an env value from a field": mutate(lambda j: ctr(j)["env"].append(
+            {"name": "X", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}})),
+        "a subPath mount": mutate(lambda j: ctr(j)["volumeMounts"][0].update(subPath="x")),
+        "a second emptyDir volume": mutate(lambda j: pod(j)["volumes"].append({"name": "x", "emptyDir": {}})),
+        "host IPC": mutate(lambda j: pod(j).update(hostIPC=True)),
+        "volume devices": mutate(lambda j: ctr(j).update(volumeDevices=[{"name": "tmp", "devicePath": "/dev/x"}])),
+        "a memory-backed volume": mutate(lambda j: pod(j)["volumes"][0]["emptyDir"].update(medium="Memory")),
     }
     return allow, deny
 
