@@ -1,0 +1,6 @@
+# The runner's only Python package besides the standard library (verify_deployment.py
+# reads values files with PyYAML). Installed by install_tools.py with
+# pip --require-hashes --only-binary :all: --no-deps; the hash is the CPython 3.12
+# manylinux x86_64 wheel on PyPI.
+pyyaml==6.0.3 \
+    --hash=sha256:ba1cc08a7ccde2d2ec775841541641e4548226580ab850948cbfda66a1befcdc
