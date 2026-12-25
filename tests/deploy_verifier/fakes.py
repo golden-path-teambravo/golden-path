@@ -13,21 +13,35 @@ import subprocess
 import threading
 import urllib.parse
 
-APP_ID = "424242"
+APP_ID = "424242"         # linkly-deploy-verifier
+ACCESS_APP_ID = "434343"  # linkly-access-verifier
 GITOPS = "golden-path-teambravo/golden-path-gitops"
 PLATFORM = "golden-path-teambravo/golden-path"
+
+
+def jwt_issuer(auth):
+    """The App ID (iss) of a JWT in an Authorization header; signatures are not checked."""
+    try:
+        payload = auth.split(" ", 1)[1].split(".")[1]
+        return str(json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))["iss"])
+    except (IndexError, ValueError, KeyError):
+        return ""
 
 
 class GitHub:
     """A minimal GitHub API: App installations, check runs and repository contents."""
 
-    def __init__(self, app_id=APP_ID, installed=(GITOPS, PLATFORM), grant=None, files=None):
+    def __init__(self, app_id=APP_ID, installed=(GITOPS, PLATFORM), grant=None, files=None, installs=None):
         self.app_id = app_id
         self.installed = set(installed)
+        # App ID -> repositories it is installed on (the JWT's iss says which App asks).
+        self.installs = installs if installs is not None else {app_id: set(installed), ACCESS_APP_ID: set(installed)}
         self.grant = grant            # override: (repository) -> permissions the token gets
         self.files = files or {}      # platform repo path -> text
         self.runs = []                # every check run, any App
         self.tokens = {}              # token -> (repository, permissions)
+        self.token_app = {}           # token -> the App ID it was minted for
+        self.installation_app = None  # set: every installation lookup names this App instead
         self.calls = []               # (method, path, query, authorization)
         self.lock = threading.Lock()
         handler = self._handler()
@@ -83,20 +97,24 @@ class GitHub:
                 parts = url.path.strip("/").split("/")
                 body = self.body() if method in ("POST", "PATCH") else None
                 # App endpoints use the JWT.
+                issuer = jwt_issuer(auth)
                 if method == "GET" and len(parts) == 4 and parts[3] == "installation":
                     repo = f"{parts[1]}/{parts[2]}"
-                    if not auth.startswith("Bearer ") or repo not in fake.installed:
+                    if not auth.startswith("Bearer ") or repo not in fake.installs.get(issuer, ()):
                         return self.reply(404, {"message": "Not Found"})
-                    return self.reply(200, {"id": 7, "app_id": int(fake.app_id)})
-                if method == "POST" and url.path == "/app/installations/7/access_tokens":
-                    if not auth.startswith("Bearer "):
+                    owner = int(fake.installation_app or issuer)  # override: an installation of another App
+                    return self.reply(200, {"id": int(issuer), "app_id": owner})
+                if method == "POST" and len(parts) == 4 and parts[:2] == ["app", "installations"] \
+                        and parts[3] == "access_tokens":
+                    if not auth.startswith("Bearer ") or parts[2] != issuer:
                         return self.reply(401, {"message": "Bad credentials"})
                     (name,) = body["repositories"]
-                    repo = next(r for r in fake.installed if r.endswith("/" + name))
+                    repo = next(r for r in fake.installs.get(issuer, ()) if r.endswith("/" + name))
                     perms = fake.grant(repo) if fake.grant else dict(body["permissions"], metadata="read")
                     token = f"ghs_fake{len(fake.tokens):04d}{name.replace('-', '')}"
                     with fake.lock:
                         fake.tokens[token] = (repo, perms)
+                        fake.token_app[token] = issuer
                     return self.reply(201, {"token": token, "permissions": perms,
                                             "repositories": [{"full_name": repo}]})
                 # Everything else needs an installation token for that repository.
@@ -120,14 +138,15 @@ class GitHub:
                         return self.reply(403, {"message": "Resource not accessible by integration"})
                     run = fake.add_run(body["name"], body["head_sha"], status=body.get("status", "queued"),
                                        conclusion=body.get("conclusion"), external_id=body.get("external_id", ""),
-                                       started_at=body.get("started_at", "2027-01-15T08:00:00Z"))
+                                       started_at=body.get("started_at", "2027-01-15T08:00:00Z"),
+                                       app_id=fake.token_app[token])
                     run["output"] = body.get("output") or {}
                     return self.reply(201, run)
                 if rest[:1] == ["check-runs"] and len(rest) == 2 and method == "PATCH":
                     if perms.get("checks") != "write":
                         return self.reply(403, {"message": "Resource not accessible by integration"})
                     run = next(r for r in fake.runs if r["id"] == int(rest[1]))
-                    if str(run["app"]["id"]) != fake.app_id:
+                    if str(run["app"]["id"]) != fake.token_app[token]:
                         return self.reply(403, {"message": "Invalid app_id"})
                     for k in ("status", "conclusion", "external_id", "output", "started_at"):
                         if k in body:
@@ -174,16 +193,17 @@ def save():
 ns = None
 if argv[:1] == ["-n"]:
     ns, argv = argv[1], argv[2:]
-leases = state.setdefault("leases", {})
-if argv[:2] == ["get", "lease"]:
-    lease = leases.get(argv[2])
-    if lease is None:
-        sys.stderr.write('Error from server (NotFound): leases.coordination.k8s.io "%s" not found\n' % argv[2])
+stores = {"lease": state.setdefault("leases", {}), "configmap": state.setdefault("configmaps", {})}
+if argv[:1] == ["get"] and argv[1:2] and argv[1] in stores:
+    obj = stores[argv[1]].get(argv[2])
+    if obj is None:
+        sys.stderr.write('Error from server (NotFound): %s "%s" not found\n' % (argv[1], argv[2]))
         sys.exit(1)
-    print(json.dumps(lease)); sys.exit(0)
+    print(json.dumps(obj)); sys.exit(0)
 if argv[:2] in (["create", "-f"], ["replace", "-f"]):
     obj = json.load(sys.stdin)
     name = obj["metadata"]["name"]
+    leases = stores[obj.get("kind", "Lease").lower()]
     cur = leases.get(name)
     if argv[0] == "create" and cur is not None:
         sys.stderr.write("AlreadyExists\n"); sys.exit(1)

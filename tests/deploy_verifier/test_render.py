@@ -28,10 +28,13 @@ def worktree(commit, path):
         return fh.read()
 
 
+DEPLOY_APP, ACCESS_APP = "111111", "222222"
+
+
 class RenderTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.items = render.render(COMMIT, 1_800_000_000, reader=worktree)["items"]
+        cls.items = render.render(COMMIT, 1_800_000_000, DEPLOY_APP, ACCESS_APP, reader=worktree)["items"]
 
     def kind(self, kind):
         return [o for o in self.items if o["kind"] == kind]
@@ -69,7 +72,11 @@ class RenderTest(unittest.TestCase):
             for rule in self.rules_of(b):
                 writes = set(rule["verbs"]) - {"get", "list"}
                 if writes:
-                    self.assertEqual((b["metadata"]["namespace"], rule["resources"]), ("deploy-verifier", ["leases"]))
+                    self.assertEqual(b["metadata"]["namespace"], "deploy-verifier")
+                    self.assertIn(rule["resources"], (["leases"], ["configmaps"]))
+                if rule["resources"] == ["configmaps"]:
+                    # Only its progress record, by name; never the code or settings.
+                    self.assertEqual((rule["resourceNames"], rule["verbs"]), ([render.PROGRESS], ["get", "update"]))
 
     def test_access_runner_only_runs_jobs_in_squad_namespaces(self):
         bindings = self.bindings_for("access-verifier")
@@ -94,7 +101,8 @@ class RenderTest(unittest.TestCase):
         self.assertEqual(ns["metadata"]["labels"]["pod-security.kubernetes.io/enforce"], "restricted")
 
     def test_cronjobs(self):
-        for name, sa, deadline in (("deploy-check", "deploy-verifier", 240), ("access-check", "access-verifier", 840)):
+        for name, sa, deadline, key in (("deploy-check", "deploy-verifier", 240, "deploy-verifier-app"),
+                                        ("access-check", "access-verifier", 840, "access-verifier-app")):
             cj = self.one("CronJob", name)
             self.assertEqual(cj["spec"]["concurrencyPolicy"], "Forbid")
             job = cj["spec"]["jobTemplate"]["spec"]
@@ -106,8 +114,10 @@ class RenderTest(unittest.TestCase):
                 self.assertEqual(c["securityContext"]["readOnlyRootFilesystem"], True)
                 self.assertEqual(c["securityContext"]["allowPrivilegeEscalation"], False)
             self.assertEqual(pod["securityContext"]["runAsNonRoot"], True)
-            (secret,) = [v for v in pod["volumes"] if "secret" in v]
-            self.assertEqual((secret["secret"]["secretName"], secret["secret"]["defaultMode"]), ("github-app", 0o440))
+            # Each runner mounts its own App's key and nothing else.
+            (secret,) = [v for v in pod["volumes"] if "secret" in v or "projected" in v]
+            self.assertEqual((secret["secret"]["secretName"], secret["secret"]["defaultMode"]), (key, 0o440))
+            self.assertEqual(secret["secret"]["items"], [{"key": "private-key.pem", "path": "private-key.pem"}])
             # Only the runner mounts the key; the init container that downloads tools does not.
             self.assertFalse(any(m["name"] == "github-app" for m in pod["initContainers"][0]["volumeMounts"]))
             self.assertFalse(any("hostPath" in v for v in pod["volumes"]))
@@ -118,6 +128,7 @@ class RenderTest(unittest.TestCase):
         self.assertGreaterEqual(run.LEASE_SECONDS["access"], 840)
         self.assertGreaterEqual(run.LEASE_SECONDS["deploy"], 240)
         self.assertGreater(240, run.RUN_BUDGET + 45)
+        self.assertGreater(run.RUN_BUDGET - run.LOOKUP_BUDGET, run.MIN_ATTEMPT)
 
     def test_code_comes_from_the_commit(self):
         cm = self.one("ConfigMap", "deploy-verifier-code")
@@ -126,7 +137,8 @@ class RenderTest(unittest.TestCase):
             self.assertEqual(cm["data"][p.replace("/", "__")], worktree(COMMIT, p))
         settings = self.one("ConfigMap", "deploy-verifier-settings")["data"]
         self.assertEqual(settings, {"INSTALLED_AT": "1800000000", "GOLDEN_PATH_COMMIT": COMMIT,
-                                    "GITOPS_REPO": render.GITOPS_REPO, "PLATFORM_REPO": render.PLATFORM_REPO})
+                                    "GITOPS_REPO": render.GITOPS_REPO, "PLATFORM_REPO": render.PLATFORM_REPO,
+                                    "DEPLOY_VERIFIER_APP_ID": DEPLOY_APP, "ACCESS_VERIFIER_APP_ID": ACCESS_APP})
         # The runner imports nothing else from the repository.
         for p in render.CODE:
             if p.endswith(".py"):
@@ -144,7 +156,7 @@ class RenderTest(unittest.TestCase):
         (cond,) = policy["spec"]["matchConditions"]
         self.assertEqual(cond["expression"],
                          'request.userInfo.username == "system:serviceaccount:deploy-verifier:access-verifier"')
-        for name in ("access-verifier-jobs", "access-verifier-job-deletes"):
+        for name in ("access-verifier-jobs", "access-verifier-job-deletes", "access-test-label-reserved"):
             binding = self.one("ValidatingAdmissionPolicyBinding", name)
             self.assertEqual(binding["spec"], {"policyName": name, "validationActions": ["Deny"]})
         # The exact committed script, as a CEL list literal.
@@ -152,6 +164,20 @@ class RenderTest(unittest.TestCase):
         commands = [v["expression"] for v in policy["spec"]["validations"] if "variables.c.command ==" in v["expression"]]
         self.assertEqual(commands, ["has(variables.c.command) && variables.c.command == "
                                     + json.dumps(["/bin/sh", "-c", probe])])
+
+
+    def test_separate_apps_are_required(self):
+        for deploy, access in ((DEPLOY_APP, DEPLOY_APP), ("", ACCESS_APP), (DEPLOY_APP, "12a"), ("0", ACCESS_APP)):
+            with self.assertRaises(SystemExit):
+                render.render(COMMIT, 1_800_000_000, deploy, access, reader=worktree)
+
+    def test_label_is_reserved_for_the_access_runner(self):
+        policy = self.one("ValidatingAdmissionPolicy", "access-test-label-reserved")
+        self.assertEqual(policy["spec"]["failurePolicy"], "Fail")
+        (cond,) = policy["spec"]["matchConditions"]
+        self.assertEqual(cond["expression"],
+                         'request.userInfo.username != "system:serviceaccount:deploy-verifier:access-verifier"')
+        self.assertEqual(policy["spec"]["matchConstraints"]["resourceRules"][0]["operations"], ["CREATE", "UPDATE"])
 
 
 class InstallToolsTest(unittest.TestCase):

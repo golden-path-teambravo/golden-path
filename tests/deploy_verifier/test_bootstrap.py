@@ -23,7 +23,7 @@ from tests.deploy_verifier.test_run import REPO
 FILES = [".gitignore", "scripts/bootstrap-deploy-verifier.sh", "scripts/verify_deployment.py", "scripts/verify_service_access.py",
          "scripts/access-test/probe.sh"] + \
         [f"scripts/deploy-verifier/{f}" for f in ("run.py", "github_app.py", "install_tools.py", "render.py",
-                                                  "requirements.txt")]
+                                                  "requirements.txt", "key_exposure.py")]
 
 AWS = r'''#!/usr/bin/env bash
 echo "aws $*" >> "$CALLS"
@@ -47,10 +47,22 @@ if argv[:1] == ["-n"]:
     ns, argv = argv[1], argv[2:]
 if argv[:2] == ["get", "namespace"]:
     sys.exit(0 if argv[2] not in os.environ.get("MISSING_NS", "").split() else 1)
-if argv[:2] == ["get", "configmap"]:
+if argv[:3] == ["get", "configmap", "deploy-verifier-settings"]:
     if os.environ.get("INSTALLED_AT_EXISTING"):
         print(os.environ["INSTALLED_AT_EXISTING"]); sys.exit(0)
     sys.stderr.write("NotFound\n"); sys.exit(1)
+if argv[:3] == ["get", "configmap", "deploy-verifier-progress"]:
+    if os.environ.get("PROGRESS_EXISTS"):
+        print("configmap/deploy-verifier-progress"); sys.exit(0)
+    sys.stderr.write("NotFound\n"); sys.exit(1)
+if argv[:3] == ["create", "configmap", "deploy-verifier-progress"]:
+    sys.exit(0)
+if argv[:2] == ["get", "clusterroles,clusterrolebindings"]:
+    print(os.environ.get("FAKE_RBAC", '{"items": []}')); sys.exit(0)
+if argv[:2] == ["get", "roles,rolebindings"]:
+    print('{"items": []}'); sys.exit(0)
+if argv[:2] == ["get", "appprojects.argoproj.io"]:
+    print(os.environ.get("FAKE_PROJECTS", '{"items": []}')); sys.exit(0)
 if argv[:3] == ["create", "secret", "generic"]:
     data = {}
     for a in argv:
@@ -72,7 +84,8 @@ if argv[:2] == ["auth", "can-i"]:
     user = argv[2].split("=", 1)[1].rsplit(":", 1)[1]
     rest = " ".join(argv[3:])
     allowed = {("deploy-verifier", "list applications.argoproj.io -n argocd"), ("deploy-verifier", "get pods -n links-dev"),
-               ("access-verifier", "create jobs.batch -n links-dev")}
+               ("access-verifier", "create jobs.batch -n links-dev"),
+               ("deploy-verifier", "update configmap/deploy-verifier-progress -n deploy-verifier")}
     if os.environ.get("CAN_I_BROKEN"):
         allowed.add(("access-verifier", "get secrets -n deploy-verifier"))
     print("yes" if (user, rest) in allowed else "no")
@@ -88,11 +101,15 @@ class BootstrapTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.keys = tempfile.mkdtemp()
-        cls.key = os.path.join(cls.keys, "app.pem")
-        subprocess.run(["openssl", "genrsa", "-out", cls.key, "2048"], check=True, capture_output=True)
-        os.chmod(cls.key, 0o600)
-        with open(cls.key) as fh:
-            cls.pem = fh.read()
+        cls.key = os.path.join(cls.keys, "deploy.pem")
+        cls.access_key = os.path.join(cls.keys, "access.pem")
+        cls.pems = []
+        for path in (cls.key, cls.access_key):
+            subprocess.run(["openssl", "genrsa", "-out", path, "2048"], check=True, capture_output=True)
+            os.chmod(path, 0o600)
+            with open(path) as fh:
+                cls.pems.append(fh.read())
+        cls.pem, cls.access_pem = cls.pems
 
     @classmethod
     def tearDownClass(cls):
@@ -117,17 +134,19 @@ class BootstrapTest(unittest.TestCase):
         self.calls = os.path.join(self.tmp, "calls")
         self.env = {"PATH": self.bin + os.pathsep + os.environ["PATH"], "HOME": self.tmp, "CALLS": self.calls,
                     "AWS_ACCOUNT_ID": "264724983119", "CLUSTER_NAME": "linkly-eks", "AWS_REGION": "eu-west-2",
-                    "DEPLOY_VERIFIER_APP_ID": "424242", "DEPLOY_VERIFIER_KEY_FILE": self.key}
+                    "DEPLOY_VERIFIER_APP_ID": "424242", "DEPLOY_VERIFIER_KEY_FILE": self.key,
+                    "ACCESS_VERIFIER_APP_ID": "434343", "ACCESS_VERIFIER_KEY_FILE": self.access_key}
 
     def run_script(self, **env):
         p = subprocess.run(["bash", os.path.join(self.repo, "scripts", "bootstrap-deploy-verifier.sh")],
                            capture_output=True, text=True, env={**self.env, **env}, cwd=self.tmp)
         out = p.stdout + p.stderr
-        # The key never reaches the output or any command line.
-        body = "".join(self.pem.splitlines()[1:-1])
-        for chunk in (body[:40], body[-40:], base64.b64encode(self.pem.encode()).decode()[:40]):
-            self.assertNotIn(chunk, out)
-            self.assertNotIn(chunk, self.read_calls())
+        # The keys never reach the output or any command line.
+        for pem in self.pems:
+            body = "".join(pem.splitlines()[1:-1])
+            for chunk in (body[:40], body[-40:], base64.b64encode(pem.encode()).decode()[:40]):
+                self.assertNotIn(chunk, out)
+                self.assertNotIn(chunk, self.read_calls())
         return p.returncode, out
 
     def read_calls(self):
@@ -143,14 +162,20 @@ class BootstrapTest(unittest.TestCase):
     def test_installs_and_stores_the_key(self):
         rc, out = self.run_script()
         self.assertEqual(rc, 0, out)
-        manifests, secret = self.applied()
+        manifests, deploy, access = self.applied()
         self.assertEqual(manifests["kind"], "List")
         commit = fakes.git(self.repo, "rev-parse", "HEAD")
         settings = next(o for o in manifests["items"] if o["metadata"]["name"] == "deploy-verifier-settings")
         self.assertEqual(settings["data"]["GOLDEN_PATH_COMMIT"], commit)
-        self.assertEqual(secret["metadata"], {"name": "github-app", "namespace": "deploy-verifier"})
-        self.assertEqual(base64.b64decode(secret["data"]["private-key.pem"]).decode(), self.pem)
-        self.assertEqual(base64.b64decode(secret["data"]["app-id"]).decode(), "424242")
+        self.assertEqual((settings["data"]["DEPLOY_VERIFIER_APP_ID"], settings["data"]["ACCESS_VERIFIER_APP_ID"]),
+                         ("424242", "434343"))
+        # One Secret per App, each with only that App's key.
+        for secret, name, pem in ((deploy, "deploy-verifier-app", self.pem), (access, "access-verifier-app", self.access_pem)):
+            self.assertEqual(secret["metadata"], {"name": name, "namespace": "deploy-verifier"})
+            self.assertEqual(set(secret["data"]), {"private-key.pem"})
+            self.assertEqual(base64.b64decode(secret["data"]["private-key.pem"]).decode(), pem)
+        # The progress record is created once: never when it exists already.
+        self.assertIn('"create", "configmap", "deploy-verifier-progress"', self.read_calls())
         # Server-side apply (no last-applied annotation), with the private kubeconfig and context.
         applies = [json.loads(line[len("kubectl "):]) for line in self.read_calls().splitlines()
                    if line.startswith("kubectl ") and '"apply"' in line]
@@ -195,8 +220,46 @@ class BootstrapTest(unittest.TestCase):
         self.assertNotIn("TUlTU0lOR0tFWU1BVEVSSUFMU0VDUkVU", out)
         self.assertEqual(self.read_calls(), "")
 
+    def test_progress_record_is_never_reset(self):
+        rc, out = self.run_script(PROGRESS_EXISTS="1")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn('"create", "configmap"', self.read_calls())
+
+    def test_one_app_for_both_runners_is_refused(self):
+        self.assert_refused("must be separate GitHub Apps", ACCESS_VERIFIER_APP_ID="424242")
+        self.assertEqual(self.read_calls(), "")
+        copy = os.path.join(self.keys, "copy.pem")
+        shutil.copy(self.key, copy)
+        os.chmod(copy, 0o600)
+        self.addCleanup(os.remove, copy)
+        self.assert_refused("hold the same key", ACCESS_VERIFIER_KEY_FILE=copy)
+        self.assertEqual(self.read_calls(), "")
+
+    def test_others_who_could_obtain_the_keys_stop_the_install(self):
+        rbac = json.dumps({"items": [
+            {"kind": "ClusterRole", "metadata": {"name": "ksm"},
+             "rules": [{"apiGroups": [""], "resources": ["secrets"], "verbs": ["list", "watch"]}]},
+            {"kind": "ClusterRoleBinding", "metadata": {"name": "ksm"},
+             "roleRef": {"kind": "ClusterRole", "name": "ksm"},
+             "subjects": [{"kind": "ServiceAccount", "name": "kube-state-metrics", "namespace": "monitoring"}]}]})
+        projects = json.dumps({"items": [{"metadata": {"name": "monitoring"}, "spec": {
+            "clusterResourceWhitelist": [{"group": "rbac.authorization.k8s.io", "kind": "ClusterRoleBinding"}],
+            "destinations": [{"namespace": "kube-system"}]}}]})
+        out = self.assert_refused("others could obtain the App keys", FAKE_RBAC=rbac, FAKE_PROJECTS=projects)
+        self.assertIn("ServiceAccount:monitoring/kube-state-metrics: NOT ACCEPTED", out)
+        self.assertIn("AppProject:monitoring: NOT ACCEPTED", out)
+        self.assertFalse(os.path.exists(self.calls + ".applied"))  # nothing installed, no key stored
+        # Accepting only one finding is not enough.
+        self.assert_refused("others could obtain the App keys", FAKE_RBAC=rbac, FAKE_PROJECTS=projects,
+                            DEPLOY_VERIFIER_ACCEPTED_EXPOSURE="AppProject:monitoring")
+        rc, out = self.run_script(FAKE_RBAC=rbac, FAKE_PROJECTS=projects, DEPLOY_VERIFIER_ACCEPTED_EXPOSURE=
+                                  "AppProject:monitoring,ServiceAccount:monitoring/kube-state-metrics")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("ServiceAccount:monitoring/kube-state-metrics: accepted by the platform owner", out)
+
     def test_missing_settings_are_refused(self):
-        for name in ("DEPLOY_VERIFIER_APP_ID", "DEPLOY_VERIFIER_KEY_FILE", "AWS_ACCOUNT_ID"):
+        for name in ("DEPLOY_VERIFIER_APP_ID", "DEPLOY_VERIFIER_KEY_FILE", "ACCESS_VERIFIER_APP_ID",
+                     "ACCESS_VERIFIER_KEY_FILE", "AWS_ACCOUNT_ID"):
             env = dict(self.env)
             del env[name]
             p = subprocess.run(["bash", os.path.join(self.repo, "scripts", "bootstrap-deploy-verifier.sh")],
@@ -204,6 +267,7 @@ class BootstrapTest(unittest.TestCase):
             self.assertNotEqual(p.returncode, 0)
             self.assertIn(name, p.stderr)
         self.assert_refused("must be a number", DEPLOY_VERIFIER_APP_ID="12ab")
+        self.assert_refused("must be a number", ACCESS_VERIFIER_APP_ID="0x1")
 
     def test_uncommitted_code_is_refused(self):
         with open(os.path.join(self.repo, "scripts", "deploy-verifier", "run.py"), "a") as fh:

@@ -87,8 +87,9 @@ class SyncStartTest(unittest.TestCase):
 
 
 class PlanReleaseTest(unittest.TestCase):
-    def plan(self, release=(C, T - 200), latest=C, runs=(), a=None, t=T, installed=INSTALLED, env="dev"):
-        return run.plan_release(release, latest, list(runs), a, t, installed, same, env)
+    def plan(self, release=(C, T - 200), latest=C, runs=(), a=None, t=T, installed=INSTALLED, env="dev",
+             budget=run.RUN_BUDGET):
+        return run.plan_release(release, latest, list(runs), a, t, installed, same, env, budget=budget)
 
     def test_completed_run_is_final(self):
         for conclusion in ("success", "failure", "neutral"):
@@ -116,6 +117,14 @@ class PlanReleaseTest(unittest.TestCase):
         # A later sync of a descendant does not restart the clock.
         later = app(history=[(C, T - 100), ("d" * 40, T + 300)])
         self.assertEqual(self.plan(a=later, t=T + 500)["action"], "timeout")
+
+    def test_attempt_never_runs_past_the_run_budget(self):
+        # Plenty of time before the deadline, but little left in this run: wait for the next run
+        # rather than start an attempt the CronJob's deadline would cut off.
+        a = app(history=[(C, T - 100)])
+        self.assertEqual(self.plan(a=a, budget=run.MIN_ATTEMPT - 1)["action"], "wait")
+        p = self.plan(a=a, budget=run.MIN_ATTEMPT)
+        self.assertEqual((p["action"], p["timeout"]), ("verify", run.MIN_ATTEMPT))
 
     def test_clock_never_starts_before_installation(self):
         p = self.plan(a=app(history=[(C, T - 9000)]), installed=T - 50)
@@ -243,8 +252,6 @@ class PutRunTest(unittest.TestCase):
 def make_key(directory):
     path = os.path.join(directory, "private-key.pem")
     subprocess.run(["openssl", "genrsa", "-out", path, "2048"], check=True, capture_output=True)
-    with open(os.path.join(directory, "app-id"), "w") as fh:
-        fh.write(fakes.APP_ID + "\n")
     return path
 
 
@@ -272,8 +279,8 @@ class Harness(unittest.TestCase):
         self.work = os.path.join(self.tmp, "src")
         os.makedirs(self.work)
         fakes.git(self.work, "init", "-q", "-b", "main")
-        # The initial release is older than the coverage window.
-        self.commit("services/links/hello-web/values-dev.yaml", "1", when=T - run.COVERAGE_WINDOW - 5000)
+        # The initial release is from before COVERAGE_SINCE.
+        self.commit("services/links/hello-web/values-dev.yaml", "1", when=run.COVERAGE_SINCE - 5000)
         # Code: the stand-ins for the two tools, as the ConfigMap would mount them.
         self.code = os.path.join(self.tmp, "code")
         fakes.write_exec(os.path.join(self.code, "scripts", "verify_deployment.py"), fakes.VERIFY_DEPLOYMENT)
@@ -290,6 +297,7 @@ class Harness(unittest.TestCase):
                     "GITHUB_GIT_BASE": "file://" + os.path.join(self.tmp, "remote"), "GITHUB_APP_DIR": self.keydir,
                     "CODE_DIR": self.code, "WORK_DIR": os.path.join(self.tmp, "work"), "KUBECTL": self.kubectl,
                     "POD_NAME": "deploy-check-1-abcde", "PYTHON": sys.executable, "INSTALLED_AT": str(INSTALLED),
+                    "DEPLOY_VERIFIER_APP_ID": fakes.APP_ID, "ACCESS_VERIFIER_APP_ID": fakes.ACCESS_APP_ID,
                     "FAKE_K8S": self.k8s, "FAKE_VERIFY": self.verify, "FAKE_ACCESS": self.access}
 
     def commit(self, path, digit, when):
@@ -341,17 +349,18 @@ class Harness(unittest.TestCase):
 
 
 class DeployModeTest(Harness):
-    def test_releases_before_the_coverage_window_are_not_reported(self):
-        r2 = self.commit("services/links/hello-web/values-dev.yaml", "2", when=T - run.COVERAGE_WINDOW + 100)
+    def test_old_releases_since_coverage_start_are_all_reported(self):
+        # Released weeks ago, while no verifier was running, and replaced since: still a result.
+        r2 = self.commit("services/links/hello-web/values-dev.yaml", "2", when=run.COVERAGE_SINCE + 10)
         r3 = self.commit("services/links/hello-web/values-dev.yaml", "3", when=T - 1000)
         old = fakes.git(self.work, "rev-list", "--max-parents=0", "HEAD")
         self.set_k8s(applications=[self.app("links-hello-web-dev", history=[(r3, T - 300)])])
         self.set_verify({r3: {"result": "pass", "expected_digest": "sha256:" + "3" * 64}})
         self.main("deploy")
-        heads = {r["head_sha"] for r in self.github.runs_named("deploy-check/links/hello-web/dev")}
-        self.assertEqual(heads, {r2, r3})
-        self.assertNotIn(old, heads)
-        self.assertEqual(run.coverage_start(0), run.COVERAGE_SINCE)
+        runs = {r["head_sha"]: r for r in self.github.runs_named("deploy-check/links/hello-web/dev")}
+        self.assertEqual(set(runs), {r2, r3})
+        self.assertEqual(runs[r2]["conclusion"], "failure")
+        self.assertNotIn(old, runs)
 
     def test_queued_release_starts_its_clock_when_verification_begins(self):
         r2 = self.commit("services/links/hello-web/values-dev.yaml", "2", when=T - 200)
@@ -382,7 +391,7 @@ class DeployModeTest(Harness):
         runs = {r["head_sha"]: r for r in self.github.runs_named(name)}
         # Every release in the coverage window gets a result, also one from before the installation.
         self.assertEqual(set(runs), {r1, r2, r3})
-        self.assertNotIn(old, runs)                                # older than the window
+        self.assertNotIn(old, runs)                                # from before COVERAGE_SINCE
         for r in (r1, r2):
             self.assertEqual((runs[r]["status"], runs[r]["conclusion"]), ("completed", "failure"))
             self.assertIn("superseded", runs[r]["output"]["title"])
@@ -403,7 +412,7 @@ class DeployModeTest(Harness):
 
     def test_latest_release_before_installation_is_reported(self):
         r1 = fakes.git(self.work, "rev-parse", "HEAD")
-        self.set_k8s(applications=[self.app("links-hello-web-dev", history=[(r1, T - run.COVERAGE_WINDOW - 4900)])])
+        self.set_k8s(applications=[self.app("links-hello-web-dev", history=[(r1, run.COVERAGE_SINCE - 4900)])])
         self.set_verify({r1: {"result": "pass"}})
         self.assertEqual(self.main("deploy", t=INSTALLED + 10), 0, self.output)
         (r,) = self.github.runs_named("deploy-check/links/hello-web/dev")
@@ -450,6 +459,172 @@ class DeployModeTest(Harness):
         self.assertEqual(self.main("deploy"), 1)
         self.assertEqual(self.github.writes(), [])
         self.assertEqual(self.calls(self.verify), [])
+
+    def test_deploy_runner_reports_only_as_the_deploy_app(self):
+        r2 = self.commit("services/links/hello-web/values-dev.yaml", "2", when=T - 200)
+        self.set_k8s(applications=[self.app("links-hello-web-dev", history=[(r2, T - 100)])])
+        self.set_verify({r2: {"result": "pass"}})
+        name = "deploy-check/links/hello-web/dev"
+        # A success created with the access verifier's App is not this runner's and changes nothing.
+        self.github.add_run(name, r2, status="completed", conclusion="success", app_id=fakes.ACCESS_APP_ID)
+        self.main("deploy")
+        ours = [r for r in self.github.runs_named(name) if str(r["app"]["id"]) == fakes.APP_ID]
+        self.assertEqual([r["conclusion"] for r in ours], ["success"])
+        self.assertEqual(len(self.calls(self.verify)), 1)
+        self.assertEqual(set(self.github.token_app.values()), {fakes.APP_ID})
+
+    def test_one_app_for_both_runners_is_refused(self):
+        self.set_k8s(applications=[])
+        self.assertEqual(self.main("deploy", ACCESS_VERIFIER_APP_ID=fakes.APP_ID), 1)
+        self.assertIn("separate GitHub Apps", self.output)
+        self.assertEqual(self.github.calls, [])
+        self.assertEqual(self.main("deploy", DEPLOY_VERIFIER_APP_ID=""), 1)
+
+    # --- release coverage: the progress record --------------------------------------
+    def progress(self):
+        with open(self.k8s) as fh:
+            cm = json.load(fh).get("configmaps", {}).get(run.PROGRESS)
+        return json.loads(cm["data"]["state"]) if cm and cm.get("data") else None
+
+    def with_progress(self, **state):
+        self.set_k8s(**state, configmaps={run.PROGRESS: {
+            "apiVersion": "v1", "kind": "ConfigMap",
+            "metadata": {"name": run.PROGRESS, "namespace": "deploy-verifier", "resourceVersion": "1"}}})
+
+    def test_progress_is_recorded_and_older_releases_are_not_looked_at_again(self):
+        r2 = self.commit("services/links/hello-web/values-dev.yaml", "2", when=T - 2000)
+        r3 = self.commit("services/links/hello-web/values-dev.yaml", "3", when=T - 1000)
+        self.with_progress(applications=[self.app("links-hello-web-dev", history=[(r3, T - 300)])])
+        self.set_verify({r3: {"result": "pass"}})
+        self.main("deploy")
+        self.assertEqual(self.progress(), {"repository": fakes.GITOPS, "watermark": r3, "pending": []})
+        reads = lambda: [c[1] for c in self.github.calls if c[0] == "GET" and c[1].endswith("/check-runs")]
+        before = len(reads())
+        self.main("deploy", t=T + 60)
+        # Only the latest release of each values file is looked up again.
+        self.assertEqual([p.split("/")[-2] for p in reads()[before:]], [r3])
+        self.assertEqual(len(self.github.runs_named("deploy-check/links/hello-web/dev")), 2)
+
+    def test_every_release_after_the_watermark_is_reported_whatever_its_commit_time(self):
+        # Commit times can be set to anything: once there is a watermark, a release after
+        # it gets a result even if its commit time is before COVERAGE_SINCE.
+        r3 = self.commit("services/links/hello-web/values-dev.yaml", "3", when=T - 1000)
+        self.with_progress(applications=[self.app("links-hello-web-dev", history=[(r3, T - 300)])])
+        self.set_verify({r3: {"result": "pass"}})
+        self.main("deploy")
+        self.assertEqual(self.progress()["watermark"], r3)
+        backdated = self.commit("services/links/hello-web/values-dev.yaml", "4", when=run.COVERAGE_SINCE - 100)
+        r5 = self.commit("services/links/hello-web/values-dev.yaml", "5", when=T + 30)
+        self.main("deploy", t=T + 60)
+        runs = {r["head_sha"]: r for r in self.github.runs_named("deploy-check/links/hello-web/dev")}
+        self.assertIn(backdated, runs)
+        self.assertEqual((runs[backdated]["status"], runs[backdated]["conclusion"]), ("completed", "failure"))
+        self.assertIn(r5, runs)
+        self.assertEqual(self.progress()["watermark"], r5)
+
+    def test_open_release_not_reached_in_a_run_stays_open(self):
+        # An open release that is not the latest (here: one left open by an earlier run)
+        # and is not looked at because the lookup budget ran out stays on the open list.
+        r2 = self.commit("services/links/hello-web/values-dev.yaml", "2", when=T - 2000)
+        r3 = self.commit("services/links/hello-web/values-dev.yaml", "3", when=T - 1000)
+        self.with_progress(applications=[self.app("links-hello-web-dev", history=[(r3, T - 300)])])
+        with open(self.k8s) as fh:
+            state = json.load(fh)
+        state["configmaps"][run.PROGRESS]["data"] = {"state": json.dumps(
+            {"repository": fakes.GITOPS, "watermark": r3, "pending": [[r2, "links", "hello-web", "dev", T - 2000]]})}
+        with open(self.k8s, "w") as fh:
+            json.dump(state, fh)
+        self.set_verify({r3: {"result": "pass"}})
+        with mock.patch.object(run, "LOOKUP_BUDGET", -1):
+            self.main("deploy")
+        self.assertNotIn(r2, {r["head_sha"] for r in self.github.runs_named("deploy-check/links/hello-web/dev")})
+        self.assertEqual(self.progress()["pending"], [[r2, "links", "hello-web", "dev", T - 2000]])
+        # Once there is time again, it gets its result and leaves the list.
+        self.main("deploy", t=T + 60)
+        runs = {r["head_sha"]: r for r in self.github.runs_named("deploy-check/links/hello-web/dev")}
+        self.assertEqual((runs[r2]["status"], runs[r2]["conclusion"]), ("completed", "failure"))
+        self.assertEqual(self.progress()["pending"], [])
+
+    def test_lost_progress_means_looking_at_everything_again(self):
+        r2 = self.commit("services/links/hello-web/values-dev.yaml", "2", when=T - 2000)
+        r3 = self.commit("services/links/hello-web/values-dev.yaml", "3", when=T - 1000)
+        # A watermark that is not on main (or from another repository) is ignored.
+        self.with_progress(applications=[self.app("links-hello-web-dev", history=[(r3, T - 300)])])
+        with open(self.k8s) as fh:
+            state = json.load(fh)
+        state["configmaps"][run.PROGRESS]["data"] = {"state": json.dumps(
+            {"repository": fakes.GITOPS, "watermark": "f" * 40, "pending": []})}
+        with open(self.k8s, "w") as fh:
+            json.dump(state, fh)
+        self.main("deploy")
+        heads = {r["head_sha"] for r in self.github.runs_named("deploy-check/links/hello-web/dev")}
+        self.assertEqual(heads, {r2, r3})
+        self.assertEqual(self.progress()["watermark"], r3)
+
+    def test_backlog_is_worked_through_across_runs(self):
+        shas = [self.commit("services/links/hello-web/values-dev.yaml", str(i), when=T - 3000 + i) for i in range(2, 8)]
+        self.with_progress(applications=[self.app("links-hello-web-dev", history=[(shas[-1], T - 300)])])
+        clock = iter(range(T, T + 10_000, 7))  # every call to now() moves 7 s on: the budget runs out
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(run, "now", side_effect=lambda: next(clock)), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            run.main(["run.py", "deploy"])
+        self.assertIn("left for the next run", out.getvalue())
+        first = {r["head_sha"] for r in self.github.runs_named("deploy-check/links/hello-web/dev")}
+        self.assertIn(shas[-1], first)                     # the latest release comes first
+        self.assertLess(len(first), len(shas))
+        wm = self.progress()["watermark"]
+        self.assertIn(wm, shas[:-1])
+        for t in (T + 120, T + 240, T + 360):
+            self.main("deploy", t=t)
+        runs = {r["head_sha"]: r for r in self.github.runs_named("deploy-check/links/hello-web/dev")}
+        self.assertEqual(set(runs), set(shas))
+        self.assertTrue(all(runs[s]["conclusion"] == "failure" for s in shas[:-1]))
+        self.assertEqual(self.progress()["watermark"], shas[-1])
+
+    def test_open_latest_release_is_kept_until_it_has_a_result(self):
+        # A prod release waits for its manual sync; the watermark moves past it, but it stays open.
+        r2 = self.commit("services/links/hello-web/values-prod.yaml", "2", when=T - 2000)
+        self.with_progress(applications=[self.app("links-hello-web-prod", automated=False),
+                                         self.app("links-hello-web-dev", history=[])])
+        self.main("deploy")
+        self.assertIn([r2, "links", "hello-web", "prod", T - 2000], self.progress()["pending"])
+        # A newer prod release replaces it: the old one fails as superseded, and is no longer open.
+        r3 = self.commit("services/links/hello-web/values-prod.yaml", "3", when=T - 100)
+        self.main("deploy", t=T + 60)
+        runs = {r["head_sha"]: r for r in self.github.runs_named("deploy-check/links/hello-web/prod")}
+        self.assertEqual((runs[r2]["status"], runs[r2]["conclusion"]), ("completed", "failure"))
+        self.assertEqual(runs[r3]["status"], "queued")
+        pending = self.progress()["pending"]
+        self.assertNotIn(r2, [p[0] for p in pending])
+        self.assertIn(r3, [p[0] for p in pending])
+
+    def test_open_release_from_before_coverage_start_still_gets_a_result(self):
+        # The initial release (before COVERAGE_SINCE) is latest and open, then replaced.
+        r1 = fakes.git(self.work, "rev-parse", "HEAD")
+        self.with_progress(applications=[self.app("links-hello-web-dev", history=[])])
+        self.main("deploy", t=INSTALLED + 10)  # still within AWAIT_SYNC: queued, open
+        self.assertIn(r1, [p[0] for p in self.progress()["pending"]])
+        self.commit("services/links/hello-web/values-dev.yaml", "2", when=T + 10)
+        self.main("deploy", t=T + 60)
+        runs = {r["head_sha"]: r for r in self.github.runs_named("deploy-check/links/hello-web/dev")}
+        self.assertEqual(runs[r1]["conclusion"], "failure")
+
+    def test_removed_values_file(self):
+        r2 = self.commit("services/links/old-api/values-dev.yaml", "2", when=T - 2000)
+        os.remove(os.path.join(self.work, "services/links/old-api/values-dev.yaml"))
+        fakes.git(self.work, "add", "-A")
+        fakes.git(self.work, "commit", "-q", "-m", "remove old-api", when=T - 1000)
+        removal = fakes.git(self.work, "rev-parse", "HEAD")
+        fakes.git(self.work, "push", "-q", self.remote, "main")
+        self.set_k8s(applications=[])
+        self.main("deploy")
+        runs = {r["head_sha"]: r for r in self.github.runs_named("deploy-check/links/old-api/dev")}
+        # The release that was never verified fails; the removal itself is not a release.
+        self.assertEqual(set(runs), {r2})
+        self.assertEqual(runs[r2]["conclusion"], "failure")
+        self.assertIn("removed", runs[r2]["output"]["title"])
+        self.assertNotIn(removal, runs)
 
     def test_runs_of_other_apps_are_ignored(self):
         r2 = self.commit("services/links/hello-web/values-dev.yaml", "2", when=T - 200)
@@ -551,6 +726,24 @@ class AccessModeTest(Harness):
         # Once only.
         self.main("access", t=T + 300)
         self.assertEqual(len(self.calls(self.access)), 1)
+
+    def test_access_app_identity_and_deploy_app_trust(self):
+        # A passing deploy-check from the access verifier's own App (or any App but the
+        # deploy verifier's) does not count: no access test runs.
+        for app_id in (fakes.ACCESS_APP_ID, "999"):
+            self.github.add_run("deploy-check/mobile/orders/dev", self.orders_dev, conclusion="success", app_id=app_id)
+        self.main("access")
+        self.assertEqual(self.calls(self.access), [])
+        reads = [q for m, path, q, _ in self.github.calls if m == "GET" and path.endswith("/check-runs")
+                 and q.get("check_name", "").startswith("deploy-check/")]
+        self.assertTrue(reads and all(q["app_id"] == fakes.APP_ID for q in reads))
+        # With the deploy App's result it runs, and reports as the access App.
+        self.github.add_run("deploy-check/mobile/orders/dev", self.orders_dev, conclusion="success")
+        self.main("access", t=T + 300)
+        (r,) = self.github.runs_named("access-check/mobile/orders/dev")
+        self.assertEqual(str(r["app"]["id"]), fakes.ACCESS_APP_ID)
+        # The access App's tokens are the only ones minted.
+        self.assertEqual(set(self.github.token_app.values()), {fakes.ACCESS_APP_ID})
 
     def test_no_run_without_a_passing_deploy_check(self):
         self.github.add_run("deploy-check/mobile/orders/dev", self.orders_dev, conclusion="failure")

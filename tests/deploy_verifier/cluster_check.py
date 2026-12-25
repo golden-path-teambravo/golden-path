@@ -167,11 +167,20 @@ def rbac_checks(c):
         (ACCESS, "get", "serviceaccounts", "links-dev", None, None, True),
         (ACCESS, "create", "serviceaccounts", "links-dev", None, "token", False),
         (ACCESS, "get", "secrets", "links-dev", None, None, False),
-        (ACCESS, "get", "secrets", "deploy-verifier", "github-app", None, False),
+        (ACCESS, "get", "secrets", "deploy-verifier", "access-verifier-app", None, False),
+        (ACCESS, "get", "secrets", "deploy-verifier", "deploy-verifier-app", None, False),
+        (DEPLOY, "get", "secrets", "deploy-verifier", "deploy-verifier-app", None, False),
+        (DEPLOY, "update", "configmaps", "deploy-verifier", "deploy-verifier-progress", None, True),
+        (DEPLOY, "get", "configmaps", "deploy-verifier", "deploy-verifier-progress", None, True),
+        (DEPLOY, "create", "configmaps", "deploy-verifier", None, None, False),
+        (DEPLOY, "update", "configmaps", "deploy-verifier", "deploy-verifier-code", None, False),
+        (DEPLOY, "update", "configmaps", "deploy-verifier", "deploy-verifier-settings", None, False),
+        (ACCESS, "update", "configmaps", "deploy-verifier", "deploy-verifier-progress", None, False),
         (ACCESS, "get", "applications.argoproj.io", "argocd", None, None, False),
         (ACCESS, "update", "leases.coordination.k8s.io", "deploy-verifier", "access-check", None, True),
         (ACCESS, "update", "leases.coordination.k8s.io", "deploy-verifier", "deploy-check", None, False),
-        (SQUAD_SA, "get", "secrets", "deploy-verifier", "github-app", None, False),
+        (SQUAD_SA, "get", "secrets", "deploy-verifier", "deploy-verifier-app", None, False),
+        (SQUAD_SA, "get", "secrets", "deploy-verifier", "access-verifier-app", None, False),
         (SQUAD_SA, "create", "pods", "deploy-verifier", None, None, False),
         (SQUAD_SA, "update", "configmaps", "deploy-verifier", "deploy-verifier-code", None, False),
     ]
@@ -361,16 +370,35 @@ def guard_checks(c):
         how = "policy" if marker in p.stderr else "API validation"
         result(ok, f"guard denies: {name}" + (f" (by {how})" if ok else ""),
                "was admitted" if p.returncode == 0 else p.stderr.strip()[-400:])
-    # Only the access runner is restricted: the same unusual Job from an administrator is admitted.
-    p = dry_run(c, deny["another name"], user=None)
+    # Only the access runner is restricted: the same unusual Job, without the reserved label, from an
+    # administrator is admitted.
+    unusual = copy.deepcopy(deny["another name"])
+    unusual["metadata"]["labels"] = {"app": "report"}
+    p = dry_run(c, unusual, user=None)
     result(p.returncode == 0, "guard ignores other users' Jobs", p.stderr.strip()[-300:])
-    # Deletes: only labelled access-test Jobs.
+    # The access-test label is reserved: nobody else may create a Job with it (not even an
+    # administrator or a CronJob), or add it later, so it always marks the runner's own Jobs.
+    reserved = "ValidatingAdmissionPolicy 'access-test-label-reserved'"
+    p = dry_run(c, job(), user=None)
+    result(p.returncode != 0 and reserved in p.stderr, "nobody else may create a Job with the access-test label",
+           p.stderr.strip()[-300:] or "was admitted")
+    p = dry_run(c, job(), user=SQUAD_SA)
+    result(p.returncode != 0, "a squad cannot create a Job with the access-test label", "was admitted")
+    # Deletes: only labelled access-test Jobs, which only the runner can have created.
     mine = job()
     mine["metadata"]["name"] = "access-test-service-aaaaaaaaaaaa"
     theirs = copy.deepcopy(mine)
     theirs["metadata"].update(name="nightly-report", labels={"app": "report"})
-    for m in (mine, theirs):
-        c.k("create", "-f", "-", stdin=json.dumps(m))
+    c.k("create", "-f", "-", stdin=json.dumps(mine), user=ACCESS)
+    c.k("create", "-f", "-", stdin=json.dumps(theirs))
+    p = c.k("-n", "mobile-dev", "label", "job", "nightly-report", f"{render.JOB_LABEL[0]}={render.JOB_LABEL[1]}",
+            "--dry-run=server", check=False)
+    result(p.returncode != 0 and reserved in p.stderr, "nobody may add the access-test label to another Job",
+           p.stderr.strip()[-300:] or "was admitted")
+    p = c.k("-n", "mobile-dev", "annotate", "job", mine["metadata"]["name"], "example.com/note=x",
+            "--dry-run=server", check=False)
+    result(p.returncode == 0, "the runner's own Jobs can still be updated (by controllers or admins)",
+           p.stderr.strip()[-300:])
     p = c.k("-n", "mobile-dev", "delete", "job", "nightly-report", "--dry-run=server", user=ACCESS, check=False)
     result(p.returncode != 0 and "access-verifier-job-deletes" in p.stderr, "guard denies deleting a squad's Job",
            p.stderr.strip()[-300:] or "was allowed")
@@ -411,7 +439,7 @@ def main():
                      "versions": [{"name": "v1alpha1", "served": True, "storage": True, "schema": {
                          "openAPIV3Schema": {"type": "object", "x-kubernetes-preserve-unknown-fields": True}}}]}}))
         c.k("wait", "--for=condition=Established", "crd/applications.argoproj.io", "--timeout=60s")
-        manifests = render.render("0" * 40, 1_800_000_000, reader=worktree)
+        manifests = render.render("0" * 40, 1_800_000_000, "111111", "222222", reader=worktree)
         p = c.k("apply", "--server-side", "--field-manager=bootstrap-deploy-verifier", "-f", "-",
                 stdin=json.dumps(manifests), check=False)
         result(p.returncode == 0, f"all {len(manifests['items'])} rendered objects are accepted", p.stderr[-1500:])
@@ -419,9 +447,11 @@ def main():
             return 1
         warnings = [ln for ln in p.stderr.splitlines() if "Warning" in ln]
         result(not warnings, "no API warnings for the rendered objects", "; ".join(warnings)[:500])
-        status = json.loads(c.k("get", "validatingadmissionpolicy", "access-verifier-jobs", "-o", "json").stdout)
-        problems = ((status.get("status") or {}).get("typeChecking") or {}).get("expressionWarnings") or []
-        result(not problems, "the guard's CEL type-checks without warnings", json.dumps(problems)[:800])
+        time.sleep(2)  # type checking runs in the background
+        for name in ("access-verifier-jobs", "access-verifier-job-deletes", "access-test-label-reserved"):
+            status = json.loads(c.k("get", "validatingadmissionpolicy", name, "-o", "json").stdout)
+            problems = ((status.get("status") or {}).get("typeChecking") or {}).get("expressionWarnings") or []
+            result(not problems, f"{name}: CEL type-checks without warnings", json.dumps(problems)[:800])
         # Test only: let the runner create Jobs outside the squads, to show the guard alone stops it.
         c.k("-n", "extra-test", "create", "rolebinding", "test-only", "--clusterrole=access-verifier-jobs",
             "--serviceaccount=deploy-verifier:access-verifier")

@@ -133,8 +133,9 @@ class TokenTest(unittest.TestCase):
         self.assertTrue(post[3].startswith("Bearer "))
 
     def test_refuses_another_apps_installation(self):
+        self.github.installation_app = "1"
         with self.assertRaisesRegex(github_app.GitHubError, "another App"):
-            self.token(app_id="1")
+            self.token()
 
     def test_refuses_missing_or_extra_permissions(self):
         for granted in ({"checks": "read", "contents": "read"}, {"contents": "read"},
@@ -165,9 +166,13 @@ class TokenTest(unittest.TestCase):
             self.token()
 
     def test_not_installed(self):
-        self.github.installed = {fakes.GITOPS}
+        # The deploy verifier's App is installed on golden-path-gitops only.
+        self.github.installs[fakes.APP_ID] = {fakes.GITOPS}
         with self.assertRaisesRegex(github_app.GitHubError, "404"):
             self.token(repository=fakes.PLATFORM, permissions={"contents": "read"})
+        # An App that is not installed anywhere gets nothing.
+        with self.assertRaisesRegex(github_app.GitHubError, "404"):
+            self.token(app_id="1")
 
     def test_http_errors_carry_no_credentials(self):
         client = github_app.Client("ghs_secretvalue", api=self.github.url)

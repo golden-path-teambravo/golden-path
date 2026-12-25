@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """Renders the deploy-verifier manifests (TEAMBRAVO-116, 117) as one JSON List.
 
-  python3 scripts/deploy-verifier/render.py --commit <golden-path commit> --installed-at <epoch seconds>
+  python3 scripts/deploy-verifier/render.py --commit <golden-path commit> --installed-at <epoch seconds> \
+      --deploy-app-id <linkly-deploy-verifier ID> --access-app-id <linkly-access-verifier ID>
 
 Used by scripts/bootstrap-deploy-verifier.sh; see
 kubernetes/platform/deploy-verifier/README.md. The code the runner executes is
 read from Git at --commit (never from the working tree) and shipped in a
 ConfigMap, so what runs in the cluster is exactly a reviewed commit.
 
-The output has no Secret: the bootstrap creates the GitHub App Secret
-separately from a key file outside every repository.
+The output has no Secret: the bootstrap creates one Secret per GitHub App
+(deploy-verifier-app, access-verifier-app) from key files outside every
+repository, and each CronJob mounts only its own. It has no progress ConfigMap
+either: the bootstrap creates that once, so a new install never resets it.
 """
 
 import argparse
@@ -47,10 +50,11 @@ CODE = [
 ]
 
 CRONJOBS = {
-    # name: (mode, ServiceAccount, schedule, activeDeadlineSeconds)
-    "deploy-check": ("deploy", DEPLOY_SA, "*/2 * * * *", 240),
-    "access-check": ("access", ACCESS_SA, "*/5 * * * *", 840),
+    # name: (mode, ServiceAccount, schedule, activeDeadlineSeconds, Secret with that runner's App key)
+    "deploy-check": ("deploy", DEPLOY_SA, "*/2 * * * *", 240, "deploy-verifier-app"),
+    "access-check": ("access", ACCESS_SA, "*/5 * * * *", 840, "access-verifier-app"),
 }
+PROGRESS = "deploy-verifier-progress"
 
 
 def meta(name, namespace=None, labels=None):
@@ -103,6 +107,9 @@ def rbac():
         ("deploy-verifier-traefik", "traefik", DEPLOY_SA,
          [{"apiGroups": [""], "resources": ["services"], "resourceNames": ["traefik"], "verbs": ["get"]}]),
     ]
+    # The deploy runner records how far every release has a result (created by the bootstrap).
+    namespaced.append(("deploy-verifier-progress", NAMESPACE, DEPLOY_SA, [
+        {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": [PROGRESS], "verbs": ["get", "update"]}]))
     for lease_name, sa in (("deploy-check", DEPLOY_SA), ("access-check", ACCESS_SA)):
         namespaced.append((f"{sa}-lease", NAMESPACE, sa, [
             # create cannot be limited by name; get and update only touch this runner's Lease.
@@ -292,8 +299,28 @@ def guard(probe):
                 "message": "access-verifier may only delete its own access-test Jobs"}],
         },
     }
+    # Only the access runner may create a Job with the access-test label, and nobody
+    # may add it later, so the label (which the runner's deletes and stale-Job
+    # clean-up rely on) always means "created by the access runner".
+    label = f"{cel(JOB_LABEL[0])} in {{0}}.metadata.labels && {{0}}.metadata.labels[{cel(JOB_LABEL[0])}] == {cel(JOB_LABEL[1])}"
+    has_label = "(has({0}.metadata.labels) && " + label + ")"
+    reserved = {
+        "apiVersion": "admissionregistration.k8s.io/v1", "kind": "ValidatingAdmissionPolicy",
+        "metadata": meta("access-test-label-reserved"),
+        "spec": {
+            "failurePolicy": "Fail",
+            "matchConstraints": {"resourceRules": [{"apiGroups": ["batch"], "apiVersions": ["v1"],
+                                                    "operations": ["CREATE", "UPDATE"], "resources": ["jobs"]}]},
+            "matchConditions": [{"name": "not-access-verifier",
+                                 "expression": f"request.userInfo.username != {cel(user)}"}],
+            "validations": [{
+                "expression": f"!{has_label.format('object')} || "
+                              f"(request.operation == 'UPDATE' && {has_label.format('oldObject')})",
+                "message": f"the label {JOB_LABEL[0]}={JOB_LABEL[1]} is reserved for the access verifier's Jobs"}],
+        },
+    }
     out = []
-    for policy in (create, delete):
+    for policy in (create, delete, reserved):
         out.append(policy)
         out.append({"apiVersion": "admissionregistration.k8s.io/v1", "kind": "ValidatingAdmissionPolicyBinding",
                     "metadata": meta(policy["metadata"]["name"]),
@@ -302,7 +329,7 @@ def guard(probe):
 
 
 # --- workloads ----------------------------------------------------------------------
-def cronjob(name, mode, sa, schedule, deadline):
+def cronjob(name, mode, sa, schedule, deadline, secret):
     code_items = [{"key": config_key(p), "path": p, **({"mode": 0o555} if p.endswith((".py", ".sh")) else {})}
                   for p in CODE]
     restricted = {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
@@ -357,9 +384,9 @@ def cronjob(name, mode, sa, schedule, deadline):
                             {"name": "code", "configMap": {"name": "deploy-verifier-code", "items": code_items}},
                             {"name": "tools", "emptyDir": {"sizeLimit": "256Mi"}},
                             {"name": "work", "emptyDir": {"sizeLimit": "1Gi"}},
-                            {"name": "github-app", "secret": {"secretName": "github-app", "defaultMode": 0o440,
-                                                              "items": [{"key": "app-id", "path": "app-id"},
-                                                                        {"key": "private-key.pem",
+                            # This runner's own App key only.
+                            {"name": "github-app", "secret": {"secretName": secret, "defaultMode": 0o440,
+                                                              "items": [{"key": "private-key.pem",
                                                                          "path": "private-key.pem"}]}},
                         ],
                     },
@@ -369,10 +396,15 @@ def cronjob(name, mode, sa, schedule, deadline):
     }
 
 
-def render(commit, installed_at, reader=read_at):
+def render(commit, installed_at, deploy_app_id, access_app_id, reader=read_at):
     """The manifests; reader(commit, path) gives each code file (tests read the working tree)."""
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise SystemExit("error: --commit must be a full commit id")
+    for value in (deploy_app_id, access_app_id):
+        if not re.fullmatch(r"[1-9][0-9]*", str(value)):
+            raise SystemExit("error: the App IDs must be numbers")
+    if str(deploy_app_id) == str(access_app_id):
+        raise SystemExit("error: the deploy and access verifiers must be separate GitHub Apps")
     files = {p: reader(commit, p) for p in CODE}
     items = [
         {"apiVersion": "v1", "kind": "Namespace", "metadata": meta(NAMESPACE, labels={
@@ -386,11 +418,13 @@ def render(commit, installed_at, reader=read_at):
     items += guard(files["scripts/access-test/probe.sh"])
     items.append({"apiVersion": "v1", "kind": "ConfigMap", "metadata": meta("deploy-verifier-settings", NAMESPACE),
                   "data": {"INSTALLED_AT": str(int(installed_at)), "GOLDEN_PATH_COMMIT": commit,
-                           "GITOPS_REPO": GITOPS_REPO, "PLATFORM_REPO": PLATFORM_REPO}})
+                           "GITOPS_REPO": GITOPS_REPO, "PLATFORM_REPO": PLATFORM_REPO,
+                           "DEPLOY_VERIFIER_APP_ID": str(deploy_app_id),
+                           "ACCESS_VERIFIER_APP_ID": str(access_app_id)}})
     items.append({"apiVersion": "v1", "kind": "ConfigMap", "metadata": meta("deploy-verifier-code", NAMESPACE),
                   "data": {config_key(p): text for p, text in files.items()}})
-    for name, (mode, sa, schedule, deadline) in CRONJOBS.items():
-        items.append(cronjob(name, mode, sa, schedule, deadline))
+    for name, (mode, sa, schedule, deadline, secret) in CRONJOBS.items():
+        items.append(cronjob(name, mode, sa, schedule, deadline, secret))
     return {"apiVersion": "v1", "kind": "List", "items": items}
 
 
@@ -398,12 +432,14 @@ def main(argv):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--commit", required=True)
     ap.add_argument("--installed-at", required=True, type=int)
+    ap.add_argument("--deploy-app-id", required=True)
+    ap.add_argument("--access-app-id", required=True)
     args = ap.parse_args(argv[1:])
     # The guard's probe text must be the committed one, or every access Job would be refused.
     with open(vsa.PROBE, encoding="utf-8") as fh:
         if fh.read() != read_at(args.commit, "scripts/access-test/probe.sh"):
             raise SystemExit("error: scripts/access-test/probe.sh differs from the commit")
-    json.dump(render(args.commit, args.installed_at), sys.stdout, indent=1)
+    json.dump(render(args.commit, args.installed_at, args.deploy_app_id, args.access_app_id), sys.stdout, indent=1)
     sys.stdout.write("\n")
     return 0
 

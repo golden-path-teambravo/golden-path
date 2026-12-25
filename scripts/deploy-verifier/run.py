@@ -16,9 +16,13 @@ kubernetes/platform/deploy-verifier/README.md for the design and operation.
                   scripts/verify_service_access.py once and reports the check
                   run access-check/<team>/<service>/<env> on that commit.
 
-The results are GitHub check runs from the dedicated verifier App, so only this
-runner (code holding the App key) can create them. This is the contract that the promotion gate and the
-request-issue reporting (separate changes) rely on:
+The results are GitHub check runs. Each runner has its own GitHub App and
+mounts only that App's key: deploy-check runs come from linkly-deploy-verifier
+(DEPLOY_VERIFIER_APP_ID), access-check runs from linkly-access-verifier
+(ACCESS_VERIFIER_APP_ID). Consumers trust a run only from the App that is
+meant to create it, so neither runner can make the other's results. This is the
+contract that the promotion gate and the request-issue reporting (separate
+changes) rely on:
 
   name         deploy-check/<team>/<service>/<env>, access-check/...
   head_sha     the release commit R (the latest commit to that values file)
@@ -26,10 +30,14 @@ request-issue reporting (separate changes) rely on:
                access-check/<team>/<service>/<env>/<R>
   conclusion   success only if the tool passed for R within the deadline
 
-Every release gets a pass or fail: each run lists the latest release of every
-values file plus every release of the last COVERAGE_WINDOW (never before
-COVERAGE_SINCE), also those committed while the verifier was not running, and
-gives each one exactly one check run. A release that was replaced before it
+Every release gets a pass or fail: every commit on GitOps main since
+COVERAGE_SINCE that changes a values file, also those made while the verifier
+was not running, gets exactly one check run per values file it changes. The
+ConfigMap deploy-verifier-progress records how far that is done, so a run only
+looks at newer releases, the latest release of every values file, and the few
+older ones still open; if it is lost (a new cluster), the next runs work
+through the backlog again from COVERAGE_SINCE, LOOKUP_BUDGET seconds at a time,
+latest releases first. A release that was replaced before it
 was verified fails ("superseded"): it was never shown to work. A Kubernetes
 Lease plus the CronJob's concurrencyPolicy Forbid keep runs from overlapping;
 a run never creates a second check run for a release, and a completed check
@@ -74,13 +82,14 @@ CANARY = "access-test"
 
 DEADLINE = 600         # seconds from the sync start for a passing result
 AWAIT_SYNC = 900       # seconds an automated application may take to start syncing a release
-RUN_BUDGET = 180       # seconds one deploy attempt may take (the CronJob allows 240)
+RUN_BUDGET = 180       # seconds from the run's start by which every attempt ends (the CronJob allows 240)
 MIN_ATTEMPT = 20       # an attempt with less time left is not started
 ACCESS_TIMEOUT = 200   # seconds each access Job may take
 ACCESS_STALE = 900     # an access check still in progress after this was interrupted: run it again
 ACCESS_START_BUDGET = 360  # no new access check starts this long after the run began (the CronJob allows 840)
-COVERAGE_WINDOW = 7 * 86400  # older releases that are not the latest are not looked at again
-COVERAGE_SINCE = 1798243200  # 2026-12-26T00:00:00Z: no release before this gets a check run
+COVERAGE_SINCE = 1798243200  # 2026-12-26T00:00:00Z: every release from then on gets a check run
+LOOKUP_BUDGET = 30     # seconds a run spends on older releases before it verifies the latest ones
+PROGRESS = "deploy-verifier-progress"  # ConfigMap: how far every release has a result
 LEASE_SECONDS = {"deploy": 300, "access": 900}
 OUTPUT_LIMIT = 60000   # GitHub allows 65535 characters per output field
 
@@ -111,19 +120,25 @@ class Config:
             raise Error("INSTALLED_AT must be the installation time in seconds since the epoch") from None
         if not self.pod:
             raise Error("POD_NAME is not set")
+        # Both IDs are public settings: each runner needs its own, and the access
+        # runner needs the deploy App's to tell real deploy-check results apart.
+        self.app_ids = {}
+        for mode, var in (("deploy", "DEPLOY_VERIFIER_APP_ID"), ("access", "ACCESS_VERIFIER_APP_ID")):
+            value = env.get(var, "")
+            if not value.isdigit():
+                raise Error(f"{var} must be the GitHub App ID")
+            self.app_ids[mode] = value
+        if self.app_ids["deploy"] == self.app_ids["access"]:
+            raise Error("the deploy and access runners must use separate GitHub Apps")
 
-    def app(self):
-        """(App ID, private key) from the mounted Secret."""
+    def app(self, mode):
+        """(App ID, private key) for this runner: its own ID and the one key its pod mounts."""
         try:
-            with open(os.path.join(self.secret_dir, "app-id"), encoding="utf-8") as fh:
-                app_id = fh.read().strip()
             with open(os.path.join(self.secret_dir, "private-key.pem"), encoding="utf-8") as fh:
                 key = github_app.load_private_key(fh.read())
         except (OSError, ValueError) as e:
-            raise Error(f"cannot read the GitHub App credentials: {type(e).__name__}") from None
-        if not app_id.isdigit():
-            raise Error("the GitHub App ID is not a number")
-        return app_id, key
+            raise Error(f"cannot read the GitHub App key: {type(e).__name__}") from None
+        return self.app_ids[mode], key
 
 
 def now():
@@ -209,26 +224,103 @@ def clone(cfg, token, repository, dest):
     return dest
 
 
-def coverage_start(t):
-    """Releases committed from this time on are reported (besides each file's latest)."""
-    return max(COVERAGE_SINCE, t - COVERAGE_WINDOW)
+def values_key(path):
+    m = VALUES_RE.match(path)
+    return (m.group(1), m.group(2), m.group(4)) if m else None
 
 
-def releases(repo, since):
-    """{(team, service, env): [(sha, commit time), ...] newest first}: the releases to report."""
+def latest_releases(repo):
+    """{(team, service, env): (sha, commit time)}: the latest release of every values file on main."""
     out = {}
-    paths = git("ls-tree", "-r", "--name-only", "main", "--", "services", cwd=repo).stdout.split()
-    for path in paths:
-        m = VALUES_RE.match(path)
-        if not m:
+    for path in git("ls-tree", "-r", "--name-only", "main", "--", "services", cwd=repo).stdout.split():
+        key = values_key(path)
+        if not key:
             continue
-        log_lines = git("log", "--first-parent", "--format=%H %ct", "main", "--", path, cwd=repo).stdout.split("\n")
-        commits = [(sha, int(ts)) for sha, ts in (ln.split() for ln in log_lines if ln.strip())]
-        if not commits:
-            continue
-        # The latest release, plus every release in the coverage window.
-        out[(m.group(1), m.group(2), m.group(4))] = [c for i, c in enumerate(commits) if i == 0 or c[1] >= since]
+        line = git("log", "--first-parent", "-1", "--format=%H %ct", "main", "--", path, cwd=repo).stdout.split()
+        if len(line) == 2:
+            out[key] = (line[0], int(line[1]))
     return out
+
+
+def releases_after(repo, watermark, since):
+    """[(sha, commit time, [keys])], oldest first: the first-parent commits on main that
+    change values files, after watermark (or, without one, committed at or after since)."""
+    out = git("log", "--first-parent", "--reverse", "--format=@%H %ct", "--name-status", "--no-renames",
+              f"{watermark}..main" if watermark else "main", "--", "services", cwd=repo).stdout
+    commits = []
+    for line in out.splitlines():
+        if line.startswith("@"):
+            sha, ts = line[1:].split()
+            commits.append((sha, int(ts), []))
+        elif line.strip() and commits:
+            status, _, path = line.partition("\t")
+            key = values_key(path.strip())
+            # Removing a values file is not a release.
+            if key and status != "D" and key not in commits[-1][2]:
+                commits[-1][2].append(key)
+    return [c for c in commits if c[2] and (watermark or c[1] >= since)]
+
+
+def read_progress(cfg, contains, head):
+    """(ConfigMap or None, watermark or None, [(sha, key, commit time)] still open at or before it)."""
+    p = kubectl(cfg, "-n", "deploy-verifier", "get", "configmap", PROGRESS, "-o", "json", check=False)
+    if p.returncode:
+        if "NotFound" not in p.stderr:
+            raise Error(f"cannot read ConfigMap {PROGRESS}: {p.stderr.strip()[-200:]}")
+        log(f"ConfigMap {PROGRESS} is missing (run the bootstrap): every release since COVERAGE_SINCE is looked at")
+        return None, None, []
+    obj = json.loads(p.stdout)
+    try:
+        state = json.loads((obj.get("data") or {}).get("state") or "{}")
+    except ValueError:
+        state = {}
+    if not isinstance(state, dict) or state.get("repository") != cfg.gitops_repo:
+        return obj, None, []
+    watermark = state.get("watermark")
+    if not (SHA_RE.match(str(watermark)) and contains(watermark, head)):
+        watermark = None  # none yet, or not on main any more: start again from COVERAGE_SINCE
+    pending = []
+    for entry in state.get("pending") or []:
+        if isinstance(entry, list) and len(entry) == 5 and SHA_RE.match(str(entry[0])) and \
+                contains(entry[0], head) and values_key(f"services/{entry[1]}/{entry[2]}/values-{entry[3]}.yaml") \
+                and isinstance(entry[4], int):
+            pending.append((entry[0], (entry[1], entry[2], entry[3]), entry[4]))
+    return obj, watermark, pending
+
+
+def write_progress(cfg, obj, watermark, pending):
+    if obj is None:
+        return  # created only by the bootstrap; the runner may not create ConfigMaps
+    obj["data"] = {"state": json.dumps({"repository": cfg.gitops_repo, "watermark": watermark,
+                                        "pending": [[sha, *key, ts] for sha, key, ts in pending]}, sort_keys=True)}
+    # replace sends the resourceVersion read at the start: a concurrent change makes it fail.
+    p = kubectl(cfg, "replace", "-f", "-", stdin=json.dumps(obj), check=False)
+    if p.returncode:
+        log(f"could not record progress in {PROGRESS}; the next run looks at these releases again")
+
+
+def advance(watermark, pending, backlog, looked, completed):
+    """The new watermark and open list.
+
+    The watermark moves past every backlog commit whose releases were all looked at
+    in this run. Every release looked at and still open (a latest release waiting for
+    its sync, or a conflict), unless the backlog will bring it back, stays on the open
+    list until it is completed, so no release is passed over without a result.
+    looked: {(key, sha): commit time}.
+    """
+    n = 0
+    while n < len(backlog) and all((key, backlog[n][0]) in looked for key in backlog[n][2]):
+        n += 1
+    if n:
+        watermark = backlog[n - 1][0]
+    ahead = {sha for sha, ts, keys in backlog[n:]}
+    still_open, kept = [], set()
+    for sha, key, ts in pending + [(sha, key, ts) for (key, sha), ts in looked.items()]:
+        if (key, sha) in completed or (key, sha) in kept or sha in ahead:
+            continue
+        kept.add((key, sha))
+        still_open.append((sha, key, ts))
+    return watermark, still_open
 
 
 def contains_fn(repo):
@@ -294,7 +386,7 @@ def sync_start(app, sha, contains):
     return min(times) if times else None
 
 
-def plan_release(release, latest, runs, app, t, installed_at, contains, env="dev"):
+def plan_release(release, latest, runs, app, t, installed_at, contains, env="dev", budget=RUN_BUDGET):
     """What to do for one release now: a dict with action and the facts behind it.
 
     actions: done (already final), conflict (more than one check run), supersede,
@@ -307,7 +399,8 @@ def plan_release(release, latest, runs, app, t, installed_at, contains, env="dev
     if run and run.get("status") == "completed":
         return {"action": "done"}
     if sha != latest:
-        return {"action": "supersede", "reason": f"superseded by {latest} before it was verified"}
+        return {"action": "supersede", "reason": f"superseded by {latest} before it was verified" if latest
+                else "the values file was removed before this release was verified"}
     # Prod is synced by hand: until its Application exists, it is waiting for a person, not late.
     if app is None:
         automated = env != "prod"
@@ -336,9 +429,9 @@ def plan_release(release, latest, runs, app, t, installed_at, contains, env="dev
     if left <= 0:
         return {"action": "timeout", "clock": clock, "deadline": deadline,
                 "reason": f"no passing verification within {DEADLINE}s of the sync start {iso(clock)}"}
-    if left < MIN_ATTEMPT:
+    if min(left, budget) < MIN_ATTEMPT:
         return {"action": "wait", "clock": clock, "deadline": deadline}
-    return {"action": "verify", "clock": clock, "deadline": deadline, "timeout": int(min(left, RUN_BUDGET))}
+    return {"action": "verify", "clock": clock, "deadline": deadline, "timeout": int(min(left, budget))}
 
 
 def classify(rc, report, sha, deadline, t):
@@ -380,48 +473,70 @@ def deploy_summary(team, service, env, sha, cfg, plan, report=None, note=""):
 
 
 def run_deploy(cfg):
-    app_id, key = cfg.app()
+    started = now()
+    app_id, key = cfg.app("deploy")
     token = github_app.installation_token(app_id, key, cfg.gitops_repo, GITOPS_PERMISSIONS, api=cfg.api)
     gh = github_app.Client(token, api=cfg.api)
     base = clone(cfg, token, cfg.gitops_repo, os.path.join(cfg.work_dir, "gitops"))
     contains = contains_fn(base)
     apps = {a["metadata"]["name"]: a for a in json.loads(
         kubectl(cfg, "-n", "argocd", "get", "applications.argoproj.io", "-o", "json").stdout).get("items", [])}
-    todo, problems = [], 0
-    for (team, service, env), commits in sorted(releases(base, coverage_start(now())).items()):
+    head = git("rev-parse", "main", cwd=base).stdout.strip()
+    latest = latest_releases(base)
+    progress, watermark, pending = read_progress(cfg, contains, head)
+    backlog = releases_after(base, watermark, COVERAGE_SINCE)
+    # Latest releases first (promotion and deadlines depend on them), then the open
+    # ones, then older releases oldest first, as long as LOOKUP_BUDGET allows.
+    work, seen = [], set()
+    for key, (sha, ts) in sorted(latest.items()):
+        work.append((key, (sha, ts), True))
+        seen.add((key, sha))
+    for sha, key, ts in pending + [(sha, key, ts) for sha, ts, keys in backlog for key in keys]:
+        if (key, sha) not in seen:
+            work.append((key, (sha, ts), False))
+            seen.add((key, sha))
+    todo, problems, looked, completed = [], 0, {}, set()
+    for (team, service, env), release, is_latest in work:
+        if not is_latest and now() - started > LOOKUP_BUDGET:
+            log("older releases left for the next run (time budget used)")
+            break
+        key, sha = (team, service, env), release[0]
         name = f"deploy-check/{team}/{service}/{env}"
-        latest = commits[0][0]
-        for release in reversed(commits):  # oldest first
-            sha = release[0]
-            runs = our_runs(gh, cfg, app_id, sha, name)
-            plan = plan_release(release, latest, runs, apps.get(f"{team}-{service}-{env}"), now(),
-                                cfg.installed_at, contains, env)
-            existing = runs[0] if runs else None
-            ext = f"{name}/{sha}"
-            action = plan["action"]
-            if action == "done":
-                continue
-            log(f"{name} {sha[:12]}: {action}{': ' + plan['reason'] if plan.get('reason') else ''}")
-            if action == "conflict":
-                problems += 1  # promotion refuses; never resolved automatically
-            elif action == "supersede":
-                put_run(gh, cfg, existing, name, sha, ext, "completed",
-                        f"Not verified: superseded by {latest[:12]} before it was verified",
-                        deploy_summary(team, service, env, sha, cfg, plan, note=plan["reason"]), conclusion="failure")
-            elif action == "queue":
-                if not existing or existing.get("status") != "queued":
-                    put_run(gh, cfg, existing, name, sha, ext, "queued", "Waiting for Argo CD",
-                            deploy_summary(team, service, env, sha, cfg, plan, note=plan["reason"]))
-            elif action == "timeout":
-                last = ((existing or {}).get("output") or {}).get("text") or ""
-                put_run(gh, cfg, existing, name, sha, ext, "completed", f"Failed: {plan['reason']}"[:255],
-                        deploy_summary(team, service, env, sha, cfg, plan, note=plan["reason"]),
-                        text=last, conclusion="failure")
-            elif action == "verify":
-                if not existing or existing.get("status") != "in_progress":
-                    existing = put_run(gh, cfg, existing, name, sha, ext, "in_progress", "Verifying",
-                                       deploy_summary(team, service, env, sha, cfg, plan), started_at=plan["clock"])
-                todo.append((team, service, env, sha, plan, existing))
+        runs = our_runs(gh, cfg, app_id, sha, name)
+        looked[(key, sha)] = release[1]
+        # A values file removed since then has no latest release: this one was never verified.
+        newest = latest.get(key, (None,))[0]
+        plan = plan_release(release, newest, runs, apps.get(f"{team}-{service}-{env}"), now(),
+                            cfg.installed_at, contains, env, budget=RUN_BUDGET - (now() - started))
+        existing = runs[0] if runs else None
+        ext = f"{name}/{sha}"
+        action = plan["action"]
+        if action in ("done", "supersede", "timeout"):
+            completed.add((key, sha))
+        if action == "done":
+            continue
+        log(f"{name} {sha[:12]}: {action}{': ' + plan['reason'] if plan.get('reason') else ''}")
+        if action == "conflict":
+            problems += 1  # promotion refuses; never resolved automatically
+        elif action == "supersede":
+            put_run(gh, cfg, existing, name, sha, ext, "completed",
+                    f"Not verified: superseded by {newest[:12]} before it was verified" if newest else
+                    "Not verified: the values file was removed before it was verified",
+                    deploy_summary(team, service, env, sha, cfg, plan, note=plan["reason"]), conclusion="failure")
+        elif action == "queue":
+            if not existing or existing.get("status") != "queued":
+                put_run(gh, cfg, existing, name, sha, ext, "queued", "Waiting for Argo CD",
+                        deploy_summary(team, service, env, sha, cfg, plan, note=plan["reason"]))
+        elif action == "timeout":
+            last = ((existing or {}).get("output") or {}).get("text") or ""
+            put_run(gh, cfg, existing, name, sha, ext, "completed", f"Failed: {plan['reason']}"[:255],
+                    deploy_summary(team, service, env, sha, cfg, plan, note=plan["reason"]),
+                    text=last, conclusion="failure")
+        elif action == "verify":
+            if not existing or existing.get("status") != "in_progress":
+                existing = put_run(gh, cfg, existing, name, sha, ext, "in_progress", "Verifying",
+                                   deploy_summary(team, service, env, sha, cfg, plan), started_at=plan["clock"])
+            todo.append((team, service, env, sha, plan, existing))
     # Attempts run in parallel, each in its own clone of the same snapshot of main.
     procs = []
     for i, (team, service, env, sha, plan, existing) in enumerate(todo):
@@ -452,6 +567,8 @@ def run_deploy(cfg):
         log(f"{name} {sha[:12]}: {conclusion or 'not yet'} ({title[:120]})")
         text = json.dumps(report, indent=2) if report else ""
         summary = deploy_summary(team, service, env, sha, cfg, plan, report)
+        if conclusion:
+            completed.add(((team, service, env), sha))
         if conclusion == "success":
             put_run(gh, cfg, existing, name, sha, f"{name}/{sha}/{report['expected_digest']}", "completed",
                     title, summary, text=text, conclusion="success")
@@ -460,6 +577,7 @@ def run_deploy(cfg):
                     conclusion="failure")
         else:
             put_run(gh, cfg, existing, name, sha, f"{name}/{sha}", "in_progress", title, summary, text=text)
+    write_progress(cfg, progress, *advance(watermark, pending, backlog, looked, completed))
     return 1 if problems else 0
 
 
@@ -518,7 +636,7 @@ def plan_access(deploy_runs, access_runs, t):
 
 
 def run_access(cfg):
-    app_id, key = cfg.app()
+    app_id, key = cfg.app("access")
     gitops_token = github_app.installation_token(app_id, key, cfg.gitops_repo, GITOPS_PERMISSIONS, api=cfg.api)
     platform_token = github_app.installation_token(app_id, key, cfg.platform_repo, PLATFORM_PERMISSIONS, api=cfg.api)
     gh = github_app.Client(gitops_token, api=cfg.api)
@@ -542,7 +660,9 @@ def run_access(cfg):
                 continue  # not deployed yet
             name = f"access-check/{team}/{service}/{env}"
             access_runs = our_runs(gh, cfg, app_id, head, name)
-            action, reason = plan_access(our_runs(gh, cfg, app_id, head, f"deploy-check/{team}/{service}/{env}"),
+            # deploy-check results count only from the deploy verifier's own App.
+            deploy_runs = our_runs(gh, cfg, cfg.app_ids["deploy"], head, f"deploy-check/{team}/{service}/{env}")
+            action, reason = plan_access(deploy_runs,
                                          access_runs, now())
             if action != "run":
                 if action == "conflict":
