@@ -85,8 +85,9 @@ cleanup() {
     aws s3api delete-object --bucket "$BUCKET" --key "${PREFIX}probe" >/dev/null 2>&1 || true
   fi
   # Remove every version and delete marker this run left. Needs
-  # s3:ListBucketVersions and s3:DeleteObjectVersion on the test prefix;
-  # without them the bucket lifecycle rule expires the leftovers.
+  # s3:ListBucketVersions and s3:DeleteObjectVersion on the test prefix
+  # (TEAMBRAVO-117). The bucket lifecycle rule is only a backstop, so a
+  # leftover fails the check.
   if versions=$(aws s3api list-object-versions --bucket "$BUCKET" --prefix "$PREFIX" \
       --query '[Versions,DeleteMarkers][][].[Key,VersionId]' --output text 2>/dev/null); then
     if echo "$versions" | while read -r key version; do
@@ -96,13 +97,17 @@ cleanup() {
     done; then
       result s3-cleanup pass "all versions and delete markers under the test prefix removed"
     else
-      result s3-cleanup note "some versions under the test prefix could not be removed; the bucket lifecycle rule expires them"
+      result s3-cleanup fail "some versions under the test prefix could not be removed; the bucket lifecycle rule expires them after 1 day"
     fi
   else
-    result s3-cleanup note "this role cannot list versions; the noncurrent version and delete marker under the test prefix are left to the bucket lifecycle rule"
+    result s3-cleanup fail "cannot list versions under the test prefix (s3:ListBucketVersions); the bucket lifecycle rule expires the leftovers after 1 day"
   fi
 }
+# Clean up on every exit, also when the Job is stopped (SIGTERM at its
+# deadline or when it is deleted) or interrupted.
 trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
 empty="/tmp/empty.$$"
 : >"$empty"
 if [ -n "${BUCKET:-}" ]; then
