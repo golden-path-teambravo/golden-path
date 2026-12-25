@@ -246,6 +246,7 @@ jobs:
           permission-workflows: write
           permission-administration: write
           permission-actions: read
+          permission-environments: write
           # TEAMBRAVO-113: read the first CI check and give the squad team access.
           permission-checks: read
           permission-members: read
@@ -310,6 +311,15 @@ jobs:
 
           python3 -m scripts.provisioning.request_progress record \
             "$ISSUE" repository_created "https://github.com/$ORG/$SERVICE"
+
+      - name: Configure Image Sync Environment
+        id: image-sync-environment
+        env:
+          GH_TOKEN: ${{ steps.publish-token.outputs.token }}
+          SERVICE: ${{ steps.request.outputs.service }}
+          IMAGE_SYNC_APP_ID: ${{ vars.IMAGE_SYNC_APP_ID }}
+          IMAGE_SYNC_APP_PRIVATE_KEY: ${{ secrets.IMAGE_SYNC_APP_PRIVATE_KEY }}
+        run: python3 -m scripts.provisioning.image_sync_environment "$SERVICE" "$ISSUE"
 
       - name: Generate Service Code
         id: generate-source
@@ -536,7 +546,8 @@ jobs:
                  steps.create-repository.outcome == 'failure' ||
                  steps.publish-token.outcome == 'failure' ||
                  steps.repo.outcome == 'failure' ||
-                 steps.publish-environment.outcome == 'failure') && 'repository' ||
+                 steps.publish-environment.outcome == 'failure' ||
+                 steps.image-sync-environment.outcome == 'failure') && 'repository' ||
                 (steps.generate-source.outcome == 'failure' ||
                  steps.publish-source.outcome == 'failure') && 'source' ||
                 steps.owning-team.outcome == 'failure' && 'team' ||
