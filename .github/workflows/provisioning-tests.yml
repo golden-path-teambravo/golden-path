@@ -11,6 +11,7 @@ on:
       - "tests/gitops/test-freshness.sh"
       - ".github/workflows/sync-service-images.yml"
       - ".github/workflows/provisioning-tests.yml"
+      - ".github/workflows/record-verification.yml"
 
 permissions:
   contents: read
