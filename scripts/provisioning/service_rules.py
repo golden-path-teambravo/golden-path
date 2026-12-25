@@ -178,12 +178,23 @@ def verify_setup(repository, team_slug):
     sha = github_api(f"{repository_endpoint(repository)}/commits/main")["sha"]
     verify_codeowners(repository, team_slug, sha)
 
+    verify_squad_push_only(repository, team_slug)
+
+def verify_squad_push_only(repository, team_slug):
+    """Require the squad team to have exactly push (write) access.
+
+    maintain or admin is refused too: admin could change the protection this
+    setup just applied, and the agreed rule is push only.
+    """
+
     teams = github_api(f"{repository_endpoint(repository)}/teams")
-    if not any(
-        team["slug"] == team_slug and team["permission"] in {"push", "maintain", "admin"}
-        for team in teams
-    ):
-        raise ValueError("Team write access could not be verified.")
+    granted = [team for team in teams if team["slug"] == team_slug]
+
+    if len(granted) != 1 or granted[0].get("permission") != "push":
+        raise ValueError(
+            "Team write access could not be verified: "
+            f"{team_slug} must have push access, and nothing higher."
+        )
 
 def grant_team_access(repository, team_slug):
     """Give the owning squad team write (push) access, and nothing more.
@@ -211,14 +222,7 @@ def grant_team_access(repository, team_slug):
         data={"permission": "push"},
     )
 
-    teams = github_api(f"{repository_endpoint(repository)}/teams")
-    granted = [
-        team for team in teams
-        if team["slug"] == team_slug and team["permission"] in {"push", "maintain", "admin"}
-    ]
-
-    if len(granted) != 1:
-        raise ValueError("Team write access could not be verified.")
+    verify_squad_push_only(repository, team_slug)
 
 def wait_for_required_check(repository, sha, timeout=CHECK_TIMEOUT_SECONDS,
                             poll=CHECK_POLL_SECONDS, sleep=time.sleep,
@@ -267,13 +271,22 @@ def verify_governance(repository):
     checks = protection.get("required_status_checks") or {}
     reviews = protection.get("required_pull_request_reviews") or {}
 
+    # The required check must be bound to the GitHub Actions app that ran it,
+    # not to any app (app_id -1) or another app that could report the same name.
+    sha = github_api(f"{endpoint}/commits/main")["sha"]
+    actions_app_id = get_required_check_app_id(repository, sha)
+    bindings = [
+        check for check in checks.get("checks", [])
+        if check.get("context") == REQUIRED_CHECK
+    ]
+
     def enabled(name):
         return (protection.get(name) or {}).get("enabled")
 
     expectations = {
-        "required status check": REQUIRED_CHECK in [
-            check.get("context") for check in checks.get("checks", [])
-        ],
+        "required status check": (
+            len(bindings) == 1 and bindings[0].get("app_id") == actions_app_id
+        ),
         "branch up to date": checks.get("strict") is True,
         "administrator protection": enabled("enforce_admins") is True,
         "approvals": (reviews.get("required_approving_review_count") or 0) >= 1,

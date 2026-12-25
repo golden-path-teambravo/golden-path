@@ -11,17 +11,18 @@ import yaml
 from scripts.provisioning import service_rules as sr
 
 SHA = "a" * 40
+ACTIONS_APP_ID = 15368
 CHECKS = f"repos/golden-path-teambravo/orders/commits/{SHA}/check-runs"
 
 
 def check(status="completed", conclusion="success", slug="github-actions"):
     return {"name": sr.REQUIRED_CHECK, "status": status, "conclusion": conclusion,
-            "app": {"slug": slug, "id": 15368}}
+            "app": {"slug": slug, "id": ACTIONS_APP_ID}}
 
 
 def protection(**changes):
     policy = {
-        "required_status_checks": {"strict": True, "checks": [{"context": sr.REQUIRED_CHECK}]},
+        "required_status_checks": {"strict": True, "checks": [{"context": sr.REQUIRED_CHECK, "app_id": ACTIONS_APP_ID}]},
         "enforce_admins": {"enabled": True},
         "required_pull_request_reviews": {
             "required_approving_review_count": 1,
@@ -89,6 +90,15 @@ class GrantTeamAccess(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "could not be verified"):
                         sr.grant_team_access("orders", "links")
 
+    def test_a_role_higher_than_push_fails(self):
+        # j166a's #116 review: maintain or admin must not be recorded as success.
+        for role in ("maintain", "admin"):
+            with self.subTest(role=role):
+                api, _ = self.fake(teams=[{"slug": "links", "permission": role}])
+                with patch.object(sr, "github_api", side_effect=api):
+                    with self.assertRaisesRegex(ValueError, "nothing higher"):
+                        sr.grant_team_access("orders", "links")
+
 
 class WaitForRequiredCheck(unittest.TestCase):
     def run_wait(self, responses, timeout=60):
@@ -129,10 +139,22 @@ class WaitForRequiredCheck(unittest.TestCase):
 
 
 class VerifyGovernance(unittest.TestCase):
-    def verify(self, settings=None, branch=None):
+    def verify(self, settings=None, branch=None, check_runs=None):
         info = dict(sr.REPOSITORY_SETTINGS, default_branch="main")
         info.update(settings or {})
-        with patch.object(sr, "github_api", side_effect=[info, branch or protection()]):
+
+        def api(path, method="GET", data=None):
+            if path == "repos/golden-path-teambravo/orders":
+                return info
+            if path.endswith("/branches/main/protection"):
+                return branch or protection()
+            if path.endswith("/commits/main"):
+                return {"sha": SHA}
+            if "/check-runs" in path:
+                return {"check_runs": check_runs if check_runs is not None else [check()]}
+            raise AssertionError(path)
+
+        with patch.object(sr, "github_api", side_effect=api):
             sr.verify_governance("orders")
 
     def test_applied_policy_passes(self):
@@ -148,6 +170,13 @@ class VerifyGovernance(unittest.TestCase):
                 "required_approving_review_count": 0, "require_code_owner_reviews": True,
                 "dismiss_stale_reviews": True, "require_last_push_approval": True})),
             (None, protection(required_pull_request_reviews=None)),
+            # j166a's #116 review: the check must be bound to the GitHub Actions app.
+            (None, protection(required_status_checks={"strict": True, "checks": [
+                {"context": sr.REQUIRED_CHECK, "app_id": -1}]})),
+            (None, protection(required_status_checks={"strict": True, "checks": [
+                {"context": sr.REQUIRED_CHECK, "app_id": 99999}]})),
+            (None, protection(required_status_checks={"strict": True, "checks": [
+                {"context": sr.REQUIRED_CHECK}]})),
         )
         for settings, branch in cases:
             with self.subTest(settings=settings, branch=branch):
@@ -211,7 +240,12 @@ class ProtectBeforeAccess(unittest.TestCase):
             sr.verify_setup("orders", "links")
 
     def test_verification_fails_without_squad_access_or_with_codeowners_errors(self):
-        for errors, teams in (([{"message": "Unknown owner"}], None), ((), [])):
+        for errors, teams in (
+            ([{"message": "Unknown owner"}], None),
+            ((), []),
+            ((), [{"slug": "links", "permission": "admin"}]),
+            ((), [{"slug": "links", "permission": "maintain"}]),
+        ):
             with self.subTest(errors=errors, teams=teams):
                 api, _ = self.setup_api(codeowners_errors=errors, teams=teams)
                 with patch.object(sr, "github_api", side_effect=api):
