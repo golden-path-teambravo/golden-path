@@ -27,6 +27,7 @@ spec.loader.exec_module(gate)
 
 GITOPS = "golden-path-teambravo/golden-path-gitops"
 APP = "424242"
+ACCESS_APP = "434343"      # the access verifier App: never trusted by the gate
 NAME = "deploy-check/links/hello-web/dev"
 R, OLD = "c" * 40, "b" * 40
 DIGEST = "sha256:" + "a" * 64
@@ -94,7 +95,8 @@ class GateTest(unittest.TestCase):
         self.gh = FakeGitHub()
         self.addCleanup(self.gh.close)
 
-    def run_gate(self, evidence=None, digest=DIGEST, app=APP, token=TOKEN, service="hello-web"):
+    def run_gate(self, evidence=None, digest=DIGEST, app=APP, token=TOKEN, service="hello-web",
+                 access_app=ACCESS_APP):
         if evidence is None:
             evidence = f"https://github.com/{GITOPS}/runs/1"
         out = io.StringIO()
@@ -102,7 +104,8 @@ class GateTest(unittest.TestCase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), \
                 unittest.mock.patch.dict(os.environ, env, clear=True):
             rc = gate.main(["gate", "--team", "links", "--service", service, "--verified-digest", digest,
-                            "--evidence", evidence, "--app-id", app, "--api", self.gh.url])
+                            "--evidence", evidence, "--app-id", app, "--access-app-id", access_app,
+                            "--api", self.gh.url])
         self.output = out.getvalue()
         self.assertNotIn(TOKEN, self.output)
         return rc
@@ -142,6 +145,33 @@ class GateTest(unittest.TestCase):
         runs = self.gh.runs
         with unittest.mock.patch.object(gate, "get", side_effect=[[{"sha": R}], {"check_runs": runs}]):
             self.assert_refused("no check run from the deploy verifier")
+
+    def test_passing_run_from_the_access_app_cannot_authorise(self):
+        # Same name, release, digest and conclusion as a genuine pass, but created
+        # with the access verifier App's key.
+        self.gh.add(app=ACCESS_APP)
+        self.assert_refused("no check run from the deploy verifier")
+        runs = self.gh.runs
+        with unittest.mock.patch.object(gate, "get", side_effect=[[{"sha": R}], {"check_runs": runs}]):
+            self.assert_refused("no check run from the deploy verifier")
+
+    def test_access_app_run_is_ignored_beside_a_failed_deploy_run(self):
+        # A failed run from the deploy App stays failed when the access App adds a pass.
+        self.gh.add(conclusion="failure")
+        access = self.gh.add(app=ACCESS_APP)
+        runs = self.gh.runs
+        with unittest.mock.patch.object(gate, "get", side_effect=[[{"sha": R}], {"check_runs": runs}]):
+            self.assert_refused("concluded failure", evidence=access["html_url"])
+        self.assertNotIn("check runs exist", self.output)
+
+    def test_one_app_for_both_verifiers_is_refused(self):
+        self.gh.add()
+        self.assertEqual(self.run_gate(access_app=APP), 2)
+        self.assertIn("separate GitHub Apps", self.output)
+        self.assertEqual(self.run_gate(access_app=""), 2)
+        self.assertIn("ACCESS_VERIFIER_APP_ID", self.output)
+        self.assertEqual(self.run_gate(access_app="0x1"), 2)
+        self.assertEqual(self.gh.calls, [])
 
     def test_stale_release(self):
         # A newer dev release exists: a pass on the older one does not authorise promotion.
@@ -223,9 +253,11 @@ class WorkflowTest(unittest.TestCase):
     def test_gate_inputs(self):
         s = self.step("Require Passing Dev Deploy Check")
         self.assertEqual(s["env"], {"GH_TOKEN": "${{ steps.app-token.outputs.token }}",
-                                    "DEPLOY_VERIFIER_APP_ID": "${{ vars.DEPLOY_VERIFIER_APP_ID }}"})
+                                    "DEPLOY_VERIFIER_APP_ID": "${{ vars.DEPLOY_VERIFIER_APP_ID }}",
+                                    "ACCESS_VERIFIER_APP_ID": "${{ vars.ACCESS_VERIFIER_APP_ID }}"})
         for arg in ('--team "$TEAM"', '--service "$SERVICE_NAME"', '--verified-digest "$VERIFIED_DIGEST"',
                     '--evidence "$VERIFICATION_EVIDENCE"', '--app-id "$DEPLOY_VERIFIER_APP_ID"',
+                    '--access-app-id "$ACCESS_VERIFIER_APP_ID"',
                     "platform/scripts/promotion/require_deploy_check.py"):
             self.assertIn(arg, s["run"])
         # Inputs reach the script through the environment, never interpolated into the shell.

@@ -90,6 +90,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           DEPLOY_VERIFIER_APP_ID: ${{ vars.DEPLOY_VERIFIER_APP_ID }}
+          ACCESS_VERIFIER_APP_ID: ${{ vars.ACCESS_VERIFIER_APP_ID }}
         run: |
           python3 -B platform/scripts/promotion/require_deploy_check.py \
             --gitops-repo "$GITOPS_REPO" \
@@ -97,7 +98,8 @@ jobs:
             --service "$SERVICE_NAME" \
             --verified-digest "$VERIFIED_DIGEST" \
             --evidence "$VERIFICATION_EVIDENCE" \
-            --app-id "$DEPLOY_VERIFIER_APP_ID"
+            --app-id "$DEPLOY_VERIFIER_APP_ID" \
+            --access-app-id "$ACCESS_VERIFIER_APP_ID"
 
       - name: Install Dependencies
         working-directory: gitops

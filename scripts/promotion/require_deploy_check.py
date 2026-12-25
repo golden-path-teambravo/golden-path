@@ -3,7 +3,8 @@
 
   GH_TOKEN=<token with checks:read on golden-path-gitops> \
   python3 scripts/promotion/require_deploy_check.py --team links --service hello-web \
-      --verified-digest sha256:... --evidence <check run URL> --app-id <deploy verifier App ID>
+      --verified-digest sha256:... --evidence <check run URL> --app-id <deploy verifier App ID> \
+      --access-app-id <access verifier App ID>
 
 Used by .github/workflows/promote-image.yml before the prod values change is
 proposed. The deploy verifier (kubernetes/platform/deploy-verifier/README.md)
@@ -14,7 +15,10 @@ release commit. Promotion is allowed only when all of these hold:
     services/<team>/<service>/values-dev.yaml (an older release cannot be
     promoted while a newer one is deployed or still unverified)
   - exactly one check run named deploy-check/<team>/<service>/dev exists on R
-    from the verifier App (--app-id); runs from any other App are ignored
+    from the deploy verifier App (--app-id); runs from any other App are
+    ignored, including the access verifier App (--access-app-id), whose key
+    is held by a different runner. The two IDs must differ: a passing run from
+    the access App, or from a workflow, can never authorise promotion
   - it is completed with conclusion success (not pending, failed, neutral,
     cancelled or timed out)
   - its external_id is deploy-check/<team>/<service>/dev/<R>/<verified digest>:
@@ -99,6 +103,8 @@ def main(argv):
     ap.add_argument("--verified-digest", required=True)
     ap.add_argument("--evidence", required=True)
     ap.add_argument("--app-id", required=True, help="the deploy verifier GitHub App's ID")
+    ap.add_argument("--access-app-id", required=True,
+                    help="the access verifier GitHub App's ID; never trusted, only checked to differ")
     ap.add_argument("--gitops-repo", default="golden-path-teambravo/golden-path-gitops")
     ap.add_argument("--api", default="https://api.github.com")
     args = ap.parse_args(argv[1:])
@@ -110,6 +116,10 @@ def main(argv):
         problems.append("--verified-digest must be sha256:<64 lowercase hex>")
     if not re.fullmatch(r"[1-9][0-9]*", args.app_id):
         problems.append("--app-id must be the deploy verifier App ID (set vars.DEPLOY_VERIFIER_APP_ID)")
+    if not re.fullmatch(r"[1-9][0-9]*", args.access_app_id):
+        problems.append("--access-app-id must be the access verifier App ID (set vars.ACCESS_VERIFIER_APP_ID)")
+    elif args.access_app_id == args.app_id:
+        problems.append("DEPLOY_VERIFIER_APP_ID and ACCESS_VERIFIER_APP_ID must name separate GitHub Apps")
     if not token:
         problems.append("GH_TOKEN is not set")
     if problems:
