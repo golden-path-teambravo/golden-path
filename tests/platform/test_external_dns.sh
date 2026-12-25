@@ -27,9 +27,9 @@ echo "aws $*" >>"$CALLS"
 case "$*" in
   "sts get-caller-identity"*) echo 111122223333 ;;
   *"describe-cluster"*) echo ACTIVE ;;
-  "route53 get-hosted-zone --id Z0123456789ABCDEFGHIJ"*)
-    printf '{"HostedZone":{"Id":"/hostedzone/Z0123456789ABCDEFGHIJ","Name":"%s","Config":{"PrivateZone":%s}}}\n' \
-      "$FAKE_ZONE_NAME" "$FAKE_ZONE_PRIVATE" ;;
+  "route53 get-hosted-zone --id Z0123456789ABCDEFGHIJ"*|"route53 get-hosted-zone --id Z0252879EK2ZQHSL3BBK"*)
+    printf '{"HostedZone":{"Id":"/hostedzone/%s","Name":"%s","Config":{"PrivateZone":%s}}}\n' \
+      "$4" "$FAKE_ZONE_NAME" "$FAKE_ZONE_PRIVATE" ;;
   *"list-pod-identity-associations"*) echo "$FAKE_ASSOC" ;;
   *"update-kubeconfig"*) ;;
   *) echo "unexpected aws call: $*" >&2; exit 99 ;;
@@ -59,15 +59,15 @@ case "$*" in
     # FAKE_GAP: a namespace the policy does not cover
     [[ "$ns" == "$FAKE_GAP" ]] && admitted
     # The policy: every host is one label under the namespace's own squad and
-    # environment, no external-dns annotations. FAKE_WEAK gives it one hole.
-    if [[ "$FAKE_REJECT_OWN" != yes ]] && jq -e --arg ns "$ns" --arg weak "$FAKE_WEAK" '
+    # environment of FAKE_DOMAIN, no external-dns annotations. FAKE_WEAK gives it one hole.
+    if [[ "$FAKE_REJECT_OWN" != yes ]] && jq -e --arg ns "$ns" --arg weak "$FAKE_WEAK" --arg domain "$FAKE_DOMAIN" '
       ($ns | split("-")) as [$team, $env] |
-      (if $env == "dev" then "dev.linkly-project.co.uk" else "linkly-project.co.uk" end) as $sfx |
+      (if $env == "dev" then "dev.\($domain)" else $domain end) as $sfx |
       ("\\.\($team)\\.\($sfx | gsub("\\."; "\\."))$") as $own |
       ([.spec.rules[]?.host] + (if $weak == "rules-only" then [] else [.spec.tls[]?.hosts[]?] end)) as $hosts |
       if $weak == "class-name-only" and .spec.ingressClassName == null then true else
         all($hosts[];
-          if $weak == "domain-only" then endswith(".linkly-project.co.uk")
+          if $weak == "domain-only" then endswith(".\($domain)")
           elif $weak == "suffix-only" then endswith("\($team).\($sfx)")
           elif $weak == "wildcard" then test("^[a-z0-9*-]+" + $own)
           else test("^[a-z0-9-]+" + $own) end) and
@@ -97,20 +97,47 @@ CONFIG="${REPO}/kubernetes/platform/external-dns/config.env"
 run() { # [VAR=value...]
   CALLS="${TMP}/calls"; OUT="${TMP}/out"; : >"$CALLS"
   env PATH="${BIN}:${PATH}" CALLS="$CALLS" AWS_ACCOUNT_ID=111122223333 CLUSTER_NAME=linkly-eks AWS_REGION=eu-west-2 \
-    CHART_DIR="$CHARTS" PYTHON="${PYTHON:-python3}" FAKE_ZONE_NAME=linkly-project.co.uk. FAKE_ZONE_PRIVATE=false FAKE_ASSOC=1 \
+    CHART_DIR="$CHARTS" PYTHON="${PYTHON:-python3}" FAKE_DOMAIN=linkly-project.co.uk FAKE_ZONE_NAME=linkly-project.co.uk. FAKE_ZONE_PRIVATE=false FAKE_ASSOC=1 \
     FAKE_POLICY=present FAKE_FAILURE_POLICY=Fail FAKE_ACTIONS='["Deny"]' FAKE_GAP=none FAKE_OTHER=no FAKE_REJECT_OWN=no \
     FAKE_WEAK=none FAKE_NO_SQUADS=no FAKE_ODD_NS=no FAKE_BINDING_POLICY=ingress-hostnames FAKE_BINDING_NAME=ingress-hostnames-squads \
     "$@" bash "${REPO}/scripts/enable-external-dns.sh" >"$OUT" 2>&1
   RC=$?
 }
 
-echo "== disabled configuration is refused"
+echo "== committed config (project-hub.click) through the gates"
 expect "committed config names the merged policy and binding" grep -qx 'HOSTNAME_POLICY_BINDING=ingress-hostnames-squads' "$CONFIG"
+expect "committed config names the project domain" grep -qx 'PROJECT_DOMAIN=project-hub.click' "$CONFIG"
 expect "committed config targets the approved zone" grep -qx 'ZONE_ID=Z0252879EK2ZQHSL3BBK' "$CONFIG"
-printf 'PROJECT_DOMAIN=\nZONE_ID=\nHOSTNAME_POLICY=ingress-hostnames\nHOSTNAME_POLICY_BINDING=ingress-hostnames-squads\n' >"$CONFIG"; commit disabled
+run FAKE_DOMAIN=project-hub.click FAKE_ZONE_NAME=project-hub.click.
+expect "committed config, every gate met: exits 0" test "$RC" -eq 0
+expect "committed config: zone checked by its ID" logged "route53 get-hosted-zone --id Z0252879EK2ZQHSL3BBK"
+for ns in links-dev links-prod payments-dev; do
+  expect "committed config, ${ns}: 12 dry runs" test "$(grep -c "^dry-run ${ns} " "$CALLS")" -eq 12
+done
+expect "committed config: own host under project-hub.click" logged 'dry-run links-dev {"h":\["gate-check.links.dev.project-hub.click"\],"a":\[\],"c":"traefik"}'
+expect "committed config: release limited to project-hub.click and its zone" logged "helm upgrade --install external-dns .*--set-string domainFilters\[0\]=project-hub.click --set-string extraArgs.zone-id-filter=Z0252879EK2ZQHSL3BBK"
+run FAKE_DOMAIN=project-hub.click FAKE_ZONE_NAME=project-hub.click. FAKE_ASSOC=0
+expect "committed config, no Pod Identity association: refused" refused "enable_external_dns = true"
+expect "committed config, no association: no cluster call, nothing installed" bash -c "! grep -q '^kubectl ' '$CALLS' && ! grep -q '^helm ' '$CALLS'"
+run FAKE_DOMAIN=project-hub.click FAKE_ZONE_NAME=project-hub.click. FAKE_ZONE_PRIVATE=true
+expect "committed config, zone is private: refused" refused "is not the public zone for project-hub.click"
+expect "committed config, zone is private: nothing installed" installed_nothing
+run FAKE_DOMAIN=project-hub.click FAKE_ZONE_NAME=linkly-project.co.uk.
+expect "committed config, zone for another domain: refused" refused "is not the public zone for project-hub.click"
+expect "committed config, zone for another domain: nothing installed" installed_nothing
+run FAKE_DOMAIN=project-hub.click FAKE_ZONE_NAME=project-hub.click. FAKE_REJECT_OWN=yes
+expect "committed config, policy rejects own hosts: refused" refused "was rejected: "
+expect "committed config, policy rejects own hosts: nothing installed" installed_nothing
+
+echo "== disabled while the domain and zone are empty"
+printf 'PROJECT_DOMAIN=\nZONE_ID=\nHOSTNAME_POLICY=ingress-hostnames\nHOSTNAME_POLICY_BINDING=ingress-hostnames-squads\n' >"$CONFIG"; commit empty
 run
-expect "committed config: refused" refused "ExternalDNS stays disabled"
-expect "committed config: no AWS, cluster or helm call" test ! -s "$CALLS"
+expect "domain and zone empty: refused" refused "ExternalDNS stays disabled"
+expect "domain and zone empty: no AWS, cluster or helm call" test ! -s "$CALLS"
+printf 'PROJECT_DOMAIN=\nZONE_ID=Z0252879EK2ZQHSL3BBK\nHOSTNAME_POLICY=ingress-hostnames\nHOSTNAME_POLICY_BINDING=ingress-hostnames-squads\n' >"$CONFIG"; commit no-domain
+run
+expect "domain empty, zone set: refused" refused "ExternalDNS stays disabled"
+expect "domain empty, zone set: no AWS, cluster or helm call" test ! -s "$CALLS"
 
 printf 'PROJECT_DOMAIN=linkly-project.co.uk\nZONE_ID=Z0123456789ABCDEFGHIJ\nHOSTNAME_POLICY=ingress-hostnames\nHOSTNAME_POLICY_BINDING=\n' >"$CONFIG"; commit partial
 run
