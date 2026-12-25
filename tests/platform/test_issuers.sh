@@ -73,7 +73,18 @@ case "$*" in
     esac ;;
 esac
 EOF
+# sed, grep and tr log their arguments too: the contact email must never be on
+# a command line (it would be visible on the process list).
+for tool in sed grep tr; do
+  real="$(command -v "$tool")"
+  # shellcheck disable=SC2016 # $* and $CALLS expand when the shim runs, not here
+  printf '#!/usr/bin/env bash\necho "%s $*" >>"$CALLS"\nexec %s "$@"\n' "$tool" "$real" >"${BIN}/${tool}"
+done
 chmod +x "${BIN}"/*
+# A test contact address. Like the real one, it must never appear in output or
+# on a command line; only in the ClusterIssuer that is applied.
+TEST_EMAIL="certs.tb86-canary@linkly-project.co.uk"
+LEAKS=0
 
 REPO="${TMP}/repo"
 mkdir -p "${REPO}/scripts" "${REPO}/kubernetes/platform"
@@ -84,48 +95,67 @@ git -C "$REPO" config core.autocrlf false
 commit() { git -C "$REPO" add -A && git -C "$REPO" -c user.name=test -c user.email=test@example.invalid commit -qm "$1"; }
 commit fixture
 CONFIG="${REPO}/kubernetes/platform/cert-manager/issuer-config.env"
-set_config() { # DOMAIN EMAIL
-  printf '# test\nPROJECT_DOMAIN=%s\nACME_EMAIL=%s\n' "$1" "$2" >"$CONFIG"; commit "config $1 $2"; }
+set_config() { # DOMAIN
+  printf '# test\nPROJECT_DOMAIN=%s\n' "$1" >"$CONFIG"; commit "config $1"; }
 
-run() { # ARGS... (VAR=value before -- overrides the fakes)
+run() { # ARGS... (VAR=value before -- overrides the fakes; ACME_EMAIL= runs without an address)
   CALLS="${TMP}/calls"; OUT="${TMP}/out"
   : >"$CALLS"; rm -f "${CALLS}.applied"
   local envs=()
   while [[ $# -gt 0 && "$1" != -- ]]; do envs+=("$1"); shift; done
   shift
+  # Standard input is not a terminal here, so the script never prompts.
   env PATH="${BIN}:${PATH}" CALLS="$CALLS" AWS_ACCOUNT_ID=111122223333 CLUSTER_NAME=linkly-eks \
     AWS_REGION=eu-west-2 FAKE_STAGING_READY=no FAKE_SOLVER_REJECT=none FAKE_NO_SQUADS=no FAKE_EXTRA_NS= FAKE_ONLY_EXTRA=no FAKE_CERT=good FAKE_CR=good \
-    ${envs[@]+"${envs[@]}"} \
-    bash "${REPO}/scripts/activate-cluster-issuers.sh" "$@" >"$OUT" 2>&1
+    ACME_EMAIL="$TEST_EMAIL" ${envs[@]+"${envs[@]}"} \
+    bash "${REPO}/scripts/activate-cluster-issuers.sh" "$@" >"$OUT" 2>&1 </dev/null
   RC=$?
+  # Checked after every run: the address is never printed or passed as an argument.
+  if grep -qF -- "$TEST_EMAIL" "$OUT" || grep -qF -- "$TEST_EMAIL" "$CALLS"; then
+    LEAKS=$((LEAKS + 1)); echo "LEAK  the contact email appeared in output or arguments (run: $*)"
+  fi
 }
+applied_email() { python3 -c 'import sys, yaml; print(yaml.safe_load(open(sys.argv[1]))["spec"]["acme"]["email"])' "${CALLS}.applied"; }
 refused() { [[ "$RC" -ne 0 ]] && output_has "$1"; }
 nothing_applied() { [[ ! -e "${CALLS}.applied" ]] && not_logged "^aws "; }
 
-echo "== disabled until configured (the committed state)"
-run -- staging
-expect "empty config: refused" refused "PROJECT_DOMAIN and ACME_EMAIL must both be set"
-expect "empty config: no AWS or cluster call" nothing_applied
+echo "== the committed configuration"
+expect "committed config: the project domain only" bash -c "[[ \"\$(grep -v '^#' '$CONFIG')\" == 'PROJECT_DOMAIN=project-hub.click' ]]"
+run ACME_EMAIL= -- staging
+expect "no contact email: refused" refused "no ACME contact email"
+expect "no contact email: no AWS or cluster call" nothing_applied
+run ACME_EMAIL= -- staging --dry-run
+expect "no contact email: even --dry-run refuses" refused "no ACME contact email"
 run -- staging --dry-run
-expect "empty config: even --dry-run refuses" refused "must both be set"
-set_config linkly-project.co.uk ""
+expect "committed config with a contact email: dry run renders project-hub.click" bash -c "
+  [[ $RC -eq 0 ]] && grep -q '^            - project-hub.click$' '$OUT'"
+
+echo "== refused configurations"
+set_config ""
 run -- staging
-expect "domain without email: refused" refused "must both be set"
-set_config "" platform@linkly-project.co.uk
-run -- staging
-expect "email without domain: refused" refused "must both be set"
-set_config linkly.test platform@linkly-project.co.uk
+expect "empty domain: refused" refused "PROJECT_DOMAIN must be set"
+expect "empty domain: no AWS or cluster call" nothing_applied
+set_config linkly.test
 run -- staging
 expect "reserved .test domain: refused" refused "not a reserved test name"
-set_config linkly-project.co.uk platform@example.com
-run -- staging
-expect "example.com email: refused" refused "real, monitored address"
-set_config Linkly-Project.co.uk platform@linkly-project.co.uk
+set_config Linkly-Project.co.uk
 run -- staging
 expect "uppercase domain: refused" refused "lowercase DNS name"
+set_config linkly-project.co.uk
+for bad in "platform@example.com" "certs@linkly.test" "Certs@linkly-project.co.uk" "not-an-address" "a\"b@linkly-project.co.uk"; do
+  run "ACME_EMAIL=${bad}" -- staging
+  expect "contact email ${bad}: refused" bash -c "[[ $RC -ne 0 ]] && grep -Eq 'real, monitored address|lowercase email address' '$OUT'"
+  expect "contact email ${bad}: not printed" bash -c "! grep -qF -- '${bad//\'/}' '$OUT'"
+  expect "contact email ${bad}: no AWS or cluster call" nothing_applied
+done
+for line in "ACME_EMAIL=${TEST_EMAIL}" "ACME_EMAIL="; do
+  printf 'PROJECT_DOMAIN=linkly-project.co.uk\n%s\n' "$line" >"$CONFIG"; commit "committed email"
+  run -- staging
+  expect "committed '${line%%=*}=...' line: refused" refused "must not contain ACME_EMAIL"
+  expect "committed '${line%%=*}=...' line: nothing applied" nothing_applied
+done
 cat >"$CONFIG" <<'EOF'
 PROJECT_DOMAIN=linkly-project.co.uk
-ACME_EMAIL=platform@linkly-project.co.uk
 EXTRA=$(touch /tmp/sourced)
 EOF
 commit extra
@@ -134,17 +164,17 @@ expect "unexpected config line: refused" refused "unexpected line"
 expect "the config file is never sourced" test ! -e /tmp/sourced
 
 echo "== configured"
-set_config linkly-project.co.uk platform@linkly-project.co.uk
+set_config linkly-project.co.uk
 run -- staging --dry-run
 expect "dry run: exits 0" test "$RC" -eq 0
-expect "dry run: no AWS or cluster call" test ! -s "$CALLS"
+expect "dry run: no AWS or cluster call" not_logged "^\(aws\|kubectl\) "
 expect "dry run: staging issuer" python3 - "$OUT" <<'PY'
 import sys, yaml
 d = yaml.safe_load(open(sys.argv[1]))
 s = d["spec"]["acme"]
 assert d["kind"] == "ClusterIssuer" and d["metadata"]["name"] == "letsencrypt-staging"
 assert s["server"] == "https://acme-staging-v02.api.letsencrypt.org/directory"
-assert s["email"] == "platform@linkly-project.co.uk"
+assert s["email"] == "<not shown>"
 assert s["privateKeySecretRef"]["name"] == "letsencrypt-staging-account-key"
 assert s["solvers"] == [{"selector": {"dnsZones": ["linkly-project.co.uk"]},
                          "http01": {"ingress": {"ingressClassName": "traefik", "serviceType": "ClusterIP"}}}]
@@ -163,6 +193,15 @@ expect "staging: waits for cert-manager" logged "rollout status deployment/cert-
 expect "staging: applied server-side by its own field manager" logged "apply --server-side --field-manager=activate-cluster-issuers -f"
 expect "staging: only the one ClusterIssuer applied" bash -c "[[ \$(grep -c '^kind:' '${CALLS}.applied') -eq 1 ]] && grep -q 'name: letsencrypt-staging$' '${CALLS}.applied'"
 expect "staging: waits for Ready" logged "wait --for=condition=Ready clusterissuer/letsencrypt-staging"
+expect "staging: the applied issuer has the contact email" test "$(applied_email)" == "$TEST_EMAIL"
+run "ACME_EMAIL=%ops@linkly-project.co.uk" -- staging
+expect "an address starting with a YAML indicator is applied quoted and intact" \
+  bash -c "[[ $RC -eq 0 && \"\$(python3 -c 'import sys, yaml; print(yaml.safe_load(open(sys.argv[1]))[\"spec\"][\"acme\"][\"email\"])' '${CALLS}.applied')\" == '%ops@linkly-project.co.uk' ]]"
+expect "CR in the supplied address (pasted on Windows) is removed" bash -c "
+  env PATH='${BIN}:${PATH}' CALLS='$CALLS' AWS_ACCOUNT_ID=111122223333 CLUSTER_NAME=linkly-eks AWS_REGION=eu-west-2 \
+    FAKE_STAGING_READY=no FAKE_SOLVER_REJECT=none FAKE_NO_SQUADS=no FAKE_EXTRA_NS= FAKE_ONLY_EXTRA=no \
+    ACME_EMAIL=\$'${TEST_EMAIL}\\r' bash '${REPO}/scripts/activate-cluster-issuers.sh' staging --dry-run </dev/null >/dev/null 2>&1"
+run -- staging
 expect "no Certificate is ever created" bash -c "! grep -qi 'kind: Certificate' '${CALLS}.applied' && ! grep -qi 'certificate ' '$CALLS'"
 expect "staging: solver objects dry-run in every squad namespace" bash -c "
   grep -q 'solver-dry-run links-dev \[\"Service:ClusterIP\",\"Pod:64Mi\",\"Ingress:cert-check.links.dev.linkly-project.co.uk\"\]' '$CALLS' &&
@@ -242,6 +281,47 @@ expect "uncommitted config: refused" refused "uncommitted changes"
 git -C "$REPO" checkout -q -- kubernetes
 run -- both
 expect "unknown issuer name: refused" refused "usage:"
+
+echo "== the contact email from a prompt"
+# Standard input is a terminal (a pseudo-terminal): the script asks without echo.
+expect "prompt: asks without echo, applies the typed address, never shows it" python3 - "$REPO" "$BIN" "$TEST_EMAIL" "$TMP" <<'PY'
+import os, pty, select, subprocess, sys, time, yaml
+repo, bindir, email, tmp = sys.argv[1:]
+calls = os.path.join(tmp, "calls-prompt")
+open(calls, "w").close()
+env = {k: v for k, v in os.environ.items() if k != "ACME_EMAIL"}
+env.update(PATH=bindir + ":" + env["PATH"], CALLS=calls, AWS_ACCOUNT_ID="111122223333", CLUSTER_NAME="linkly-eks",
+           AWS_REGION="eu-west-2", FAKE_STAGING_READY="no", FAKE_SOLVER_REJECT="none", FAKE_NO_SQUADS="no",
+           FAKE_EXTRA_NS="", FAKE_ONLY_EXTRA="no", FAKE_CERT="good", FAKE_CR="good")
+master, slave = pty.openpty()
+p = subprocess.Popen(["bash", os.path.join(repo, "scripts", "activate-cluster-issuers.sh"), "staging"],
+                     stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True)
+os.close(slave)
+out, sent, deadline = b"", False, time.time() + 60
+while time.time() < deadline:
+    r, _, _ = select.select([master], [], [], 0.2)
+    if r:
+        try:
+            chunk = os.read(master, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        out += chunk
+    if not sent and b"ACME contact email (not shown): " in out:
+        os.write(master, (email + "\n").encode()); sent = True
+    if p.poll() is not None and not r:
+        break
+p.wait(timeout=30)
+text = out.decode(errors="replace")
+applied = yaml.safe_load(open(calls + ".applied"))
+assert sent, text
+assert p.returncode == 0, text
+assert email not in text, "the typed address was echoed"
+assert email not in open(calls).read(), "the typed address reached a command line"
+assert applied["spec"]["acme"]["email"] == email
+PY
+expect "the contact email never appeared in output or arguments (${LEAKS} runs leaked)" test "$LEAKS" -eq 0
 
 echo
 echo "${passed} passed, ${failed} failed"
