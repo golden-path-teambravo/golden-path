@@ -85,7 +85,7 @@ class TestRepositoryConfiguration(unittest.TestCase):
         self.repository = "governance-test"
         self.team = "analytics"
         self.sha = "a" * 40
-        self.app_id = 123
+        self.app_id = sr.ACTIONS_APP_ID
         self.writes = []
         self.conclusion = "success"
         self.codeowners_errors = []
@@ -110,6 +110,9 @@ class TestRepositoryConfiguration(unittest.TestCase):
         if "/check-runs" in endpoint:
             return {
                 "check_runs": [{
+                    "id": 100,
+                    "head_sha": self.sha,
+                    "status": "completed",
                     "name": sr.REQUIRED_CHECK,
                     "conclusion": self.conclusion,
                     "app": {
