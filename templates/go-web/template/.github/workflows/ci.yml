@@ -34,7 +34,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: golden-path-teambravo/golden-path/.github/workflows/reusable-publish.yml@workflows-v0.2.0
+    uses: golden-path-teambravo/golden-path/.github/workflows/reusable-publish.yml@workflows-v0.2.1
     with:
       service_name: ${{ github.event.repository.name }}
       test_command: go test ./...
