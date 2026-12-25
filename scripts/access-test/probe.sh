@@ -36,6 +36,23 @@ denied() {
     result "$name" pass "denied"
   else result "$name" fail "failed for another reason: $(echo "$out" | tail -1 | cut -c1-200)"; fi
 }
+# denied_put CHECK BUCKET BODY: a write under PREFIX that must be refused. If
+# it is unexpectedly allowed, remove exactly the version it created (or the
+# object, in a bucket without versioning) so the failed check leaves nothing.
+denied_put() {
+  name="$1"; target="$2"
+  if out=$(aws s3api put-object --bucket "$target" --key "${PREFIX}probe" --body "$3" \
+      --query VersionId --output text 2>&1); then
+    case "$out" in
+      ""|None|null) removed=$(aws s3api delete-object --bucket "$target" --key "${PREFIX}probe" >/dev/null 2>&1 && echo yes) ;;
+      *) removed=$(aws s3api delete-object --bucket "$target" --key "${PREFIX}probe" --version-id "$out" >/dev/null 2>&1 && echo yes) ;;
+    esac
+    if [ "${removed:-}" = yes ]; then result "$name" fail "was allowed (the test object was removed again)"
+    else result "$name" fail "was allowed, and the test object could not be removed; the bucket lifecycle rule expires it after 1 day"; fi
+  elif echo "$out" | grep -Eq "$REFUSED"; then
+    result "$name" pass "denied"
+  else result "$name" fail "failed for another reason: $(echo "$out" | tail -1 | cut -c1-200)"; fi
+}
 
 # --- identity -------------------------------------------------------------
 if [ -n "${AWS_ACCESS_KEY_ID:-}" ] || [ -n "${AWS_SECRET_ACCESS_KEY:-}" ]; then
@@ -121,9 +138,9 @@ if [ -n "${BUCKET:-}" ]; then
     else result s3-read fail "could not read back the probe object"; fi
     allowed s3-delete aws s3api delete-object --bucket "$BUCKET" --key "${PREFIX}probe"
   else
-    denied s3-write aws s3api put-object --bucket "$BUCKET" --key "${PREFIX}probe" --body "$body"
+    denied_put s3-write "$BUCKET" "$body"
   fi
 fi
-[ -z "${OTHER_BUCKET:-}" ] || denied s3-other-environment aws s3api put-object --bucket "$OTHER_BUCKET" --key "${PREFIX}probe" --body "$empty"
-[ -z "${CANARY_BUCKET:-}" ] || denied s3-other-service aws s3api put-object --bucket "$CANARY_BUCKET" --key "${PREFIX}probe" --body "$empty"
+[ -z "${OTHER_BUCKET:-}" ] || denied_put s3-other-environment "$OTHER_BUCKET" "$empty"
+[ -z "${CANARY_BUCKET:-}" ] || denied_put s3-other-service "$CANARY_BUCKET" "$empty"
 exit 0

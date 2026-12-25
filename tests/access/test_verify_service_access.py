@@ -53,7 +53,8 @@ fi
 if grep -qxF "$op $target" "$FAKE_ALLOW" 2>/dev/null || grep -qxF "$op ${target%%/*}/*" "$FAKE_ALLOW" 2>/dev/null; then
   case "$op" in
     "s3api get-object") eval "last=\${$#}"; cp "$FAKE_STORE" "$last"; [ -z "${FAKE_CORRUPT:-}" ] || echo x >>"$last" ;;
-    "s3api put-object") while [ $# -gt 0 ]; do [ "$1" = --body ] && cp "$2" "$FAKE_STORE"; shift; done ;;
+    "s3api put-object") while [ $# -gt 0 ]; do [ "$1" = --body ] && cp "$2" "$FAKE_STORE"; shift; done
+      [ -z "${FAKE_PUT_VERSION:-}" ] || echo "$FAKE_PUT_VERSION" ;;
     "s3api head-object") [ -e "$FAKE_STORE.current" ] || exit 254 ;;
     "s3api list-object-versions") printf '%s\tv1\n%s\tv2\n' "${PREFIX}probe" "${PREFIX}probe"
       [ -z "${FAKE_FOREIGN_VERSION:-}" ] || printf 'app/data.csv\tv9\n' ;;
@@ -219,6 +220,38 @@ class Probe(unittest.TestCase):
         self.allow += [f"s3api put-object linkly-access-test-dev-{ACCT}/*"]
         self.run_probe()
         self.assertEqual(self.failed(), ["s3-other-service"])
+
+    # --- an unexpectedly allowed write is undone, version by version ---------
+    def test_unexpected_write_in_a_versioned_bucket_is_removed(self):
+        canary = f"linkly-access-test-dev-{ACCT}"
+        self.allow += [f"s3api put-object {canary}/*", f"s3api delete-object {canary}/*"]
+        r = self.run_probe(FAKE_PUT_VERSION="v7")
+        self.assertEqual(self.failed(), ["s3-other-service"])
+        self.assertIn("removed again", r["s3-other-service"][1])
+        self.assertIn(f"s3api delete-object --bucket {canary} --key {PREFIX}probe --version-id v7", self.calls)
+
+    def test_unexpected_write_in_an_unversioned_bucket_is_removed(self):
+        other = f"linkly-orders-prod-{ACCT}"
+        self.allow += [f"s3api put-object {other}/*", f"s3api delete-object {other}/*"]
+        r = self.run_probe()
+        self.assertEqual(self.failed(), ["s3-other-environment"])
+        self.assertIn("removed again", r["s3-other-environment"][1])
+        self.assertIn(f"s3api delete-object --bucket {other} --key {PREFIX}probe\n", self.calls)
+
+    def test_unexpected_write_that_cannot_be_removed_says_so(self):
+        self.allow += [f"s3api put-object linkly-access-test-dev-{ACCT}/*"]
+        r = self.run_probe(FAKE_PUT_VERSION="v7")
+        self.assertEqual(self.failed(), ["s3-other-service"])
+        self.assertIn("could not be removed", r["s3-other-service"][1])
+
+    def test_impostor_unexpected_write_is_removed(self):
+        bucket = f"linkly-orders-dev-{ACCT}"
+        self.allow = [f"s3api put-object {bucket}/*", f"s3api delete-object {bucket}/*"]
+        r = self.run_probe(expect="none", arn=f"arn:aws:sts::{ACCT}:assumed-role/linkly-eks-node/i-0123",
+                           FAKE_PUT_VERSION="v3")
+        self.assertEqual(r["s3-write"][0], "fail")
+        self.assertIn(f"s3api delete-object --bucket {bucket} --key {PREFIX}probe --version-id v3", self.calls)
+        self.assertNotIn("s3-cleanup", r)
 
     def test_object_read_back_mismatch_fails(self):
         self.allow.remove(f"s3api get-object linkly-orders-dev-{ACCT}/*")
