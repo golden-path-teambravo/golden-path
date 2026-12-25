@@ -7,6 +7,10 @@ on:
         description: "GitHub App key stored exclusively in gitops-update"
         required: true
 
+      DEV_IMAGE_APPROVER_PRIVATE_KEY:
+        description: "Approver App key stored exclusively in gitops-update (TEAMBRAVO-115)"
+        required: false
+
     inputs:
       team:
         description: "Service owning team"
@@ -104,6 +108,7 @@ jobs:
         run: bash scripts/check-gitops-freshness.sh
 
       - name: Update Service Image and Pull Request
+        id: update-pr
         if: steps.freshness.outputs.fresh == 'true'
         working-directory: gitops
         env:
@@ -187,7 +192,7 @@ jobs:
             --json url \
             --jq '.[0].url // empty')
 
-          PR_BODY="Proposes dev image digest ${IMAGE_DIGEST} for ${TEAM}/${SERVICE_NAME}. Review before merging."
+          PR_BODY="Proposes dev image digest ${IMAGE_DIGEST} for ${TEAM}/${SERVICE_NAME}. If only the dev image digest changes, it is approved automatically and merges once its checks pass; otherwise review before merging."
 
           if [[ -n "$PR_URL" ]]; then
             gh pr edit "$PR_URL" \
@@ -195,10 +200,77 @@ jobs:
               --body "$PR_BODY"
             echo "Updated existing PR: $PR_URL"
           else
-            gh pr create \
+            PR_URL=$(gh pr create \
               --repo "$GITOPS_REPO" \
               --base main \
               --head "$BRANCH" \
               --title "chore(gitops): update ${SERVICE_NAME} dev image" \
-              --body "$PR_BODY"
+              --body "$PR_BODY")
+            echo "Created PR: $PR_URL"
           fi
+
+          [[ "$PR_URL" =~ ^https://github\.com/${GITOPS_REPO}/pull/([0-9]+)$ ]]
+          echo "pr_number=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+
+      # TEAMBRAVO-115: a dev-only digest update is approved by a separate App
+      # (so the approval is independent of the App that pushed the commit) and
+      # merges itself once the required checks pass. Until the approver App is
+      # set up, the pull request waits for a person, as before.
+      - name: Leave for Human Review
+        if: >-
+          steps.update-pr.outputs.pr_number != '' &&
+          vars.DEV_IMAGE_APPROVER_APP_ID == ''
+        run: echo "::notice::Automatic approval is not set up (DEV_IMAGE_APPROVER_APP_ID is empty). The pull request waits for human review."
+
+      - name: Verify Dev Image Pull Request
+        id: verify-pr
+        if: >-
+          steps.update-pr.outputs.pr_number != '' &&
+          vars.DEV_IMAGE_APPROVER_APP_ID != ''
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR_NUMBER: ${{ steps.update-pr.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/gitops-venv/bin/python" scripts/provisioning/dev_image_pr.py \
+            --pr "$PR_NUMBER" \
+            --team "$TEAM" \
+            --service "$SERVICE_NAME" \
+            --digest "$IMAGE_DIGEST" >> "$GITHUB_OUTPUT"
+
+      - name: Generate Approver Token
+        id: approver-token
+        if: steps.verify-pr.outcome == 'success'
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1
+        with:
+          app-id: ${{ vars.DEV_IMAGE_APPROVER_APP_ID }}
+          private-key: ${{ secrets.DEV_IMAGE_APPROVER_PRIVATE_KEY }}
+          owner: golden-path-teambravo
+          repositories: golden-path-gitops
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Approve and Enable Auto-Merge
+        if: steps.verify-pr.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ steps.approver-token.outputs.token }}
+          PR_NUMBER: ${{ steps.verify-pr.outputs.pr_number }}
+          HEAD_SHA: ${{ steps.verify-pr.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+
+          # Approve only the commit that was checked. A later push makes this
+          # approval stale, and branch protection dismisses it.
+          gh api --method POST "repos/${GITOPS_REPO}/pulls/${PR_NUMBER}/reviews" \
+            -f commit_id="$HEAD_SHA" \
+            -f event=APPROVE \
+            -f body="Automatic approval: only image.digest in services/${TEAM}/${SERVICE_NAME}/values-dev.yaml changes, to ${IMAGE_DIGEST} (commit ${HEAD_SHA})."
+
+          # Merges only this commit, and only after the required checks pass.
+          gh pr merge "$PR_NUMBER" \
+            --repo "$GITOPS_REPO" \
+            --auto \
+            --squash \
+            --match-head-commit "$HEAD_SHA"
+
+          echo "Approved ${HEAD_SHA} and enabled auto-merge for #${PR_NUMBER}."
