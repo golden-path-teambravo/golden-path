@@ -1,0 +1,41 @@
+name: Promotion gate tests
+
+# Tests scripts/promotion/require_deploy_check.py (TEAMBRAVO-116) against a
+# local fake GitHub API, and its place in promote-image.yml. No GitHub, cluster
+# or cloud access.
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - scripts/promotion/**
+      - tests/promotion/**
+      - .github/workflows/promote-image.yml
+      - .github/workflows/promotion-tests.yml
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Promotion gate tests
+    # Pinned: the PyYAML hash is for the CPython 3.12 wheel this image ships.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+
+      - name: Install PyYAML (hash-pinned)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          printf '%s\n' 'pyyaml==6.0.3 --hash=sha256:ba1cc08a7ccde2d2ec775841541641e4548226580ab850948cbfda66a1befcdc' \
+            > "$RUNNER_TEMP/requirements.txt"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes --only-binary :all: --no-deps \
+            -r "$RUNNER_TEMP/requirements.txt"
+
+      - name: Run tests
+        run: '"$RUNNER_TEMP/venv/bin/python" -B -m unittest discover -s tests/promotion'
