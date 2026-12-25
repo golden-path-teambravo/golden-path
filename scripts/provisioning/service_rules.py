@@ -12,6 +12,7 @@ from urllib.parse import urlencode
 
 ORGANISATION = "golden-path-teambravo"
 REQUIRED_CHECK = "build / Test and Build"
+ACTIONS_APP_ID = 15368
 
 # Squads that may own a service: GitHub teams with these slugs (TEAMBRAVO-113).
 SQUAD_TEAMS = {"accounts", "analytics", "growth", "integrations", "links", "mobile"}
@@ -83,35 +84,55 @@ def write_codeowners(service_directory, team_slug):
 
     return target
 
+def latest_required_check(repository, sha):
+    """Select the newest matching check, including separate CI suites/retries.
+
+    GitHub's filter=latest is per check suite, not per commit. A successful
+    earlier check must never hide a newer failed or unfinished check.
+    """
+
+    if not re.fullmatch(r"[a-f0-9]{40}", sha):
+        raise ValueError("Invalid commit SHA.")
+
+    matches = []
+    page = 1
+    while True:
+        query = urlencode({"check_name": REQUIRED_CHECK, "filter": "latest",
+                           "per_page": 100, "page": page})
+        endpoint = f"{repository_endpoint(repository)}/commits/{sha}/check-runs?{query}"
+        result = github_api(endpoint)
+        checks = result["check_runs"]
+        for check in checks:
+            if (check.get("name") != REQUIRED_CHECK
+                    or check.get("app", {}).get("slug") != "github-actions"
+                    or check.get("app", {}).get("id") != ACTIONS_APP_ID):
+                continue
+            if check.get("head_sha") != sha:
+                raise ValueError("Required CI check does not match the requested commit.")
+            if type(check.get("id")) is not int or check["id"] <= 0:
+                raise ValueError("Required CI check has an invalid ID.")
+            matches.append(check)
+        if len(checks) < 100:
+            if result.get("total_count", len(checks)) > (page - 1) * 100 + len(checks):
+                raise ValueError("Incomplete required CI check response.")
+            break
+        page += 1
+        if page > 100:
+            raise ValueError("Too many CI checks; refusing to select an incomplete result.")
+
+    if not matches:
+        return None
+    return max(matches, key=lambda check: check["id"])
+
+
 def get_required_check_app_id(repository, sha):
-    """Verify the required CI check and return its application ID."""
+    """Require the newest trusted CI check to have completed successfully."""
 
-    query = urlencode({
-        "check_name": REQUIRED_CHECK,
-        "filter": "latest",
-    })
-
-    endpoint = (
-        f"{repository_endpoint(repository)}"
-        f"/commits/{sha}/check-runs?{query}"
-    )
-
-    result = github_api(endpoint)
-
-    matches = [
-        check for check in result["check_runs"]
-        if check["name"] == REQUIRED_CHECK
-        and check["app"]["slug"] == "github-actions"
-    ]
-
-    if len(matches) != 1:
-        raise ValueError("Expected exactly one matching GitHub Actions check.")
-
-    check = matches[0]
-
-    if check["conclusion"] != "success":
+    check = latest_required_check(repository, sha)
+    if check is None:
+        raise ValueError("No matching GitHub Actions check.")
+    if check["status"] != "completed" or check["conclusion"] != "success":
         raise ValueError("Required CI check has not passed.")
-
     return check["app"]["id"]
 
 def verify_codeowners(repository, team_slug, sha, check_errors=True):
@@ -232,23 +253,13 @@ def wait_for_required_check(repository, sha, timeout=CHECK_TIMEOUT_SECONDS,
     if not re.fullmatch(r"[a-f0-9]{40}", sha):
         raise ValueError("Invalid commit SHA.")
 
-    query = urlencode({"check_name": REQUIRED_CHECK, "filter": "latest"})
-    endpoint = f"{repository_endpoint(repository)}/commits/{sha}/check-runs?{query}"
     deadline = clock() + timeout
 
     while True:
-        matches = [
-            check for check in github_api(endpoint)["check_runs"]
-            if check["name"] == REQUIRED_CHECK
-            and check["app"]["slug"] == "github-actions"
-        ]
-
-        if len(matches) > 1:
-            raise ValueError("Expected exactly one matching GitHub Actions check.")
-
-        if matches and matches[0]["status"] == "completed":
-            if matches[0]["conclusion"] != "success":
-                raise ValueError("The first CI run on main did not pass.")
+        check = latest_required_check(repository, sha)
+        if check is not None and check["status"] == "completed":
+            if check["conclusion"] != "success":
+                raise ValueError("The latest CI check on main did not pass.")
             return
 
         if clock() >= deadline:
