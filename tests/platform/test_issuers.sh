@@ -22,6 +22,7 @@ mkdir -p "$BIN"
 cat >"${BIN}/aws" <<'EOF'
 #!/usr/bin/env bash
 echo "aws $*" >>"$CALLS"
+[[ -z "${ACME_EMAIL:-}" ]] || echo "aws inherited ACME_EMAIL=${ACME_EMAIL}" >>"$CALLS"
 case "$*" in
   "sts get-caller-identity"*) echo 111122223333 ;;
   *"describe-cluster"*) echo ACTIVE ;;
@@ -30,6 +31,7 @@ EOF
 cat >"${BIN}/kubectl" <<'EOF'
 #!/usr/bin/env bash
 echo "kubectl $*" >>"$CALLS"
+[[ -z "${ACME_EMAIL:-}" ]] || echo "kubectl inherited ACME_EMAIL=${ACME_EMAIL}" >>"$CALLS"
 case "$*" in
   *"apply --server-side"*) cp "${@: -1}" "${CALLS}.applied" ;;
   *"apply --dry-run=server"*)
@@ -73,12 +75,14 @@ case "$*" in
     esac ;;
 esac
 EOF
-# sed, grep and tr log their arguments too: the contact email must never be on
-# a command line (it would be visible on the process list).
-for tool in sed grep tr; do
+# sed, grep, tr and git log their arguments, and any ACME_EMAIL they inherit:
+# the contact email must never be on a command line (visible on the process
+# list) or in a child process's environment.
+for tool in sed grep tr git; do
   real="$(command -v "$tool")"
   # shellcheck disable=SC2016 # $* and $CALLS expand when the shim runs, not here
-  printf '#!/usr/bin/env bash\necho "%s $*" >>"$CALLS"\nexec %s "$@"\n' "$tool" "$real" >"${BIN}/${tool}"
+  printf '#!/usr/bin/env bash\necho "%s $*" >>"$CALLS"\n[[ -z "${ACME_EMAIL:-}" ]] || echo "%s inherited ACME_EMAIL=${ACME_EMAIL}" >>"$CALLS"\nexec %s "$@"\n' \
+    "$tool" "$tool" "$real" >"${BIN}/${tool}"
 done
 chmod +x "${BIN}"/*
 # A test contact address. Like the real one, it must never appear in output or
@@ -160,7 +164,12 @@ EXTRA=$(touch /tmp/sourced)
 EOF
 commit extra
 run -- staging
-expect "unexpected config line: refused" refused "unexpected line"
+expect "unexpected config line: refused" refused "unexpected line 2"
+for line in "export ACME_EMAIL=${TEST_EMAIL}" "acme_email=${TEST_EMAIL}" " ACME_EMAIL=${TEST_EMAIL}" "${TEST_EMAIL}"; do
+  printf 'PROJECT_DOMAIN=linkly-project.co.uk\n%s\n' "$line" >"$CONFIG"; commit "near-miss email line"
+  run -- staging
+  expect "address in a near-miss config line: refused by line number, not printed" refused "unexpected line 2"
+done
 expect "the config file is never sourced" test ! -e /tmp/sourced
 
 echo "== configured"

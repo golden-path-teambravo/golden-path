@@ -37,6 +37,9 @@
 # Environment: ACME_EMAIL (or the prompt). Not needed with --dry-run:
 # AWS_ACCOUNT_ID, CLUSTER_NAME, AWS_REGION.
 set -euo pipefail
+# The contact email stays in this shell only: no process the script starts
+# (git, sed, aws, kubectl, ...) inherits it in its environment.
+export -n ACME_EMAIL
 
 fail() { echo "error: $*" >&2; exit 1; }
 strip_cr() { local v="$1"; echo "${v//$'\r'/}"; }
@@ -82,15 +85,17 @@ for cmd in git sed; do command -v "$cmd" >/dev/null || fail "$cmd is not install
   fail "kubernetes/platform/cert-manager or this script have uncommitted changes"
 
 # Reads KEY=value lines; the file is never sourced.
-PROJECT_DOMAIN=""
+PROJECT_DOMAIN="" lineno=0
 while IFS= read -r line || [[ -n "$line" ]]; do
+  lineno=$((lineno + 1))
   line="${line%$'\r'}"
   [[ -z "$line" || "$line" == \#* ]] && continue
   case "$line" in
     PROJECT_DOMAIN=*) PROJECT_DOMAIN="${line#PROJECT_DOMAIN=}" ;;
     # Never echo this line: it may hold an address that must not be logged.
     ACME_EMAIL=*) fail "issuer-config.env must not contain ACME_EMAIL: the contact email is supplied at run time, never committed" ;;
-    *) fail "issuer-config.env: unexpected line: ${line}" ;;
+    # Only the line number: the line itself could hold an address in another form.
+    *) fail "issuer-config.env: unexpected line ${lineno} (only PROJECT_DOMAIN=... and comments are allowed)" ;;
   esac
 done <"$CONFIG"
 
