@@ -1,15 +1,22 @@
 name: Admission policies
 
 # Tests kubernetes/platform/admission against a real kube-apiserver and etcd
-# (official images pinned by digest in tests/admission/run.sh). No cloud access.
+# (official images pinned by digest in tests/admission/run.sh), and the platform
+# controller install and activation scripts against fake aws, kubectl and helm
+# install commands (tests/platform/run.sh). No cloud access: no AWS
+# credentials, OIDC, secrets or variables are used.
 on:
   pull_request:
     branches:
       - main
     paths:
-      - kubernetes/platform/admission/**
+      - kubernetes/platform/**
       - kubernetes/argocd/projects/**
+      - scripts/bootstrap-platform.sh
+      - scripts/enable-external-dns.sh
+      - scripts/activate-cluster-issuers.sh
       - tests/admission/**
+      - tests/platform/**
       - terraform/foundation/variables.tf
       - .github/workflows/admission-policies.yml
   workflow_dispatch: {}
@@ -30,3 +37,36 @@ jobs:
 
       - name: Run admission policy tests
         run: bash tests/admission/run.sh
+
+  platform:
+    name: Platform controller tests
+    # PyYAML, jq, GNU sed and ShellCheck come with this image.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      # The same pin as golden-path-gitops .github/workflows/service-values.yml.
+      HELM_VERSION: v4.3.3
+      HELM_SHA256: 6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656
+    steps:
+      - name: Checkout
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+
+      - name: Install Helm (checksum-pinned)
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/helm.tgz" \
+            "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          echo "${HELM_SHA256}  $RUNNER_TEMP/helm.tgz" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/helm.tgz" -C "$RUNNER_TEMP" linux-amd64/helm
+          echo "$RUNNER_TEMP/linux-amd64" >> "$GITHUB_PATH"
+
+      # Pulls the pinned charts and checks each one's SHA-256 against
+      # charts.lock and external-dns/chart.lock before any test runs.
+      - name: Run platform tests
+        run: bash tests/platform/run.sh
+
+      - name: ShellCheck
+        run: |
+          shellcheck scripts/bootstrap-platform.sh scripts/enable-external-dns.sh \
+            scripts/activate-cluster-issuers.sh tests/platform/*.sh
