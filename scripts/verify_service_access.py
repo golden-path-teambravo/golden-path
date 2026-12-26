@@ -11,9 +11,10 @@ and runs two disposable Jobs in <team>-<env> with scripts/access-test/probe.sh:
   service   with the service's own ServiceAccount, so it gets the service's
             Pod Identity role exactly as the service's pods do. It must have
             that role and no static keys, read its own queue's attributes, and
-            write, read back and delete one object in its own bucket. Access to
-            the other environment's and the access-test service's queue and
-            bucket must be denied.
+            write, read back and delete one object in its own bucket, then
+            remove every object version and delete marker it left under its
+            test prefix (s3-cleanup). Access to the other environment's and the
+            access-test service's queue and bucket must be denied.
   impostor  with the namespace's default ServiceAccount (no Pod Identity
             association, no token mounted). It must not get the service's role
             or reach the service's queue or bucket.
@@ -63,8 +64,8 @@ CHECK_INPUT = {
     "sqs-own": "QUEUE_URL", "sqs-other-environment": "OTHER_QUEUE_URL", "sqs-other-service": "CANARY_QUEUE_URL",
     "s3-write": "BUCKET", "s3-read": "BUCKET", "s3-delete": "BUCKET",
     "s3-other-environment": "OTHER_BUCKET", "s3-other-service": "CANARY_BUCKET",
+    "s3-cleanup": "BUCKET",
 }
-OPTIONAL = {"s3-cleanup"}  # reported by the service Job when it has a bucket; pass or note
 
 
 class Error(Exception):
@@ -140,6 +141,9 @@ def required_checks(request, service, env):
             skipped.append(f"{extra}-other-environment: the request has no {other} environment")
     # Cross-service: the access-test service's queue and bucket, whatever the request.
     service_checks += ["sqs-other-service", "s3-other-service"]
+    # The service Job must remove every version and delete marker it created.
+    if request.get("bucket"):
+        service_checks.append("s3-cleanup")
     return {"service": service_checks, "impostor": impostor_checks}, skipped
 
 
@@ -167,9 +171,6 @@ def evaluate(role, results, malformed, required):
     for check, outcomes in sorted(seen.items()):
         if len(outcomes) > 1:
             problems.append(f"the {role} Job reported {check} more than once ({', '.join(outcomes)})")
-        elif check in OPTIONAL and role == "service":
-            if outcomes[0] == "fail":
-                problems.append(f"the {role} Job's {check} failed")
         elif check not in required:
             problems.append(f"the {role} Job reported an unexpected check {check}")
         elif outcomes[0] != "pass":

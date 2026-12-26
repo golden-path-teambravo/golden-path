@@ -11,9 +11,11 @@ cycle. Nothing reaches AWS or a cluster.
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -41,6 +43,8 @@ for a in "$@"; do
   prev="$a"
 done
 op="$1 $2"
+# FAKE_SLEEP_OP: this call takes a while, so a test can stop the probe during it.
+[ "$op $target" != "${FAKE_SLEEP_OP:-}" ] || sleep 3
 if [ "$op" = "sts get-caller-identity" ]; then
   [ -z "${FAKE_STS_ERROR:-}" ] || { echo "$FAKE_STS_ERROR" >&2; exit 255; }
   [ -n "$FAKE_ARN" ] || { echo "Unable to locate credentials" >&2; exit 253; }
@@ -49,7 +53,8 @@ fi
 if grep -qxF "$op $target" "$FAKE_ALLOW" 2>/dev/null || grep -qxF "$op ${target%%/*}/*" "$FAKE_ALLOW" 2>/dev/null; then
   case "$op" in
     "s3api get-object") eval "last=\${$#}"; cp "$FAKE_STORE" "$last"; [ -z "${FAKE_CORRUPT:-}" ] || echo x >>"$last" ;;
-    "s3api put-object") while [ $# -gt 0 ]; do [ "$1" = --body ] && cp "$2" "$FAKE_STORE"; shift; done ;;
+    "s3api put-object") while [ $# -gt 0 ]; do [ "$1" = --body ] && cp "$2" "$FAKE_STORE"; shift; done
+      [ -z "${FAKE_PUT_VERSION:-}" ] || echo "$FAKE_PUT_VERSION" ;;
     "s3api head-object") [ -e "$FAKE_STORE.current" ] || exit 254 ;;
     "s3api list-object-versions") printf '%s\tv1\n%s\tv2\n' "${PREFIX}probe" "${PREFIX}probe"
       [ -z "${FAKE_FOREIGN_VERSION:-}" ] || printf 'app/data.csv\tv9\n' ;;
@@ -80,9 +85,12 @@ class Probe(unittest.TestCase):
             f"s3api get-object linkly-orders-dev-{ACCT}/*",
             f"s3api delete-object linkly-orders-dev-{ACCT}/*",
             f"s3api head-object linkly-orders-dev-{ACCT}/*",
+            # s3:ListBucketVersions on the test prefix (TEAMBRAVO-117); the
+            # version deletes are delete-object --version-id calls under it.
+            f"s3api list-object-versions linkly-orders-dev-{ACCT}/{PREFIX}",
         ]
 
-    def run_probe(self, expect="service", arn=f"arn:aws:sts::{ACCT}:assumed-role/linkly-svc-orders-dev/eks-pod", **extra):
+    def probe_env(self, expect="service", arn=f"arn:aws:sts::{ACCT}:assumed-role/linkly-svc-orders-dev/eks-pod", **extra):
         env = {
             "PATH": self.path, "FAKE_CALLS": os.path.join(self.tmp, "calls"), "FAKE_ARN": arn or "",
             "FAKE_ALLOW": os.path.join(self.tmp, "allow"), "FAKE_STORE": os.path.join(self.tmp, "store"),
@@ -98,6 +106,10 @@ class Probe(unittest.TestCase):
         with open(env["FAKE_ALLOW"], "w") as fh:
             fh.write("\n".join(self.allow) + "\n")
         open(env["FAKE_CALLS"], "w").close()
+        return env
+
+    def run_probe(self, expect="service", arn=f"arn:aws:sts::{ACCT}:assumed-role/linkly-svc-orders-dev/eks-pod", **extra):
+        env = self.probe_env(expect, arn, **extra)
         p = subprocess.run(["sh", PROBE], capture_output=True, text=True, env=env)
         self.assertEqual(p.returncode, 0, p.stderr)
         with open(env["FAKE_CALLS"]) as fh:
@@ -118,7 +130,32 @@ class Probe(unittest.TestCase):
         for check in ("static-keys", "identity", "pod-identity", "sqs-own", "sqs-other-environment", "sqs-other-service",
                       "s3-write", "s3-read", "s3-delete", "s3-other-environment", "s3-other-service", "s3-cleanup"):
             self.assertIn(check, r)
-        self.assertEqual(r["s3-cleanup"][0], "note")  # no version permissions: left to the lifecycle rule
+        self.assertEqual(r["s3-cleanup"][0], "pass", r)
+
+    def test_cleanup_without_version_permissions_fails(self):
+        # The lifecycle rule is only a backstop: a role that cannot list the
+        # test prefix's versions leaves them behind, and that is a failure.
+        self.allow.remove(f"s3api list-object-versions linkly-orders-dev-{ACCT}/{PREFIX}")
+        r = self.run_probe()
+        self.assertEqual(r["s3-cleanup"][0], "fail", r)
+
+    def test_cleanup_runs_when_the_job_is_stopped(self):
+        # Kubernetes sends SIGTERM to the probe at the Job's deadline or when
+        # the Job is deleted; the versions it created must still be removed.
+        env = self.probe_env(FAKE_SLEEP_OP=f"s3api put-object linkly-access-test-dev-{ACCT}/{PREFIX}probe")
+        p = subprocess.Popen(["sh", PROBE], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        for _ in range(100):
+            with open(env["FAKE_CALLS"]) as fh:
+                if f"put-object --bucket linkly-access-test-dev-{ACCT}" in fh.read():
+                    break
+            time.sleep(0.05)
+        p.send_signal(signal.SIGTERM)
+        out, _ = p.communicate(timeout=30)
+        self.assertEqual(p.returncode, 143)
+        with open(env["FAKE_CALLS"]) as fh:
+            calls = fh.read()
+        self.assertIn(f"--key {PREFIX}probe --version-id v1", calls)
+        self.assertIn("RESULT s3-cleanup pass", out)
 
     def test_never_sends_receives_or_deletes_messages(self):
         self.run_probe()
@@ -183,6 +220,38 @@ class Probe(unittest.TestCase):
         self.allow += [f"s3api put-object linkly-access-test-dev-{ACCT}/*"]
         self.run_probe()
         self.assertEqual(self.failed(), ["s3-other-service"])
+
+    # --- an unexpectedly allowed write is undone, version by version ---------
+    def test_unexpected_write_in_a_versioned_bucket_is_removed(self):
+        canary = f"linkly-access-test-dev-{ACCT}"
+        self.allow += [f"s3api put-object {canary}/*", f"s3api delete-object {canary}/*"]
+        r = self.run_probe(FAKE_PUT_VERSION="v7")
+        self.assertEqual(self.failed(), ["s3-other-service"])
+        self.assertIn("removed again", r["s3-other-service"][1])
+        self.assertIn(f"s3api delete-object --bucket {canary} --key {PREFIX}probe --version-id v7", self.calls)
+
+    def test_unexpected_write_in_an_unversioned_bucket_is_removed(self):
+        other = f"linkly-orders-prod-{ACCT}"
+        self.allow += [f"s3api put-object {other}/*", f"s3api delete-object {other}/*"]
+        r = self.run_probe()
+        self.assertEqual(self.failed(), ["s3-other-environment"])
+        self.assertIn("removed again", r["s3-other-environment"][1])
+        self.assertIn(f"s3api delete-object --bucket {other} --key {PREFIX}probe\n", self.calls)
+
+    def test_unexpected_write_that_cannot_be_removed_says_so(self):
+        self.allow += [f"s3api put-object linkly-access-test-dev-{ACCT}/*"]
+        r = self.run_probe(FAKE_PUT_VERSION="v7")
+        self.assertEqual(self.failed(), ["s3-other-service"])
+        self.assertIn("could not be removed", r["s3-other-service"][1])
+
+    def test_impostor_unexpected_write_is_removed(self):
+        bucket = f"linkly-orders-dev-{ACCT}"
+        self.allow = [f"s3api put-object {bucket}/*", f"s3api delete-object {bucket}/*"]
+        r = self.run_probe(expect="none", arn=f"arn:aws:sts::{ACCT}:assumed-role/linkly-eks-node/i-0123",
+                           FAKE_PUT_VERSION="v3")
+        self.assertEqual(r["s3-write"][0], "fail")
+        self.assertIn(f"s3api delete-object --bucket {bucket} --key {PREFIX}probe --version-id v3", self.calls)
+        self.assertNotIn("s3-cleanup", r)
 
     def test_object_read_back_mismatch_fails(self):
         self.allow.remove(f"s3api get-object linkly-orders-dev-{ACCT}/*")
@@ -285,9 +354,9 @@ sys.exit(rc)
 
 # Every check eid-python-demo (dev and prod, queue and bucket) needs in dev.
 SERVICE_CHECKS = ("static-keys", "identity", "pod-identity", "sqs-own", "sqs-other-environment", "sqs-other-service",
-                  "s3-write", "s3-read", "s3-delete", "s3-other-environment", "s3-other-service")
+                  "s3-write", "s3-read", "s3-delete", "s3-other-environment", "s3-other-service", "s3-cleanup")
 IMPOSTOR_CHECKS = ("static-keys", "identity", "sqs-own", "sqs-other-environment", "s3-write", "s3-other-environment")
-SERVICE_OK = "\n".join(f"RESULT {c} pass ok" for c in SERVICE_CHECKS) + "\nRESULT s3-cleanup note lifecycle\n"
+SERVICE_OK = "\n".join(f"RESULT {c} pass ok" for c in SERVICE_CHECKS) + "\n"
 IMPOSTOR_OK = "\n".join(f"RESULT {c} pass denied" for c in IMPOSTOR_CHECKS) + "\n"
 
 
@@ -381,7 +450,7 @@ class Driver(unittest.TestCase):
         self.run_driver(mode="failed")
         self.assert_fails_cleanly("failed")
         self.assertIn("BackoffLimitExceeded", self.report["error"])
-        self.assertEqual(len(self.report["jobs"]["service"]), len(SERVICE_CHECKS) + 1)  # results kept for the report
+        self.assertEqual(len(self.report["jobs"]["service"]), len(SERVICE_CHECKS))  # results kept for the report
 
     def test_deadline_exceeded_job_fails(self):
         self.run_driver(mode="deadline")
@@ -436,13 +505,24 @@ class Driver(unittest.TestCase):
         self.run_driver(logs={"service": SERVICE_OK, "impostor": IMPOSTOR_OK + "RESULT s3-read pass ok\n"})
         self.assert_fails_cleanly("unexpected")
 
-    def test_cleanup_result_is_reported_but_optional(self):
+    def test_cleanup_result_is_required(self):
+        # TEAMBRAVO-117: object versions and delete markers must be removed by
+        # the test itself; the lifecycle rule is only a backstop.
         self.run_driver(logs={"service": without(SERVICE_OK, "s3-cleanup"), "impostor": IMPOSTOR_OK})
-        self.assertEqual(self.rc, 0, self.report)
+        self.assert_fails_cleanly("did not report ['s3-cleanup']")
 
-    def test_cleanup_failure_fails(self):
-        self.run_driver(logs={"service": SERVICE_OK.replace("s3-cleanup note", "s3-cleanup fail"), "impostor": IMPOSTOR_OK})
-        self.assert_fails_cleanly("s3-cleanup")
+    def test_cleanup_failure_or_note_fails(self):
+        for outcome in ("fail", "note"):
+            self.run_driver(logs={"service": SERVICE_OK.replace("s3-cleanup pass", f"s3-cleanup {outcome}"),
+                                  "impostor": IMPOSTOR_OK})
+            self.assert_fails_cleanly("s3-cleanup")
+
+    def test_queue_only_request_needs_no_cleanup_check(self):
+        required, _ = vsa.required_checks(dict(REQUEST, bucket=False), "eid-python-demo", "dev")
+        self.assertNotIn("s3-cleanup", required["service"])
+        required, _ = vsa.required_checks(REQUEST, "eid-python-demo", "dev")
+        self.assertIn("s3-cleanup", required["service"])
+        self.assertNotIn("s3-cleanup", required["impostor"])
 
     def test_report_lists_the_required_matrix(self):
         r = self.run_driver()
