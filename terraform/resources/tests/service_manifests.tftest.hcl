@@ -40,7 +40,7 @@ run "access_tests_disabled_by_default" {
   }
 
   assert {
-    condition = length(module.access_test_queue) == 0 && length(module.access_test_bucket) == 0 && length(module.access_test_access) == 0
+    condition     = length(module.access_test_queue) == 0 && length(module.access_test_bucket) == 0 && length(module.access_test_access) == 0
     error_message = "Disabled access tests must not create queues, a bucket or Pod Identity roles."
   }
 }
