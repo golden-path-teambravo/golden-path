@@ -9,17 +9,20 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 
 class CreationTokenTest(unittest.TestCase):
-    def test_creation_scope_is_explicit_and_publisher_stays_per_service(self):
+    def test_creation_inherits_installation_scope_and_publisher_stays_per_service(self):
         workflow = yaml.safe_load((ROOT / '.github/workflows/service-repository.yml').read_text())
         steps = workflow['jobs']['create']['steps']
         creation = next(x for x in steps if x.get('id') == 'create-token')['with']
         self.assertEqual({k:v for k,v in creation.items() if k.startswith('permission-')},
-                         {'permission-administration':'write','permission-metadata':'read'})
+                         {})
         self.assertNotIn('repositories', creation)
         self.assertEqual(creation['owner'], '${{ env.ORG }}')
         guard = next(i for i,x in enumerate(steps) if x['name'] == 'Check Repository Creation Access')
         create = next(i for i,x in enumerate(steps) if x.get('id') == 'create-repository')
         self.assertLess(guard, create)
+        self.assertNotIn('skip-token-revoke', creation)
+        self.assertEqual(next(x for x in steps if x.get('id') == 'create-token')['uses'],
+                         'actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc')
         publishing = next(x for x in steps if x.get('id') == 'publish-token')['with']
         self.assertEqual(publishing['repositories'], '${{ steps.request.outputs.service }}')
 

@@ -39,7 +39,7 @@ Neither app has webhooks.
 
 This happens for each approved request and uses two separate tokens, because a token cannot be limited to a repository that does not exist yet.
 
-1. **Create:** the creation token explicitly requests only Administration write and Metadata read. The pinned token action does not support the newer Repository creation input, so this stage uses the API's supported Administration write alternative. Contents, Workflows, Actions, Members and other permissions are not granted to this token. It is limited to the publisher installation's selected repositories, never all organisation repositories. A metadata preflight refuses an installation with no repositories before attempting creation. The separate publishing token below still uses the new service repository only. This creation token can administer existing selected service repositories; the workflow never uses that capability except to create repositories, and the ownership checks still apply.
+1. **Create:** the creation token inherits the publisher installation's approved permissions, using the pinned token action with the organisation owner and no repository or permission overrides. Live probes found that narrowed tokens could create repositories but did not attach the App to them; the inherited-permission token created the repository, attached the App and allowed a fresh repository-scoped publishing token. The installation still uses **Only select repositories**, never All repositories, and excludes both platform repositories. The token is broader than the publishing token: it carries the App's existing Administration, Contents, Workflows and other approved permissions on its selected repositories. It is a short-lived setup credential used only after independent request approval in the protected self-service environment, and revoked at job end. The metadata preflight still rejects an empty installation. No PAT or additional App permission is introduced.
 2. **Check:** the workflow stops if the name is a platform repository (`golden-path`, `golden-path-gitops`). If a repository with that name already exists, the workflow continues only if the publisher app has access to it and its description names this request's issue number, which means an earlier run of the same request created it. Otherwise it stops, so a request never takes over a repository it did not create. Each later step checks whether its work is already done, so a failed setup resumes where it stopped.
 3. **Publish and govern:** a second token, limited to the new repository only, with `contents`, `workflows` and `administration` write, pushes the template, adds `CODEOWNERS` and applies the branch protection.
 4. **Propose deployment:** a `teambravo-gitops` token, limited to `golden-path-gitops`, opens the PR with the service's values.
@@ -88,7 +88,7 @@ A test workflow, run once setup is done, records:
 | Test | Expected |
 | --- | --- |
 | Creation token creates a test repository | Allowed |
-| Creation token tries to write code or workflows in an existing repository | Denied: no Contents or Workflows permission |
+| Creation token tries to access either platform repository | Denied: neither platform repo is selected |
 | Publishing token, limited to the test repository, pushes the template including `.github/workflows/ci.yml` | Allowed |
 | Publishing token, limited to the test repository, tries to write to `golden-path` | Denied |
 | `teambravo-gitops` token opens a draft PR in `golden-path-gitops` | Allowed |
@@ -111,3 +111,11 @@ Deleting every selected test/service repository leaves the installation with zer
 To recover, an organisation owner creates the empty private `linkly-provisioning-anchor` repository and selects it in the existing publisher installation. Keep existing service selections; do not select `golden-path`, `golden-path-gitops`, or All repositories. No new App permission is needed. Keep the anchor empty and exclude it from demo cleanup. After the workflow change merges, an independent approver retries the original request.
 
 Live acceptance: create two differently named services consecutively without installation changes between them, verify both publishing tokens target only their service, retry one request without duplication, delete both demo services while keeping the anchor, and create a third fresh service. Offline tests do not establish this live acceptance.
+
+## Automatic publisher access (request #142)
+
+Request #142 exposed a second failure after the anchor repair: a token narrowed to Administration write and Metadata read created the repository, but the App installation lookup returned 404, preventing its repository-scoped publishing token. Live disposable-repository probes reproduced the missing attachment with narrowed token variants. The inherited-permission creation token successfully attached the App and minted the fresh publishing token without manual repository selection. The workflow therefore retains the standard token-action installation scope for creation; publishing and governance still use the separate token scoped to the service name.
+
+For a repository stranded by the old path, do not grant access to arbitrary existing repositories on retry. If the repo is completely empty and its description matches this request, an organisation owner can remove that disposable repo once and retry the same issue. If it contains any code or a saved repository-created progress entry, preserve it and investigate before recovery. This is repair of the old failed test, not a per-service setup requirement.
+
+Final acceptance must still cover two real service requests, publishing, GitOps registration and retry. Successful diagnostic token probes alone do not establish the full app-deployment flow.
