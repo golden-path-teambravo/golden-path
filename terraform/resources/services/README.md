@@ -70,3 +70,7 @@ applies once the PR has an independent approval on its final commit. Pod
 Identity associations need the EKS cluster, so merge PRs that request a queue
 or bucket only during an agreed testing window when EKS is running. An
 image-only service (no queue or bucket) does not touch EKS.
+
+## Temporary access tests
+
+Access-test infrastructure is disabled by default. Set `enable_access_test_resources = true` only for a scheduled live acceptance test with a running EKS cluster. Return it to `false` and apply after testing; empty the test bucket first if it contains objects or old versions. These fixtures are separate from requested service manifests.
