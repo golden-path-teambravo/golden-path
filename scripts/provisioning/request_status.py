@@ -22,12 +22,15 @@ LABELS = {
     "infrastructure_applied": "AWS infrastructure applied",
     "image_published": "Initial image published",
     "gitops_pr_created": "Initial GitOps PR",
+    "deployment_verified": "Deployment verified in the cluster",
+    "access_verified": "AWS access verified",
 }
 
 PHASES = {
     "setup": "Service repository setup",
     "resources": "AWS infrastructure request",
     "gitops": "Initial GitOps proposal",
+    "verification": "Release verification",
 }
 
 FAILURES = {
@@ -66,6 +69,10 @@ FAILURES = {
     "gitops": (
         "The initial GitOps proposal could not be created or verified.",
         "Check the workflow run, published image reference and GitOps validation. Resume the GitOps proposal after correction.",
+    ),
+    "verification": (
+        "The in-cluster release checks did not pass.",
+        "Open the linked check run for the failed check and its diagnostics, fix the service or its request, and release again.",
     ),
 }
 

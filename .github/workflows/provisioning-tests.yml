@@ -13,6 +13,7 @@ on:
       - ".github/workflows/sync-service-images.yml"
       - ".github/workflows/reusable-gitops-update.yml"
       - ".github/workflows/provisioning-tests.yml"
+      - ".github/workflows/record-verification.yml"
 
 permissions:
   contents: read
