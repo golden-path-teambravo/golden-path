@@ -7,7 +7,9 @@ from pathlib import Path
 import yaml
 
 from scripts.provisioning.gitops_values import (
+    CLUSTER_ISSUER,
     generate_values,
+    service_host,
     write_values,
 )
 from scripts.provisioning.service_request import SIZES
@@ -91,6 +93,38 @@ class TestGitOpsValues(unittest.TestCase):
             values["readinessProbe"]["httpGet"]["path"],
             "/healthz",
         )
+
+    def test_web_service_gets_an_owned_https_host(self):
+        values = self.generate()
+        expected = {
+            "dev": "example-service.links.dev.project-hub.click",
+            "prod": "example-service.links.project-hub.click",
+        }
+
+        for environment, host in expected.items():
+            ingress = values[environment]["ingress"]
+            self.assertTrue(ingress["enabled"])
+            self.assertEqual(ingress["className"], "traefik")
+            self.assertEqual(ingress["hosts"], [{"host": host, "paths": [{"path": "/", "pathType": "Prefix"}]}])
+            self.assertEqual(ingress["tls"], [{"hosts": [host], "secretName": "example-service-tls"}])
+            self.assertEqual(ingress["annotations"], {"cert-manager.io/cluster-issuer": CLUSTER_ISSUER})
+
+    def test_ingress_has_no_annotations_the_platform_forbids(self):
+        # The admission policy and validator refuse these; DNS names come from the hosts.
+        for values in self.generate().values():
+            for key in values["ingress"]["annotations"]:
+                self.assertFalse(key.startswith("external-dns.alpha.kubernetes.io/"))
+                self.assertNotEqual(key, "kubernetes.io/ingress.class")
+
+    def test_longest_service_name_still_makes_a_valid_host(self):
+        self.config["service"] = "a" * 40
+        self.repository = self.repository.replace("example-service", "a" * 40)
+
+        for environment, values in self.generate().items():
+            host = values["ingress"]["hosts"][0]["host"]
+            self.assertEqual(host, service_host("a" * 40, "links", environment))
+            self.assertTrue(all(len(label) <= 63 for label in host.split(".")))
+            self.assertLessEqual(len(host), 253)
 
     def test_invalid_digest_is_rejected(self):
         self.digest = "latest"
