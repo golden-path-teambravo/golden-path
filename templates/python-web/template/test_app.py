@@ -1,5 +1,6 @@
 import io
 import json
+import socket
 import threading
 import unittest
 import urllib.error
@@ -109,6 +110,45 @@ class LoggingTest(ServerTest):
     def test_not_found_is_logged(self):
         [line] = self.logged("/missing")
         self.assertEqual(line["status"], 404)
+
+
+class ErrorResponseLoggingTest(ServerTest):
+    """Imad's #137 review: responses http.server sends itself are logged too."""
+
+    def send(self, method):
+        request = urllib.request.Request(self.base_url + "/?token=secret-value", method=method)
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            try:
+                with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+                    status, headers = response.status, response.headers
+            except urllib.error.HTTPError as error:
+                with error:
+                    status, headers = error.code, error.headers
+        return status, headers, [json.loads(line) for line in out.getvalue().splitlines()]
+
+    def test_unsupported_methods_are_logged_with_a_request_id(self):
+        for method in ("POST", "HEAD", "DELETE"):
+            with self.subTest(method=method):
+                status, headers, lines = self.send(method)
+                self.assertEqual(status, 501)
+                [line] = lines
+                self.assertEqual((line["method"], line["path"], line["status"]), (method, "/", 501))
+                self.assertEqual(line["level"], "ERROR")
+                self.assertRegex(line["request_id"], r"^[0-9a-f]{32}$")
+                self.assertEqual(headers["X-Request-Id"], line["request_id"])
+                self.assertNotIn("secret-value", json.dumps(line))
+
+    def test_malformed_request_is_logged(self):
+        host, port = self.server.server_address[:2]
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            with socket.create_connection((host, port), timeout=TIMEOUT_SECONDS) as conn:
+                conn.sendall(b"GARBAGE\r\n\r\n")
+                reply = conn.recv(4096).decode("latin-1")
+        self.assertTrue(reply.startswith("HTTP/1.0 400"), reply)
+        [line] = [json.loads(l) for l in out.getvalue().splitlines()]
+        self.assertEqual((line["status"], line["path"], line["method"]), (400, "", None))
+        self.assertRegex(line["request_id"], r"^[0-9a-f]{32}$")
+        self.assertIn(f"X-Request-Id: {line['request_id']}", reply)
 
 
 class LogFunctionTest(unittest.TestCase):
