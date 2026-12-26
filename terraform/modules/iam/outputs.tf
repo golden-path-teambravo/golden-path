@@ -116,3 +116,12 @@ output "external_dns_role_arn" {
     aws_iam_role_policy.external_dns
   ]
 }
+
+output "slack_webhook_reader_role_arn" {
+  description = "ARN of the Slack webhook reader IAM role"
+  value       = one(aws_iam_role.slack_webhook_reader[*].arn)
+
+  depends_on = [
+    aws_iam_role_policy.slack_webhook_reader
+  ]
+}
