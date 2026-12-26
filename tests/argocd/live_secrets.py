@@ -13,7 +13,11 @@ live = {}
 files = [f for f in os.listdir(applied) if f.endswith(".stdin")]
 for f in sorted(files, key=lambda f: int(f.split(".")[0])):
     obj = yaml.safe_load(open(os.path.join(applied, f), encoding="utf-8"))
-    if isinstance(obj, dict) and obj.get("kind") == "Secret":
+    if (
+        isinstance(obj, dict)
+        and obj.get("kind") == "Secret"
+        and obj.get("metadata", {}).get("namespace") == "argocd"
+    ):
         live[obj["metadata"]["name"]] = obj
 extra = os.environ.get("FAKE_EXTRA_SECRETS")
 if extra:
