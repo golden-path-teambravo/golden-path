@@ -222,6 +222,9 @@ jobs:
               echo "Created $ORG/$SERVICE"
               exit 0
             fi
+            python3 -m scripts.provisioning.github_error "$RUNNER_TEMP/create.json" \
+              --status "$status" --curl-code "$code"
+
             if [[ "$code" == 0 && "$status" == 422 ]]; then
               echo "$ORG/$SERVICE may already exist; checking ownership."
               exit 0
