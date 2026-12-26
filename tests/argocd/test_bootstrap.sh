@@ -43,7 +43,10 @@ pass=0; failn=0
 
 new_case() { # name
   C="$W/$1"; mkdir -p "$C/repo/scripts" "$C/repo/kubernetes" "$C/applied" "$C/fix/tree/platform" "$C/fix/tree/argocd"
-  cp "$WT/scripts/bootstrap-argocd.sh" "$WT/scripts/argocd_admin_policy.py" "$C/repo/scripts/"
+  cp "$WT/scripts/bootstrap-argocd.sh" \
+    "$WT/scripts/argocd_admin_policy.py" \
+    "$WT/scripts/slack_webhook_secret.py" \
+    "$C/repo/scripts/"
   cp -r "$WT/kubernetes/argocd" "$C/repo/kubernetes/"
   printf '# test pin\n%s\n' "$REV" >"$C/repo/kubernetes/argocd/gitops-revision"
   cp -r "$NSDIR" "$C/fix/tree/platform/namespaces"
@@ -74,6 +77,7 @@ run_case() {
   : >"$C/log"
   env PATH="$T/fakes:$PATH" LOG="$C/log" FIX="$C/fix" APPLIED="$C/applied" PYTHON="$PYTHON" \
     AWS_ACCOUNT_ID=111122223333 CLUSTER_NAME=linkly-eks AWS_REGION=eu-west-2 \
+    SLACK_WEBHOOK_READER_PROFILE=linkly-slack-webhook-reader \
     GITOPS_SSH_KEY_FILE="$W/testkey" \
     bash ${TRACE:+-x} "$C/repo/scripts/bootstrap-argocd.sh" >"$C/out" 2>&1
   echo $? >"$C/rc"
@@ -131,20 +135,27 @@ order="$(for f in $(ls "$C/applied" | grep -v '\.args$' | sort -n); do
     *projects.json) echo proj;;
     *applicationsets.json) echo sets;;
     *.stdin)
-      grep -q '^kind: Secret' "$C/applied/$f" && echo secret || echo cm;;
+      if grep -q '"name": "slack-webhooks"' "$C/applied/$f"; then
+        echo slack-secret
+      elif grep -q '^kind: Secret' "$C/applied/$f"; then
+        echo secret
+      else
+        echo cm
+      fi
+      ;;
   esac
 done | tr '\n' ' ')"
 
 ok "resources applied in the expected order ($order)" '
-  [[ "$order" == "ns mon-ns proj secret secret secret sets mon-app cm " ]]'
+  [[ "$order" == "ns mon-ns slack-secret proj secret secret secret sets mon-app cm " ]]'
 
 ok "helm install before the first apply" 'awk "/^helm upgrade/{h=NR} /apply/{if(!a)a=NR} END{exit !(h && h<a)}" "$C/log"'
 forced() { local f; f="$(basename "$(ls "$C"/applied/*."$1" | head -1)")"; grep -q -- --force-conflicts "$C/applied/${f%%.*}.args"; }
 ok "projects forced, namespaces and applicationsets not" 'forced projects.json && ! forced namespaces.json && ! forced applicationsets.json'
-ok "all applies use server-side apply as bootstrap-argocd" '[[ $(grep -l -- "--server-side --field-manager=bootstrap-argocd" "$C"/applied/*.args | wc -l) == 9 ]]'
-sec="$(stdin_n 1)"
-sec2="$(stdin_n 2)"
-sec3="$(stdin_n 3)"
+ok "all applies use server-side apply as bootstrap-argocd" '[[ $(grep -l -- "--server-side --field-manager=bootstrap-argocd" "$C"/applied/*.args | wc -l) == 10 ]]'
+sec="$(stdin_n 2)"
+sec2="$(stdin_n 3)"
+sec3="$(stdin_n 4)"
 
 ok "repo Secret is scoped to project dev and labelled" 'grep -q "^  name: gitops-repo$" "$sec" && grep -q "project: ZGV2" "$sec" && grep -q "argocd.argoproj.io/secret-type: repository" "$sec" && grep -q "managed-by: bootstrap-argocd" "$sec"'
 ok "prod repo Secret is scoped to project prod and labelled" 'grep -q "^  name: gitops-repo-prod$" "$sec2" && grep -q "project: cHJvZA==" "$sec2" && grep -q "argocd.argoproj.io/secret-type: repository" "$sec2" && grep -q "managed-by: bootstrap-argocd" "$sec2"'
@@ -165,7 +176,7 @@ ok "monitoring repository Secret uses the same URL and deploy key" '
 ok "both Secrets for the GitOps repository, same key file" 'u=$(sed -n "s/^  url: //p" "$sec"); [[ -n $u && $u == $(sed -n "s/^  url: //p" "$sec2") ]] && [[ $(sed -n "s/^  sshPrivateKey: //p" "$sec") == $(sed -n "s/^  sshPrivateKey: //p" "$sec2") ]]'
 ok "no last-applied annotation holding the key" '! grep -q last-applied-configuration "$sec" "$sec2" "$sec3"'
 ok "four AppProjects approved" 'grep -q "projects: 4 object(s) approved" "$C/out" && grep -q " prod$" <("$PYTHON" -c "import json,sys;[print(o[\"kind\"],o[\"metadata\"][\"name\"]) for o in json.load(open(sys.argv[1]))[\"items\"]]" "$(ls "$C"/applied/*projects.json)")'
-ok "credentials checked before Helm, and again before the ApplicationSets" 'awk "/get secrets/{g[++n]=NR} /^helm upgrade/{h=NR} / apply .*applicationsets.json/{s=NR} / apply .*-f -/{if(++k==3)p=NR} END{exit !(n==2 && g[1]<h && p<g[2] && g[2]<s)}" "$C/log"'
+ok "credentials checked before Helm, and again before the ApplicationSets" 'awk "/get secrets/{g[++n]=NR} /^helm upgrade/{h=NR} / apply .*applicationsets.json/{s=NR} / apply .*-f -/{if(++k==4)p=NR} END{exit !(n==2 && g[1]<h && p<g[2] && g[2]<s)}" "$C/log"'
 
 ok "credential check output (0 managed before, 3 after)" '
   grep -q "repository Secrets: 0 managed, 0 other" "$C/out" &&
@@ -548,10 +559,151 @@ new_case secrets_unreadable; export FAKE_SECRETS_ERROR=1; run_case; unset FAKE_S
 ok "repository Secrets cannot be listed: refused before Helm" '[[ $(rc) != 0 ]] && ! grep -q "^helm upgrade" "$C/log" && [[ -z "$(ls "$C/applied")" ]] && grep -q "repository credentials in argocd are not as expected" "$C/out"'
 
 new_case secret_lost; export FAKE_DROP_SECRET=gitops-repo-prod; run_case; unset FAKE_DROP_SECRET
-ok "prod Secret absent after apply: stops before the ApplicationSets" '[[ $(rc) != 0 ]] && grep -q "missing after apply: gitops-repo-prod" "$C/out" && [[ -z "$(ls "$C"/applied/*applicationsets.json 2>/dev/null)" ]] && [[ $(ls "$C"/applied/*.stdin | wc -l) == 3 ]]'
+ok "prod Secret absent after apply: stops before the ApplicationSets" '[[ $(rc) != 0 ]] && grep -q "missing after apply: gitops-repo-prod" "$C/out" && [[ -z "$(ls "$C"/applied/*applicationsets.json 2>/dev/null)" ]] && [[ $(ls "$C"/applied/*.stdin | wc -l) == 4 ]]'
 
 # Wrong account: AWS is asked, but nothing is installed or applied.
 new_case wrongacct; export FAKE_ACCOUNT=999999999999; run_case; unset FAKE_ACCOUNT
 ok "wrong AWS account: refused, nothing installed or applied" '[[ $(rc) != 0 ]] && grep -q "expected 111122223333" "$C/out" && ! grep -qE "^(helm upgrade|kubectl)" "$C/log" && [[ -z "$(ls "$C/applied")" ]]'
+
+slack_secret_check() {
+  "$PYTHON" - "$C/applied" "$1" <<'PY'
+import base64
+import json
+import sys
+from pathlib import Path
+
+directory = Path(sys.argv[1])
+version = sys.argv[2]
+
+files = sorted(
+    directory.glob("*.stdin"),
+    key=lambda path: int(path.name.split(".")[0]),
+)
+
+secret = None
+
+for path in files:
+    try:
+        obj = json.loads(path.read_text())
+    except ValueError:
+        continue
+
+    if obj.get("metadata", {}).get("name") == "slack-webhooks":
+        secret = obj
+
+assert secret is not None
+assert secret["kind"] == "Secret"
+assert secret["metadata"]["namespace"] == "monitoring"
+assert secret["type"] == "Opaque"
+
+keys = {
+    "platform", "links", "analytics", "accounts",
+    "growth", "integrations", "mobile",
+}
+
+assert set(secret["data"]) == keys
+
+for key in keys:
+    expected = f"https://example.invalid/slack-test-{version}-{key}"
+    actual = base64.b64decode(secret["data"][key]).decode()
+    assert actual == expected
+PY
+}
+
+new_case slack_recovery
+run_case
+
+ok "Slack recovery: bootstrap succeeds" '[[ $(rc) == 0 ]]'
+ok "Slack recovery: all seven webhook values restored" 'slack_secret_check initial'
+
+FAKE_SLACK_VERSION=updated run_case
+
+ok "Slack recovery: bootstrap rerun succeeds" '[[ $(rc) == 0 ]]'
+ok "Slack recovery: updated credentials reconciled" 'slack_secret_check updated'
+ok "Slack recovery: no resources deleted" '! grep -q " delete " "$C/log"'
+
+slack_credentials_not_logged() {
+  "$PYTHON" - "$C" <<'PY'
+import base64
+import sys
+from pathlib import Path
+
+directory = Path(sys.argv[1])
+
+files = [
+    directory / "out",
+    directory / "log",
+    *directory.glob("applied/*.args"),
+]
+
+keys = (
+    "platform", "links", "analytics", "accounts",
+    "growth", "integrations", "mobile",
+)
+
+for path in files:
+    content = path.read_bytes()
+
+    for version in ("initial", "updated"):
+        for key in keys:
+            value = f"https://example.invalid/slack-test-{version}-{key}".encode()
+            assert value not in content
+            assert base64.b64encode(value) not in content
+PY
+}
+
+new_case slack_trace
+TRACE=1 run_case
+
+ok "Slack recovery: traced bootstrap succeeds" '[[ $(rc) == 0 ]]'
+ok "Slack recovery: credentials absent from trace, logs and arguments" 'slack_credentials_not_logged'
+
+slack_preflight_failed() {
+  [[ $(rc) != 0 ]] &&
+    ! grep -qE '^(aws eks update-kubeconfig|helm upgrade|kubectl)' "$C/log" &&
+    [[ -z "$(ls "$C/applied")" ]]
+}
+
+new_case slack_wrong_role
+FAKE_SLACK_READER_ARN="arn:aws:sts::111122223333:assumed-role/wrong-role/test" run_case
+
+ok "Slack recovery: incorrect reader role rejected" '
+  slack_preflight_failed &&
+  grep -q "not using the expected IAM role" "$C/out"'
+
+new_case slack_retrieval_failure
+FAKE_SLACK_ERROR=1 run_case
+
+ok "Slack recovery: retrieval failure stops bootstrap" '
+  slack_preflight_failed &&
+  grep -q "could not retrieve Slack webhook credentials" "$C/out"'
+
+new_case slack_missing_key
+FAKE_SLACK_MODE=missing run_case
+
+ok "Slack recovery: missing key rejected" '
+  slack_preflight_failed &&
+  grep -q "missing or invalid Slack webhook value: mobile" "$C/out"'
+
+new_case slack_empty_value
+FAKE_SLACK_MODE=empty run_case
+
+ok "Slack recovery: empty value rejected" '
+  slack_preflight_failed &&
+  grep -q "missing or invalid Slack webhook value: mobile" "$C/out"'
+
+new_case slack_extra_key
+FAKE_SLACK_MODE=extra run_case
+
+ok "Slack recovery: unexpected key rejected" '
+  slack_preflight_failed &&
+  grep -q "unexpected keys" "$C/out"'
+
+new_case slack_malformed_json
+FAKE_SLACK_MODE=malformed run_case
+
+ok "Slack recovery: malformed JSON rejected" '
+  slack_preflight_failed &&
+  grep -q "invalid JSON" "$C/out"'
 
 echo; echo "$pass passed, $failn failed"; [[ $failn == 0 ]]
