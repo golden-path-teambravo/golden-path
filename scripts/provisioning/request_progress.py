@@ -14,6 +14,7 @@ MARKER = "<!-- linkly-request-progress:v1 -->"
 
 SERVICE = r"[a-z](?:[a-z0-9]|-(?=[a-z0-9])){2,39}"
 ORG_URL = re.escape("https://github.com/golden-path-teambravo")
+TEAMS = r"(?:accounts|analytics|growth|integrations|links|mobile)"
 
 REFERENCE_PATTERNS = {
     "request_validated": r"sha256:[a-f0-9]{64}",
@@ -55,6 +56,14 @@ REFERENCE_PATTERNS = {
 
     "access_verified":
         rf"{ORG_URL}/golden-path-gitops/runs/[1-9][0-9]*",
+
+    # The service's public URL answered over verified HTTPS from outside the
+    # cluster (TEAMBRAVO-121). Only the squad-owned host of that service.
+    "dev_url_ready":
+        rf"https://{SERVICE}\.{TEAMS}\.dev\.project-hub\.click/",
+
+    "prod_url_ready":
+        rf"https://{SERVICE}\.{TEAMS}\.project-hub\.click/",
 }
 
 

@@ -24,7 +24,21 @@ LABELS = {
     "gitops_pr_created": "Initial GitOps PR",
     "deployment_verified": "Deployment verified in the cluster",
     "access_verified": "AWS access verified",
+    "dev_url_ready": "App URL (dev)",
+    "prod_url_ready": "App URL (prod)",
 }
+
+# Shown as the next action while a web service's URL is not working yet
+# (TEAMBRAVO-121). After URL_WAIT_SECONDS the same cause becomes a failure.
+WAITING = {
+    "url_dns": "The service is deployed. Waiting for its DNS record to be published (usually a few minutes).",
+    "url_certificate": "The service is deployed and its DNS record exists. Waiting for its HTTPS certificate to be issued.",
+    "url_routing": "The service is deployed with DNS and HTTPS in place. Waiting for its health check to answer through the load balancer.",
+}
+
+# Only the URL rows are hidden until recorded: workers and dev-only services
+# never get some of them.
+OPTIONAL_STEPS = {"resource_request_created", "dev_url_ready", "prod_url_ready"}
 
 PHASES = {
     "setup": "Service repository setup",
@@ -73,6 +87,18 @@ FAILURES = {
     "verification": (
         "The in-cluster release checks did not pass.",
         "Open the linked check run for the failed check and its diagnostics, fix the service or its request, and release again.",
+    ),
+    "url_dns": (
+        "The service's public host name still does not resolve.",
+        "Check that its Ingress exists in the GitOps values and that ExternalDNS is running and owns the project zone. The URL is checked again after each release.",
+    ),
+    "url_certificate": (
+        "The service's HTTPS certificate is not valid.",
+        "Check that the Let's Encrypt ClusterIssuer is active and the service's Certificate is Ready in cert-manager. The URL is checked again after each release.",
+    ),
+    "url_routing": (
+        "The service's URL does not return a healthy answer through the load balancer.",
+        "Check that Traefik routes the host and that the service answers on /healthz. The URL is checked again after each release.",
     ),
 }
 
@@ -139,11 +165,18 @@ def next_action(done):
         return "Infrastructure is applied and the service repository's CI was started to publish the first image. If it fails, check the CI run in the service repository."
     if "gitops_pr_created" not in done:
         return "Propose initial GitOps values using the verified image digest."
+    if "dev_url_ready" in done:
+        live = f"Your service is live in dev at {done['dev_url_ready']}"
+        if "prod_url_ready" in done:
+            live += f" and in prod at {done['prod_url_ready']}"
+        return live + "."
     return "Review the initial GitOps PR if still open. After merge, use Argo CD to check sync and health. PR creation alone does not confirm deployment."
 
 
-def render_status(issue, progress, phase, outcome, reason, run_id, dashboard=""):
+def render_status(issue, progress, phase, outcome, reason, run_id, dashboard="", waiting=None):
     if (
+        waiting is not None and waiting not in WAITING
+    ) or (
         not isinstance(issue, int) or isinstance(issue, bool) or issue < 1
         or progress.get("issue") != issue
         or phase not in PHASES
@@ -171,7 +204,7 @@ def render_status(issue, progress, phase, outcome, reason, run_id, dashboard="")
         "| --- | --- | --- |",
     ]
     for step, label in LABELS.items():
-        if step == "resource_request_created" and step not in done:
+        if step in OPTIONAL_STEPS and step not in done:
             continue
         reference = done.get(step)
         if reference is None:
@@ -183,6 +216,8 @@ def render_status(issue, progress, phase, outcome, reason, run_id, dashboard="")
             display = f"`{reference.removeprefix('team:')}`"
         elif step == "image_published":
             display = "Verified image digest"
+        elif step in ("dev_url_ready", "prod_url_ready"):
+            display = f"[{reference}]({reference})"
         else:
             display = f"[Open]({reference})"
         lines.append(f"| {label} | Recorded | {display} |")
@@ -193,6 +228,8 @@ def render_status(issue, progress, phase, outcome, reason, run_id, dashboard="")
         lines.extend([f"**Reason:** {failure}", "", action])
     elif outcome == "cancelled":
         lines.append("The workflow was cancelled. Review the saved steps and ask an authorised approver to use `/retry` to resume incomplete setup.")
+    elif waiting is not None:
+        lines.append(WAITING[waiting])
     else:
         lines.append(next_action(done))
 
@@ -239,7 +276,7 @@ def find_status(issue):
     return matches[0] if matches else None
 
 
-def update_status(issue, phase, outcome, reason, run_id, dashboard=""):
+def update_status(issue, phase, outcome, reason, run_id, dashboard="", waiting=None):
     if not isinstance(issue, int) or isinstance(issue, bool) or issue < 1:
         raise ValueError("Invalid issue")
     comment = find_status(issue)
@@ -247,7 +284,7 @@ def update_status(issue, phase, outcome, reason, run_id, dashboard=""):
     progress = read_progress(issue)
     if phase == "gitops" and not {"request_validated", "repository_created"} <= verified_steps(progress).keys():
         raise ValueError("GitOps status requires an existing verified service request")
-    body = render_status(issue, progress, phase, outcome, reason, run_id, dashboard)
+    body = render_status(issue, progress, phase, outcome, reason, run_id, dashboard, waiting)
     if comment is None:
         github_api(f"repos/{REPOSITORY}/issues/{issue}/comments", method="POST", payload={"body": body})
     elif comment["body"] != body:
