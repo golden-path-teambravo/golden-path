@@ -70,6 +70,23 @@ PSA_LEVELS = {"baseline", "restricted"}
 APPSET_ENVS = {"dev-services": "dev", "prod-services": "prod"}
 APPSET_SYNC_OPTIONS = ["CreateNamespace=false", "FailOnSharedResource=true"]
 
+# Kubernetes and API versions Helm renders prod with (TEAMBRAVO-119). Argo CD
+# uses these instead of asking the cluster, and the GitOps approval check
+# renders every prod image with the same values, so a chart that chooses its
+# image from .Capabilities renders the same image in CI as in prod. Must match
+# argocd/applicationsets/prod-services.yaml in golden-path-gitops exactly.
+# Update together with the EKS version (terraform/platform kubernetes_version).
+PROD_HELM_KUBE_VERSION = "1.36.0"
+PROD_HELM_API_VERSIONS = [
+    "v1",
+    "v1/Service",
+    "v1/ServiceAccount",
+    "apps/v1",
+    "apps/v1/Deployment",
+    "networking.k8s.io/v1",
+    "networking.k8s.io/v1/Ingress",
+]
+
 # Exactly what the dev and prod projects may deploy: the kinds the shared chart creates.
 SERVICE_KINDS = [
     {"group": "", "kind": "Service"},
@@ -406,7 +423,9 @@ def check_source(src, where):
     only_keys(src, {"repoURL", "targetRevision", "path", "helm"}, where)
     need(src.get("path") == "charts/service", f"{where}: path must be charts/service")
     helm = src.get("helm") or {}
-    only_keys(helm, {"releaseName", "valueFiles"}, f"{where}.helm")
+    # kubeVersion and apiVersions are allowed only with the exact pinned prod
+    # values; expected_applicationset_spec() checks that below.
+    only_keys(helm, {"releaseName", "valueFiles", "kubeVersion", "apiVersions"}, f"{where}.helm")
     for vf in helm.get("valueFiles") or []:
         # .path.path is the generator's directory, which is always under services/.
         need(vf.startswith(("$values/services/", "$values/{{ .path.path }}/"))
@@ -425,12 +444,18 @@ def expected_applicationset_spec(env):
     without self-heal (TEAMBRAVO-119): the gate is the required independent
     approval check before merge, and a manual fix in prod is reported as drift,
     not reverted. Pruning is never automatic, and FailOnSharedResource stops a
-    sync that would take over another Application's resource.
+    sync that would take over another Application's resource. Prod renders
+    with the pinned Kubernetes and API versions (PROD_HELM_KUBE_VERSION,
+    PROD_HELM_API_VERSIONS); dev asks the cluster as before.
     """
     squad, basename, path = "{{ index .path.segments 1 }}", "{{ .path.basename }}", "{{ .path.path }}"
     source = {"repoURL": GITOPS_URL, "targetRevision": "main"}
     sync = {"syncOptions": list(APPSET_SYNC_OPTIONS)}
     sync["automated"] = {"enabled": True, "selfHeal": env == "dev", "prune": False}
+    helm = {"releaseName": basename, "valueFiles": [f"$values/{path}/values-{env}.yaml"]}
+    if env == "prod":
+        helm["kubeVersion"] = PROD_HELM_KUBE_VERSION
+        helm["apiVersions"] = list(PROD_HELM_API_VERSIONS)
     return {
         "goTemplate": True,
         "goTemplateOptions": ["missingkey=error"],
@@ -444,8 +469,7 @@ def expected_applicationset_spec(env):
             "spec": {
                 "project": env,
                 "sources": [
-                    dict(source, path="charts/service",
-                         helm={"releaseName": basename, "valueFiles": [f"$values/{path}/values-{env}.yaml"]}),
+                    dict(source, path="charts/service", helm=helm),
                     dict(source, ref="values"),
                 ],
                 "destination": {"server": IN_CLUSTER, "namespace": f"{squad}-{env}"},

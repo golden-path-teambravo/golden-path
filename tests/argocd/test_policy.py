@@ -271,6 +271,10 @@ expect("prod: reads only values-prod.yaml in the six squad folders", True,
 expect("prod: automatic sync without self-heal, FailOnSharedResource, no pruning (TEAMBRAVO-119)", True,
        (0 if P_T["spec"]["syncPolicy"] == {"automated": {"enabled": True, "selfHeal": False, "prune": False},
                                            "syncOptions": ["CreateNamespace=false", "FailOnSharedResource=true"]} else 1, P_T["spec"]["syncPolicy"]))
+expect("prod: Helm renders with the pinned Kubernetes and API versions (TEAMBRAVO-119)", True,
+       (0 if P_T["spec"]["sources"][0]["helm"].get("kubeVersion") == "1.36.0"
+        and "apps/v1/Deployment" in P_T["spec"]["sources"][0]["helm"].get("apiVersions", []) else 1,
+        P_T["spec"]["sources"][0]["helm"]))
 expect("dev: names, release, namespace and values file as before TEAMBRAVO-81", True,
        (0 if D_T["metadata"]["name"] == "{{ index .path.segments 1 }}-{{ .path.basename }}-dev"
         and D_T["spec"]["sources"][0]["helm"] == {"releaseName": "{{ .path.basename }}", "valueFiles": ["$values/{{ .path.path }}/values-dev.yaml"]}
@@ -326,6 +330,15 @@ for name, mut in [
     ("prod: Application name from the whole path", setp(["spec", "template", "metadata", "name"], "{{ .path.path }}")),
     ("prod: environment label dev", setp(["spec", "template", "metadata", "labels", "environment"], "dev")),
     ("prod: release name changed", setp(PSRC + ["releaseName"], "{{ index .path.segments 1 }}-{{ .path.basename }}")),
+    ("prod: pinned kubeVersion missing (Argo CD would ask the cluster)", delp(PSRC + ["kubeVersion"])),
+    ("prod: pinned apiVersions missing (Argo CD would ask the cluster)", delp(PSRC + ["apiVersions"])),
+    ("prod: a different kubeVersion", setp(PSRC + ["kubeVersion"], "1.30.0")),
+    ("prod: templated kubeVersion", setp(PSRC + ["kubeVersion"], "{{ .cluster.version }}")),
+    ("prod: an extra API version", setp(PSRC + ["apiVersions"], ["v1", "v1/Service", "v1/ServiceAccount", "apps/v1",
+                                                                  "apps/v1/Deployment", "networking.k8s.io/v1",
+                                                                  "networking.k8s.io/v1/Ingress", "batch/v1/CronJob"])),
+    ("prod: an API version removed", setp(PSRC + ["apiVersions"], ["v1", "v1/Service", "v1/ServiceAccount", "apps/v1",
+                                                                    "networking.k8s.io/v1", "networking.k8s.io/v1/Ingress"])),
     ("prod: FailOnSharedResource missing", setp(T + ["syncPolicy", "syncOptions"], ["CreateNamespace=false"])),
     ("prod: FailOnSharedResource=false", setp(T + ["syncPolicy", "syncOptions"], ["CreateNamespace=false", "FailOnSharedResource=false"])),
     ("prod: extra sync option Prune=true", setp(T + ["syncPolicy", "syncOptions"], ["CreateNamespace=false", "FailOnSharedResource=true", "Prune=true"])),
@@ -345,12 +358,16 @@ for name, mut in [
     ("dev: reads prod values", setp(PSRC + ["valueFiles"], ["$values/{{ .path.path }}/values-prod.yaml"])),
     ("dev: Application name without -dev", setp(["spec", "template", "metadata", "name"], "{{ index .path.segments 1 }}-{{ .path.basename }}")),
     ("dev: release name changed (would rename existing resources)", setp(PSRC + ["releaseName"], "{{ index .path.segments 1 }}-{{ .path.basename }}")),
+    ("dev: pinned kubeVersion added (only prod pins it)", setp(PSRC + ["kubeVersion"], "1.36.0")),
     ("dev: squad paths in another order", setp(G, files_of("dev", list(reversed(SQUAD_LIST))))),
     ("dev: team label from the service folder", setp(["spec", "template", "metadata", "labels", "team"], "{{ .path.basename }}")),
 ]:
     expect(name, False, aset(mut))
 code, msg = pset(setp(T + ["syncPolicy", "automated", "selfHeal"], True))
 expect("prod self-heal refused with a clear reason", True, (0 if code and "self-healing must stay off in prod" in msg else 1, msg))
+code, msg = pset(setp(PSRC + ["kubeVersion"], "1.30.0"))
+expect("a different prod kubeVersion refused with the field named", True,
+       (0 if code and "spec.template.spec.sources[0].helm.kubeVersion" in msg else 1, msg))
 code, msg = pset(delp(T + ["syncPolicy", "automated"]))
 expect("manual prod sync refused with a clear reason (TEAMBRAVO-119)", True, (0 if code and "automatic sync is required" in msg else 1, msg))
 if PINNED and os.path.exists(os.path.join(PINNED, "argocd/applicationsets/dev-services.yaml")):

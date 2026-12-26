@@ -6,6 +6,10 @@
 # First pin: 245146048369454d9e0fb39436baa58a3691fbd5, the merge commit of
 # golden-path-gitops PR #3 (dev ApplicationSet), on top of PR #1 (shared chart)
 # and PR #2 (namespaces and RBAC).
-# Current pin (TEAMBRAVO-81): the merge commit of golden-path-gitops PR #7
-# (dev and prod ApplicationSets), approved on its final commit cc67587.
-058e405ad21adcbbc28c50909be8a7a1b4acc2b6
+# Previous pin (TEAMBRAVO-81): 058e405ad21adcbbc28c50909be8a7a1b4acc2b6, the
+# merge commit of golden-path-gitops PR #7 (dev and prod ApplicationSets).
+# Current pin (TEAMBRAVO-119): the merge commit of golden-path-gitops PR #45,
+# approved on its final commit 7cb589f. Its only admin change since the
+# previous pin is prod-services.yaml: automatic sync without self-heal or
+# pruning (PR #44) and the pinned Helm kubeVersion/apiVersions (PR #47).
+163bd6672aa898b8656fbff6e86e58b9dfd14093

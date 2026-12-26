@@ -407,20 +407,27 @@ def expected_apps(env):
     return sorted(out)
 expect("dev Applications from the tree: one per values-dev.yaml, including links-hello-web-dev",
        sorted(dev_apps) == expected_apps("dev") and "links-hello-web-dev" in dev_apps and not dev_dups, sorted(dev_apps))
-expect("prod Applications from the tree: one per values-prod.yaml, including links-hello-web-prod",
-       sorted(prod_apps) == expected_apps("prod") and "links-hello-web-prod" in prod_apps and not prod_dups, sorted(prod_apps))
-pa = prod_apps.get("links-hello-web-prod", {"spec": {}})
-expect("links-hello-web-prod: project prod, namespace links-prod, in-cluster",
+# links/test-service is the prod example that stays in the tree (hello-web
+# prod was removed in golden-path-gitops #45, TEAMBRAVO-103).
+PROD_APP, PROD_SERVICE = "links-test-service-prod", "test-service"
+expect(f"prod Applications from the tree: one per values-prod.yaml, including {PROD_APP}",
+       sorted(prod_apps) == expected_apps("prod") and PROD_APP in prod_apps and not prod_dups, sorted(prod_apps))
+pa = prod_apps.get(PROD_APP, {"spec": {}})
+expect(f"{PROD_APP}: project prod, namespace links-prod, in-cluster",
        pa["spec"].get("project") == "prod" and pa["spec"].get("destination") == {"server": IN, "namespace": "links-prod"})
-expect("links-hello-web-prod: release hello-web, only values-prod.yaml",
-       pa["spec"]["sources"][0]["helm"] == {"releaseName": "hello-web", "valueFiles": ["$values/services/links/hello-web/values-prod.yaml"]})
-expect("links-hello-web-prod: automatic sync, no self-heal, no pruning (TEAMBRAVO-119)",
-       pa["spec"]["syncPolicy"].get("automated") == {"enabled": True, "selfHeal": False, "prune": False})
+helm = (pa["spec"].get("sources") or [{}])[0].get("helm", {})
+expect(f"{PROD_APP}: release {PROD_SERVICE}, only values-prod.yaml",
+       {k: helm.get(k) for k in ("releaseName", "valueFiles")}
+       == {"releaseName": PROD_SERVICE, "valueFiles": [f"$values/services/links/{PROD_SERVICE}/values-prod.yaml"]})
+expect(f"{PROD_APP}: Helm renders with the pinned kubeVersion and apiVersions (TEAMBRAVO-119)",
+       helm.get("kubeVersion") == "1.36.0" and "apps/v1/Deployment" in (helm.get("apiVersions") or []), helm)
+expect(f"{PROD_APP}: automatic sync, no self-heal, no pruning (TEAMBRAVO-119)",
+       pa["spec"].get("syncPolicy", {}).get("automated") == {"enabled": True, "selfHeal": False, "prune": False})
 try:
     validate(dict(pa, apiVersion="argoproj.io/v1alpha1", kind="Application", metadata=dict(pa["metadata"], namespace="argocd")))
-    expect("generated Application links-hello-web-prod matches the CRD schema", True)
+    expect(f"generated Application {PROD_APP} matches the CRD schema", True)
 except jsonschema.ValidationError as e:
-    expect("generated Application links-hello-web-prod matches the CRD schema", False, e.message)
+    expect(f"generated Application {PROD_APP} matches the CRD schema", False, e.message)
 expect("prod Application permitted by the prod project (simulation)", app_ok(prod, pa["spec"]["sources"][0]["repoURL"], IN, "links-prod", hw_prod))
 expect("prod Application refused by the dev project (simulation)", not dest_ok(dev, IN, pa["spec"]["destination"]["namespace"]))
 expect("prod generator finds gitops-repo-prod, not dev's Secret", lookup(BOOT, resolve(PSET["spec"]["template"]["spec"]["project"])) == "gitops-repo-prod")
@@ -477,8 +484,12 @@ res = lambda docs: [c.get("resources") for d in docs if d["kind"] == "Deployment
 expect("hello-web uses the same immutable image digest in dev and prod", img(hw_dev) == img(hw_prod) and all("@sha256:" in i for i in img(hw_prod)), (img(hw_dev), img(hw_prod)))
 expect("dev and prod are configured independently (prod has its own resources)", res(hw_dev) != res(hw_prod), (res(hw_dev), res(hw_prod)))
 label = lambda docs, k: {d["spec"]["template"]["metadata"]["labels"].get(k) for d in docs if d["kind"] == "Deployment"}
-expect("environment labels: dev in dev, prod in prod; team links in both",
-       label(hw_dev, "environment") == {"dev"} and label(hw_prod, "environment") == {"prod"} and label(hw_dev, "team") == label(hw_prod, "team") == {"links"})
+# hello-web prod was removed in golden-path-gitops #45 (TEAMBRAVO-103), so run.sh
+# renders the chart's prod example instead, whose team label is "platform".
+expect("environment labels: dev in dev, prod in prod; team links in dev, one team label in prod",
+       label(hw_dev, "environment") == {"dev"} and label(hw_prod, "environment") == {"prod"}
+       and label(hw_dev, "team") == {"links"} and len(label(hw_prod, "team") - {None}) == 1,
+       (label(hw_dev, "team"), label(hw_prod, "team")))
 expect("prod resources carry no namespace of their own (Argo CD sets links-prod)", all("namespace" not in d["metadata"] for d in hw_prod))
 
 print("== TEAMBRAVO-81 simulation: FailOnSharedResource (v3.6.6 controller/sync.go and state.go)")

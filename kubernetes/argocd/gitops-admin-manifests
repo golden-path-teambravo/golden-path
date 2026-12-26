@@ -5,10 +5,11 @@
 # differs. Update it in the same reviewed PR as gitops-revision; see
 # kubernetes/argocd/README.md for the command that prints it.
 #
-# At 058e405ad21adcbbc28c50909be8a7a1b4acc2b6: platform/namespaces from
-# golden-path-gitops PR #2, argocd/applicationsets from PR #7.
+# At 163bd6672aa898b8656fbff6e86e58b9dfd14093: platform/namespaces from
+# golden-path-gitops PR #2, dev-services.yaml from PR #7, prod-services.yaml
+# from PRs #44 and #47 (TEAMBRAVO-119).
 7b4aa30f42bec7207762629b3e3537037d4c100f argocd/applicationsets/dev-services.yaml
-488f97d01028699c33c81c13bad9ed61e26dec6a argocd/applicationsets/prod-services.yaml
+acf035f0eeae5cb98e5b481efb0eacaa3baecd19 argocd/applicationsets/prod-services.yaml
 d3be7c7f2112821a3e1797bf805ec85a183ebb53 platform/namespaces/accounts.yaml
 ba4b0c204a78396c3ca0e1f08be73337dcc1c4d2 platform/namespaces/analytics.yaml
 b967c71a5ca8a39ba9ac918627a8eeabeb8d441f platform/namespaces/growth.yaml

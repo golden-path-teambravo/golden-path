@@ -366,6 +366,8 @@ permissive() { sed -i -e '/- path: "services\/\(analytics\|accounts\|growth\|int
 prodheal() { sed -i 's/selfHeal: false/selfHeal: true/' "$C/$AS/prod-services.yaml"; }
 prodmanual() { sed -i '/^        automated:$/,/^          prune: false$/d' "$C/$AS/prod-services.yaml"; }
 prodprune() { sed -i 's/prune: false/prune: true/' "$C/$AS/prod-services.yaml"; }
+prodkube() { sed -i 's/kubeVersion: "1.36.0"/kubeVersion: "1.30.0"/' "$C/$AS/prod-services.yaml"; }
+prodnoapis() { sed -i '/^            apiVersions:$/,/^              - networking.k8s.io\/v1\/Ingress$/d' "$C/$AS/prod-services.yaml"; }
 prodgone() { rm "$C/$AS/prod-services.yaml"; }
 prodasdev() { sed -i 's/^      project: prod$/      project: dev/' "$C/$AS/prod-services.yaml"; }
 prodreadsdev() { sed -i '/\$values/s/values-prod.yaml/values-dev.yaml/' "$C/$AS/prod-services.yaml"; }
@@ -462,6 +464,8 @@ fail_case "dev generator reading every squad folder" "differs from the approved 
 fail_case "prod with self-heal" "self-healing must stay off in prod" prodheal
 fail_case "manual prod sync (TEAMBRAVO-119 requires automatic)" "automatic sync is required" prodmanual
 fail_case "prod with prune" "automatic pruning must stay disabled" prodprune
+fail_case "prod with another kubeVersion" "differs from the approved prod ApplicationSet at spec.template.spec.sources[0].helm.kubeVersion" prodkube
+fail_case "prod without pinned apiVersions" "differs from the approved prod ApplicationSet at spec.template.spec.sources[0].helm.apiVersions" prodnoapis
 fail_case "prod ApplicationSet missing" "are both required" prodgone
 fail_case "prod ApplicationSet with project dev" "template project must be the fixed name prod" prodasdev
 fail_case "prod ApplicationSet reading dev values" "differs from the approved prod ApplicationSet" prodreadsdev
