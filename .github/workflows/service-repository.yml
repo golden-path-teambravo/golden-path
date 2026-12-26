@@ -153,8 +153,9 @@ jobs:
           app-id: ${{ vars.REPO_PUBLISHER_APP_ID }}
           private-key: ${{ secrets.REPO_PUBLISHER_PRIVATE_KEY }}
           owner: ${{ env.ORG }}
-          permission-administration: write
-          permission-metadata: read
+          # Inherit the approved installation permissions for creation. Explicit
+          # permission narrowing creates repos without attaching this App.
+          # The publishing token below remains scoped to the new repo only.
 
       - name: Check Repository Creation Access
         env:
