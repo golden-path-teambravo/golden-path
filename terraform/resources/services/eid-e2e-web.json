@@ -1,0 +1,11 @@
+{
+  "github_repository": "golden-path-teambravo@363236741/eid-e2e-web@1512931359",
+  "team": "growth",
+  "environments": [
+    "dev",
+    "prod"
+  ],
+  "queue": true,
+  "bucket": true,
+  "request_issue": 144
+}
