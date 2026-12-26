@@ -9,6 +9,19 @@ Go web service owned by the **{{ team }}** squad, created from the Golden Path G
 
 The app listens on port {{ port }} (override with `PORT`).
 
+## Logs
+
+The app writes one JSON object per line to stdout, with the same fields in every Golden Path service:
+
+```json
+{"time":"2026-12-26T17:15:57.324Z","level":"INFO","msg":"request","service":"{{ service }}","environment":"dev","request_id":"bbb2b56c58ec42bf9926b691db7235bb","method":"GET","path":"/","status":200,"duration_ms":0.4}
+```
+
+- `environment` comes from `ENVIRONMENT`, which the platform sets to `dev` or `prod` (`local` when unset).
+- `request_id` is the caller's `X-Request-Id` header when it is safe (1-64 letters, digits, `.`, `_` or `-`), otherwise a new random ID. It is returned in the response's `X-Request-Id` header, so a caller can quote it when reporting a problem.
+- Successful `/healthz` checks are not logged; Kubernetes makes them every few seconds.
+- Only the path is logged, never the query string, headers or body, because they can contain tokens or personal data. Keep it that way in any logs you add.
+
 ## Run locally
 
 ```bash

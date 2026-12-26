@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"log"
 	"os"
 	"os/signal"
 	"syscall"
@@ -16,7 +15,8 @@ const serviceName = "{{ service }}"
 func main() {
 	queueURL := os.Getenv("QUEUE_URL")
 	if queueURL == "" {
-		log.Fatal("QUEUE_URL must be set")
+		logger.Error("QUEUE_URL must be set")
+		os.Exit(1)
 	}
 
 	// Stop taking new messages on SIGTERM (sent by Kubernetes) or Ctrl+C.
@@ -26,10 +26,11 @@ func main() {
 	// Credentials come from EKS Pod Identity; no AWS keys are stored in the image.
 	cfg, err := config.LoadDefaultConfig(ctx)
 	if err != nil {
-		log.Fatalf("loading AWS config: %v", err)
+		logger.Error("loading AWS config failed", "error", err.Error())
+		os.Exit(1)
 	}
 
-	log.Printf("%s reading from %s", serviceName, queueURL)
+	logger.Info("reading from queue", "queue_url", queueURL)
 	Run(ctx, sqsQueue{client: sqs.NewFromConfig(cfg), url: queueURL}, handle)
-	log.Printf("%s stopped", serviceName)
+	logger.Info("stopped")
 }

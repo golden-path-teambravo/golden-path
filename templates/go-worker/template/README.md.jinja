@@ -9,6 +9,18 @@ It reads messages from the SQS queue in `QUEUE_URL` and runs `handle` in `handle
 - There is no web endpoint. In the service's GitOps values, turn the Service off and set the probes to `null`.
 - AWS access comes from EKS Pod Identity; no keys are stored in the image.
 
+## Logs
+
+The worker writes one JSON object per line to stdout, with the same fields in every Golden Path service:
+
+```json
+{"time":"2026-12-26T17:15:57.324Z","level":"INFO","msg":"message processed","service":"{{ service }}","environment":"dev","message_id":"5fea7756-0ea4-451a-a703-a558b933e274","duration_ms":12.5}
+```
+
+- `environment` comes from `ENVIRONMENT`, which the platform sets to `dev` or `prod` (`local` when unset).
+- Each message is logged once with its SQS `message_id`: `INFO` when processed, `ERROR` when it failed and stays on the queue.
+- Message bodies are never logged, because they can contain personal data. If you add logs in `handle`, use `logger` and include `"message_id", msg.ID`.
+
 ## Run locally
 
 ```bash

@@ -126,6 +126,26 @@ class TestGitOpsValues(unittest.TestCase):
             self.assertTrue(all(len(label) <= 63 for label in host.split(".")))
             self.assertLessEqual(len(host), 253)
 
+    def test_every_service_is_told_its_environment(self):
+        # The templates add ENVIRONMENT to every log line (TEAMBRAVO-97).
+        for service_type in ("web", "worker"):
+            self.config["type"] = service_type
+            for environment, values in self.generate().items():
+                env = {item["name"]: item["value"] for item in values["env"]}
+                self.assertEqual(env["ENVIRONMENT"], environment)
+
+    def test_web_service_env_without_resources(self):
+        self.assertEqual(
+            self.generate()["dev"]["env"],
+            [{"name": "ENVIRONMENT", "value": "dev"}, {"name": "PORT", "value": "8080"}],
+        )
+
+    def test_ownership_labels_on_every_environment(self):
+        self.config["type"] = "worker"
+        for environment, values in self.generate().items():
+            self.assertEqual(values["podLabels"], {
+                "service": "example-service", "team": "links", "environment": environment})
+
     def test_invalid_digest_is_rejected(self):
         self.digest = "latest"
 
