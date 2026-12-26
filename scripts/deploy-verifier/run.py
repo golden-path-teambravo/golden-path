@@ -435,9 +435,16 @@ def plan_release(release, latest, runs, app, t, installed_at, contains, env="dev
 
 
 def classify(rc, report, sha, deadline, t):
-    """(conclusion or None, title) for one verify_deployment.py attempt; None means try again."""
-    if rc == 0 and isinstance(report, dict) and report.get("result") == "pass" and \
-            report.get("expected_revision") == sha and DIGEST_RE.match(str(report.get("expected_digest", ""))):
+    """(conclusion or None, title) for one verify_deployment.py attempt; None means try again.
+
+    t is when the result is read. As in plan_release, time is up at the deadline
+    itself: a pass read then or later is a final failure, never a success.
+    """
+    passed = rc == 0 and isinstance(report, dict) and report.get("result") == "pass" and \
+        report.get("expected_revision") == sha and DIGEST_RE.match(str(report.get("expected_digest", "")))
+    if passed and t >= deadline:
+        return "failure", f"Failed: the passing result came after the deadline ({DEADLINE}s from the sync start)"
+    if passed:
         return "success", f"Verified {report['expected_digest']}"
     detail = ""
     if isinstance(report, dict) and report.get("checks"):

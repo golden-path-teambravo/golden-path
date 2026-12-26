@@ -9,6 +9,7 @@ local git repository. Nothing reaches GitHub, a cluster or AWS.
 """
 
 import contextlib
+import glob
 import importlib.util
 import io
 import json
@@ -205,6 +206,17 @@ class ClassifyTest(unittest.TestCase):
     def test_pass_wrong_sha_at_deadline_fails(self):
         self.assertEqual(run.classify(0, self.report(sha=B), C, T, T)[0], "failure")
 
+    def test_pass_before_the_deadline_succeeds(self):
+        self.assertEqual(run.classify(0, self.report(), C, 100, 99)[0], "success")
+
+    def test_pass_at_or_after_the_deadline_is_a_final_failure(self):
+        # Eid's reproduction: deadline 100, a passing result checked at 101. The
+        # deadline is "within DEADLINE seconds", as in plan_release: at it, time is up.
+        for t in (100, 101, 100 + run.DEADLINE):
+            c, title = run.classify(0, self.report(), C, 100, t)
+            self.assertEqual(c, "failure", t)
+            self.assertIn("after the deadline", title)
+
 
 class PlanAccessTest(unittest.TestCase):
     OK = {"status": "completed", "conclusion": "success"}
@@ -329,9 +341,10 @@ class Harness(unittest.TestCase):
         with open(path + ".calls") as fh:
             return [json.loads(line) for line in fh]
 
-    def main(self, mode, t=T, **env):
+    def main(self, mode, t=T, clock=None, **env):
         out = io.StringIO()
-        with mock.patch.dict(os.environ, {**self.env, **env}), mock.patch.object(run, "now", return_value=t), \
+        when = {"side_effect": clock} if clock else {"return_value": t}
+        with mock.patch.dict(os.environ, {**self.env, **env}), mock.patch.object(run, "now", **when), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             rc = run.main(["run.py", mode])
         self.output = out.getvalue()
@@ -349,6 +362,63 @@ class Harness(unittest.TestCase):
 
 
 class DeployModeTest(Harness):
+    def finishing_at(self, start, finish):
+        """A clock at start until the verification tool has written its report, then at finish."""
+        reports = os.path.join(self.env["WORK_DIR"], "deploy-*", "report-*.json")  # main() runs in a subfolder
+        return lambda: finish if glob.glob(reports) else start
+
+    def late_release(self):
+        """A release whose sync started so that the deadline is T + 60."""
+        r2 = self.commit("services/links/hello-web/values-dev.yaml", "2", when=T - 1000)
+        self.set_k8s(applications=[self.app("links-hello-web-dev", history=[(r2, T + 60 - run.DEADLINE)])])
+        self.set_verify({r2: {"result": "pass", "expected_digest": "sha256:" + "2" * 64}})
+        return r2, T + 60
+
+    def test_pass_finishing_before_the_deadline_succeeds(self):
+        r2, deadline = self.late_release()
+        self.assertEqual(self.main("deploy", clock=self.finishing_at(T, deadline - 1)), 0, self.output)
+        (r,) = self.github.runs_named("deploy-check/links/hello-web/dev")
+        self.assertEqual((r["status"], r["conclusion"]), ("completed", "success"))
+
+    def test_pass_finishing_at_or_after_the_deadline_fails(self):
+        # The attempt starts in time (60 s left) but its passing result comes at or after the deadline.
+        for finish in (0, 1, 120):
+            with self.subTest(finish=finish):
+                self.setUp()
+                r2, deadline = self.late_release()
+                self.assertEqual(self.main("deploy", clock=self.finishing_at(T, deadline + finish)), 0, self.output)
+                (call,) = self.calls(self.verify)
+                self.assertEqual(int(call["timeout"]), 60)
+                (r,) = self.github.runs_named("deploy-check/links/hello-web/dev")
+                self.assertEqual((r["status"], r["conclusion"]), ("completed", "failure"))
+                self.assertIn("after the deadline", r["output"]["title"])
+                name = "deploy-check/links/hello-web/dev"
+                self.assertEqual(r["external_id"], f"{name}/{r2}")       # no digest: nothing to promote
+                # Final: a later run neither retries nor turns it into a success.
+                self.set_verify({r2: {"result": "pass", "expected_digest": "sha256:" + "2" * 64}})
+                writes = len(self.github.writes())
+                self.main("deploy", t=deadline + 300)
+                self.assertEqual(len(self.github.writes()), writes)
+                self.assertEqual(len(self.calls(self.verify)), 1)
+
+    def test_late_pass_after_a_retry_and_restart_keeps_the_first_deadline(self):
+        r2, deadline = self.late_release()
+        # First attempt: not ready yet, retried later; the check run pins the clock.
+        self.set_verify({r2: {"result": "fail", "detail": "timed out after 60s: rollout not complete"}})
+        self.main("deploy", t=T)
+        (r,) = self.github.runs_named("deploy-check/links/hello-web/dev")
+        self.assertEqual((r["status"], r["started_at"]), ("in_progress", iso(deadline - run.DEADLINE)))
+        # A new pod, Argo CD history rolled off: the stored clock still decides.
+        shutil.rmtree(self.env["WORK_DIR"], ignore_errors=True)
+        self.set_k8s(applications=[self.app("links-hello-web-dev", history=[])])
+        self.set_verify({r2: {"result": "pass", "expected_digest": "sha256:" + "2" * 64}})
+        self.main("deploy", clock=self.finishing_at(deadline - 30, deadline + 1))
+        (r,) = self.github.runs_named("deploy-check/links/hello-web/dev")
+        self.assertEqual((r["status"], r["conclusion"]), ("completed", "failure"))
+        self.assertIn("after the deadline", r["output"]["title"])
+        self.assertFalse([x for x in self.github.runs_named("deploy-check/links/hello-web/dev")
+                          if x.get("conclusion") == "success"])
+
     def test_old_releases_since_coverage_start_are_all_reported(self):
         # Released weeks ago, while no verifier was running, and replaced since: still a result.
         r2 = self.commit("services/links/hello-web/values-dev.yaml", "2", when=run.COVERAGE_SINCE + 10)
