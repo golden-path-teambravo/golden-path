@@ -23,9 +23,10 @@ Creates one private, encrypted S3 bucket for a single service. Settings that kee
 
 ## Data retention
 
-- **Current files** are kept until someone deletes them. There is no automatic expiry.
+- **Current files** are kept until someone deletes them. There is no automatic expiry, except under the access-test prefix (below).
 - **Old versions** (from an overwrite or delete) are kept for `noncurrent_version_retention_days`, then removed permanently.
 - **Unfinished uploads** are removed after 7 days.
+- **Access-test prefix `_linkly-access-test/`** (TEAMBRAVO-117): the automatic access test writes, reads and deletes one object there, then removes its own versions and delete markers. If a test is killed before it cleans up, two lifecycle rules remove the leftovers after 1 day: `access-test-current` expires current objects, and `access-test-versions` removes noncurrent versions and expired delete markers. Keys outside the prefix are not affected. Service roles may list and delete object versions only under this prefix.
 
 ## Deletion behaviour
 

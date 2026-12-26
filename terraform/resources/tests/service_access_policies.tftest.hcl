@@ -128,6 +128,20 @@ run "bucket_only_role" {
         Action   = ["s3:PutObject", "s3:GetObject", "s3:DeleteObject"]
         Resource = "arn:aws:s3:::linkly-reports-prod-264724983119/*"
       },
+      # The access test's own cleanup (TEAMBRAVO-117): test prefix only
+      {
+        Sid      = "CleanUpAccessTestVersions"
+        Effect   = "Allow"
+        Action   = "s3:DeleteObjectVersion"
+        Resource = "arn:aws:s3:::linkly-reports-prod-264724983119/_linkly-access-test/*"
+      },
+      {
+        Sid       = "ListAccessTestVersions"
+        Effect    = "Allow"
+        Action    = "s3:ListBucketVersions"
+        Resource  = "arn:aws:s3:::linkly-reports-prod-264724983119"
+        Condition = { StringLike = { "s3:prefix" = "_linkly-access-test/*" } }
+      },
     ]
     error_message = "Unexpected bucket policy: ${data.aws_iam_policy_document.access.json}"
   }
@@ -168,6 +182,7 @@ run "combined_role" {
       "arn:aws:sqs:eu-west-2:264724983119:linkly-billing-service-prod",
       "arn:aws:s3:::linkly-billing-service-prod-264724983119",
       "arn:aws:s3:::linkly-billing-service-prod-264724983119/*",
+      "arn:aws:s3:::linkly-billing-service-prod-264724983119/_linkly-access-test/*",
     ])
     error_message = "A combined role must reach only its own queue and bucket: ${data.aws_iam_policy_document.access.json}"
   }
