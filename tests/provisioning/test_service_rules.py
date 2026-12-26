@@ -93,7 +93,8 @@ class TestRepositoryConfiguration(unittest.TestCase):
     def mock_api(self, endpoint, method="GET", data=None):
         if method != "GET":
             self.writes.append((method, endpoint, data))
-            return {}
+            # GitHub answers the settings change with the repository as it now is.
+            return dict(data, default_branch="main") if method == "PATCH" else {}
 
         if "/contents/.github/CODEOWNERS" in endpoint:
             content = sr.generate_codeowners(self.team)
