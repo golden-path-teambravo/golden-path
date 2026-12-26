@@ -279,7 +279,13 @@ expect("issuer template: solver limited to the project domain",
        and len(issuer["spec"]["acme"]["solvers"]) == 1)
 config = dict(l.split("=", 1) for l in open(os.path.join(PLATFORM, "cert-manager", "issuer-config.env"), encoding="utf-8").read().splitlines()
               if l and not l.startswith("#"))
-expect("issuer config committed empty (issuers not activated)", config == {"PROJECT_DOMAIN": "", "ACME_EMAIL": ""}, config)
+expect("issuer config: only the project domain, the same one ExternalDNS and the hostname policy use",
+       config == {"PROJECT_DOMAIN": "project-hub.click"} and econfig["PROJECT_DOMAIN"] == config["PROJECT_DOMAIN"]
+       and "'.project-hub.click'" in open(os.path.join(PLATFORM, "admission", "ingress-hostnames.yaml"), encoding="utf-8").read(),
+       config)
+expect("issuer config: no ACME contact email committed (it is supplied at run time)",
+       not re.search(r"(?im)^\s*ACME_EMAIL\s*=|@", "".join(l for l in open(os.path.join(PLATFORM, "cert-manager", "issuer-config.env"),
+                                                               encoding="utf-8") if not l.lstrip().startswith("#"))))
 
 print()
 print(f"{passed} passed, {failed} failed")
