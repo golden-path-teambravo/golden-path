@@ -27,7 +27,25 @@ override_data {
   values = { account_id = "264724983119" }
 }
 
-# An empty directory adds nothing and leaves access-test exactly as it is.
+variables {
+  enable_access_test_resources = true
+}
+
+run "access_tests_disabled_by_default" {
+  command = plan
+
+  variables {
+    enable_access_test_resources = false
+    service_manifest_dir         = "tests/fixtures/empty"
+  }
+
+  assert {
+    condition     = length(module.access_test_queue) == 0 && length(module.access_test_bucket) == 0 && length(module.access_test_access) == 0
+    error_message = "Disabled access tests must not create queues, a bucket or Pod Identity roles."
+  }
+}
+
+# An empty directory adds nothing and leaves explicitly enabled access-test resources unchanged.
 run "empty_directory_adds_nothing" {
   command = plan
 
