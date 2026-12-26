@@ -2,6 +2,10 @@ locals {
   project_name = "linkly"
 }
 
+data "aws_iam_role" "bootstrap_admin" {
+  name = "AccountFullAccessRole"
+}
+
 module "iam" {
   source = "../modules/iam"
 
@@ -17,6 +21,11 @@ module "iam" {
   external_dns_zone = var.project_domain == null ? null : {
     arn    = module.dns_zone.zone_arn
     domain = var.project_domain
+  }
+
+  slack_webhook_reader = {
+    secret_arn    = aws_secretsmanager_secret.slack_webhooks.arn
+    principal_arn = data.aws_iam_role.bootstrap_admin.arn
   }
 
   tags = {

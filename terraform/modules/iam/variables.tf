@@ -75,3 +75,32 @@ variable "external_dns_zone" {
     error_message = "external_dns_zone.domain must be a lowercase domain name without wildcards or a trailing dot."
   }
 }
+
+variable "slack_webhook_reader" {
+  description = "Slack webhook secret and trusted bootstrap IAM principal"
+
+  type = object({
+    secret_arn    = string
+    principal_arn = string
+  })
+
+  default = null
+
+  validation {
+    condition = var.slack_webhook_reader == null ? true : can(regex(
+      "^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[a-zA-Z0-9/_+=.@-]+-[a-zA-Z0-9]{6}$",
+      var.slack_webhook_reader.secret_arn
+    ))
+
+    error_message = "The secret ARN must identify one exact Secrets Manager secret."
+  }
+
+  validation {
+    condition = var.slack_webhook_reader == null ? true : can(regex(
+      "^arn:aws:iam::[0-9]{12}:role/[a-zA-Z0-9/_+=,.@-]+$",
+      var.slack_webhook_reader.principal_arn
+    ))
+
+    error_message = "The trusted principal must be one exact IAM role ARN."
+  }
+}

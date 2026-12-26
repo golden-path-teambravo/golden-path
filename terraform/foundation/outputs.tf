@@ -92,3 +92,8 @@ output "external_dns_role_arn" {
   description = "ARN of the ExternalDNS Pod Identity role, or null until the project zone exists"
   value       = module.iam.external_dns_role_arn
 }
+
+output "slack_webhook_reader_role_arn" {
+  description = "ARN of the Slack webhook reader IAM role"
+  value       = module.iam.slack_webhook_reader_role_arn
+}
