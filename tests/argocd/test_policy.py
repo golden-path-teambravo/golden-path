@@ -268,8 +268,9 @@ expect("prod: Applications <squad>-<service>-prod in project prod and <squad>-pr
 expect("prod: reads only values-prod.yaml in the six squad folders", True,
        (0 if [f["path"] for f in out["prod-services"]["generators"][0]["git"]["files"]] == [f"services/{q}/*/values-prod.yaml" for q in SQUAD_LIST]
         and P_T["spec"]["sources"][0]["helm"]["valueFiles"] == ["$values/{{ .path.path }}/values-prod.yaml"] else 1, ""))
-expect("prod: manual sync, FailOnSharedResource, no pruning", True,
-       (0 if P_T["spec"]["syncPolicy"] == {"syncOptions": ["CreateNamespace=false", "FailOnSharedResource=true"]} else 1, P_T["spec"]["syncPolicy"]))
+expect("prod: automatic sync without self-heal, FailOnSharedResource, no pruning (TEAMBRAVO-119)", True,
+       (0 if P_T["spec"]["syncPolicy"] == {"automated": {"enabled": True, "selfHeal": False, "prune": False},
+                                           "syncOptions": ["CreateNamespace=false", "FailOnSharedResource=true"]} else 1, P_T["spec"]["syncPolicy"]))
 expect("dev: names, release, namespace and values file as before TEAMBRAVO-81", True,
        (0 if D_T["metadata"]["name"] == "{{ index .path.segments 1 }}-{{ .path.basename }}-dev"
         and D_T["spec"]["sources"][0]["helm"] == {"releaseName": "{{ .path.basename }}", "valueFiles": ["$values/{{ .path.path }}/values-dev.yaml"]}
@@ -299,9 +300,13 @@ for name, docs in [
 ]:
     expect(name, False, check("applicationsets", docs))
 for name, mut in [
-    ("prod: automatic sync", setp(T + ["syncPolicy", "automated"], {"enabled": True, "selfHeal": True, "prune": False})),
-    ("prod: automated block even if disabled", setp(T + ["syncPolicy", "automated"], {"enabled": False})),
-    ("prod: automated prune", setp(T + ["syncPolicy", "automated"], {"prune": True})),
+    ("prod: self-heal on", setp(T + ["syncPolicy", "automated", "selfHeal"], True)),
+    ("prod: self-heal missing", delp(T + ["syncPolicy", "automated", "selfHeal"])),
+    ("prod: automatic sync disabled", setp(T + ["syncPolicy", "automated", "enabled"], False)),
+    ("prod: automated prune", setp(T + ["syncPolicy", "automated", "prune"], True)),
+    ("prod: prune missing", delp(T + ["syncPolicy", "automated", "prune"])),
+    ("prod: manual sync (no automated block)", delp(T + ["syncPolicy", "automated"])),
+    ("prod: allowEmpty", setp(T + ["syncPolicy", "automated", "allowEmpty"], True)),
     ("prod: project dev", setp(T + ["project"], "dev")),
     ("prod: project default", setp(T + ["project"], "default")),
     ("prod: templated project", setp(T + ["project"], "{{ index .path.segments 1 }}")),
@@ -344,8 +349,10 @@ for name, mut in [
     ("dev: team label from the service folder", setp(["spec", "template", "metadata", "labels", "team"], "{{ .path.basename }}")),
 ]:
     expect(name, False, aset(mut))
-code, msg = pset(setp(T + ["syncPolicy", "automated"], {"enabled": True, "selfHeal": True, "prune": False}))
-expect("automatic prod sync refused with a clear reason", True, (0 if code and "automatic prod sync is not approved" in msg else 1, msg))
+code, msg = pset(setp(T + ["syncPolicy", "automated", "selfHeal"], True))
+expect("prod self-heal refused with a clear reason", True, (0 if code and "self-healing must stay off in prod" in msg else 1, msg))
+code, msg = pset(delp(T + ["syncPolicy", "automated"]))
+expect("manual prod sync refused with a clear reason (TEAMBRAVO-119)", True, (0 if code and "automatic sync is required" in msg else 1, msg))
 if PINNED and os.path.exists(os.path.join(PINNED, "argocd/applicationsets/dev-services.yaml")):
     old = load(os.path.join(PINNED, "argocd/applicationsets/dev-services.yaml"))
     expect("the previously pinned (pre-81) dev ApplicationSet, with the new prod one", False, check("applicationsets", [old, PRODSET]))

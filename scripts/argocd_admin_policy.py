@@ -421,16 +421,16 @@ def expected_applicationset_spec(env):
     namespace <squad>-<env>, with the service folder as the Helm release name
     and only that environment's values file. The generator lists the six squad
     folders, so no other folder name can become a namespace or an Application
-    name. Dev syncs automatically with self-heal; prod has no automated block,
-    so it is synced manually until automatic prod sync is approved. Pruning is
-    never automatic, and FailOnSharedResource stops a sync that would take
-    over another Application's resource.
+    name. Dev syncs automatically with self-heal. Prod syncs automatically
+    without self-heal (TEAMBRAVO-119): the gate is the required independent
+    approval check before merge, and a manual fix in prod is reported as drift,
+    not reverted. Pruning is never automatic, and FailOnSharedResource stops a
+    sync that would take over another Application's resource.
     """
     squad, basename, path = "{{ index .path.segments 1 }}", "{{ .path.basename }}", "{{ .path.path }}"
     source = {"repoURL": GITOPS_URL, "targetRevision": "main"}
     sync = {"syncOptions": list(APPSET_SYNC_OPTIONS)}
-    if env == "dev":
-        sync["automated"] = {"enabled": True, "selfHeal": True, "prune": False}
+    sync["automated"] = {"enabled": True, "selfHeal": env == "dev", "prune": False}
     return {
         "goTemplate": True,
         "goTemplateOptions": ["missingkey=error"],
@@ -521,14 +521,16 @@ def check_applicationset(o, rev):
     need(str(dest.get("namespace", "")).endswith(f"-{env}"), f"{where}: destination namespace must be a -{env} namespace")
     sp = ts.get("syncPolicy") or {}
     only_keys(sp, {"automated", "syncOptions"}, f"{where}.syncPolicy")
+    need("automated" in sp, f"{where}: automatic sync is required")
+    auto = sp.get("automated") or {}
+    only_keys(auto, {"enabled", "prune", "selfHeal"}, f"{where}.automated")
+    need(auto.get("enabled", True) is True, f"{where}: automatic sync is required")
+    need(auto.get("prune") is False, f"{where}: automatic pruning must stay disabled")
     if env == "dev":
-        auto = sp.get("automated") or {}
-        only_keys(auto, {"enabled", "prune", "selfHeal"}, f"{where}.automated")
-        need(auto.get("enabled", True) is True and auto.get("selfHeal") is True,
-             f"{where}: automatic sync and self-healing are required")
-        need(auto.get("prune") is False, f"{where}: automatic pruning must stay disabled")
+        need(auto.get("selfHeal") is True, f"{where}: self-healing is required in dev")
     else:
-        need("automated" not in sp, f"{where}: automatic prod sync is not approved; prod must be synced manually")
+        need(auto.get("selfHeal") is False,
+             f"{where}: self-healing must stay off in prod, so a manual fix is reported and not overwritten")
     need(sp.get("syncOptions") == APPSET_SYNC_OPTIONS,
          f"{where}: sync options must be exactly {', '.join(APPSET_SYNC_OPTIONS)}")
     # Finally the whole spec must be exactly the approved shape, so nothing the

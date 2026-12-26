@@ -394,14 +394,28 @@ print("== TEAMBRAVO-81 simulation: discovery from the tested GitOps tree")
 FILES = tree_files(os.path.join(W, "gitops"))
 dev_apps, dev_dups = generate(DSET, FILES, match_strict)
 prod_apps, prod_dups = generate(PSET, FILES, match_strict)
-expect("dev Applications from the tree: links-hello-web-dev", sorted(dev_apps) == ["links-hello-web-dev"] and not dev_dups, sorted(dev_apps))
-expect("prod Applications from the tree: links-hello-web-prod", sorted(prod_apps) == ["links-hello-web-prod"] and not prod_dups, sorted(prod_apps))
+# One Application per services/<squad>/<service>/values-<env>.yaml in the six
+# squad folders, whatever services the tree has now (it was only hello-web
+# when TEAMBRAVO-81 was written).
+SQUAD_FOLDERS = ("links", "analytics", "accounts", "growth", "integrations", "mobile")
+def expected_apps(env):
+    out = []
+    for p in FILES:
+        parts = p.split("/")
+        if len(parts) == 4 and parts[1] in SQUAD_FOLDERS and parts[3] == f"values-{env}.yaml":
+            out.append(f"{parts[1]}-{parts[2]}-{env}")
+    return sorted(out)
+expect("dev Applications from the tree: one per values-dev.yaml, including links-hello-web-dev",
+       sorted(dev_apps) == expected_apps("dev") and "links-hello-web-dev" in dev_apps and not dev_dups, sorted(dev_apps))
+expect("prod Applications from the tree: one per values-prod.yaml, including links-hello-web-prod",
+       sorted(prod_apps) == expected_apps("prod") and "links-hello-web-prod" in prod_apps and not prod_dups, sorted(prod_apps))
 pa = prod_apps.get("links-hello-web-prod", {"spec": {}})
 expect("links-hello-web-prod: project prod, namespace links-prod, in-cluster",
        pa["spec"].get("project") == "prod" and pa["spec"].get("destination") == {"server": IN, "namespace": "links-prod"})
 expect("links-hello-web-prod: release hello-web, only values-prod.yaml",
        pa["spec"]["sources"][0]["helm"] == {"releaseName": "hello-web", "valueFiles": ["$values/services/links/hello-web/values-prod.yaml"]})
-expect("links-hello-web-prod: manual sync (no automated block)", "automated" not in pa["spec"]["syncPolicy"])
+expect("links-hello-web-prod: automatic sync, no self-heal, no pruning (TEAMBRAVO-119)",
+       pa["spec"]["syncPolicy"].get("automated") == {"enabled": True, "selfHeal": False, "prune": False})
 try:
     validate(dict(pa, apiVersion="argoproj.io/v1alpha1", kind="Application", metadata=dict(pa["metadata"], namespace="argocd")))
     expect("generated Application links-hello-web-prod matches the CRD schema", True)
