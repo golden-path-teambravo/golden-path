@@ -153,6 +153,13 @@ jobs:
           app-id: ${{ vars.REPO_PUBLISHER_APP_ID }}
           private-key: ${{ secrets.REPO_PUBLISHER_PRIVATE_KEY }}
           owner: ${{ env.ORG }}
+          permission-administration: write
+          permission-metadata: read
+
+      - name: Check Repository Creation Access
+        env:
+          GH_TOKEN: ${{ steps.create-token.outputs.token }}
+        run: bash scripts/provisioning/check_creation_token.sh
 
       - name: Create Repository
         id: create-repository
