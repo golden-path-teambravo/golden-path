@@ -128,6 +128,14 @@ FAILURE_PLACES = {
     "url_routing": "Your service's logs (`kubectl logs`) and the service health dashboard below. If the service is healthy, whoever looks after the platform checks Traefik.",
 }
 
+# How to get to prod today (TEAMBRAVO-118 will make this one action).
+PROD_RELEASE = (
+    "If you asked for prod, release it from the golden-path Actions tab with the "
+    "**Promote Dev Image to Prod** workflow: give your team, service name, the image digest "
+    "running in dev and the link from the *Deployment verified* row. An approver from the agreed list "
+    "(not you) must approve the prod PR."
+)
+
 # One extra comment that mentions the requester, posted once per state change,
 # because GitHub does not notify anyone when a comment is edited.
 NOTICE_MARKER = "<!-- linkly-request-notice:v1 -->"
@@ -208,8 +216,10 @@ def next_owner(done):
         return AUTOMATIC
     if "gitops_pr_created" not in done:
         return AUTOMATIC
-    if "dev_url_ready" in done:
+    if "prod_url_ready" in done:
         return LIVE
+    if {"dev_url_ready", "deployment_verified"} & done.keys():
+        return "Nobody for dev. For prod, you start the release, then an approver from the agreed list (not you) approves it."
     return "Nobody for dev. Once its checks pass, the GitOps PR merges and deploys automatically."
 
 
@@ -244,9 +254,13 @@ def next_action(done):
     if "dev_url_ready" in done:
         live = f"Your service is live in dev at {done['dev_url_ready']}"
         if "prod_url_ready" in done:
-            live += f" and in prod at {done['prod_url_ready']}"
-        return live + "."
-    return "Review the initial GitOps PR if still open. After merge, use Argo CD to check sync and health. PR creation alone does not confirm deployment."
+            return live + f" and in prod at {done['prod_url_ready']}."
+        return live + ". " + PROD_RELEASE
+    if "deployment_verified" in done:
+        return "Your service is deployed in dev and passed its checks in the cluster. " + PROD_RELEASE
+    return ("Your first release is on its way. The GitOps PR merges by itself once its checks pass. "
+            "After merge, Argo CD deploys it: open the deployment dashboard below to see if it is synced and healthy. "
+            "A PR on its own does not mean your service is running.")
 
 
 def render_status(issue, progress, phase, outcome, reason, run_id, dashboard="", waiting=None, grafana=""):

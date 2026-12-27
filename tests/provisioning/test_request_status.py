@@ -252,6 +252,41 @@ class TestRequestStatus(unittest.TestCase):
     def notices(self, comments):
         return [c["body"] for c in comments if c["body"].startswith(status.NOTICE_MARKER)]
 
+    def test_first_release_text_matches_who_acts(self):
+        self.progress["steps"]["image_published"] = {
+            "status": "succeeded",
+            "reference": "123456789012.dkr.ecr.eu-west-2.amazonaws.com/linkly/example-service@sha256:" + "c" * 64,
+        }
+        self.progress["steps"]["gitops_pr_created"] = {"status": "succeeded", "reference": self.gitops}
+        body = self.render()
+        self.assertIn("merges by itself once its checks pass", body)
+        self.assertNotIn("Review the initial GitOps PR", body)
+        self.assertIn("**Who needs to act:** Nobody for dev.", body)
+
+    def test_after_dev_the_developer_is_told_how_to_reach_prod(self):
+        self.progress["steps"]["image_published"] = {
+            "status": "succeeded",
+            "reference": "123456789012.dkr.ecr.eu-west-2.amazonaws.com/linkly/example-service@sha256:" + "c" * 64,
+        }
+        self.progress["steps"]["gitops_pr_created"] = {"status": "succeeded", "reference": self.gitops}
+        self.progress["steps"]["deployment_verified"] = {
+            "status": "succeeded",
+            "reference": "https://github.com/golden-path-teambravo/golden-path-gitops/runs/11",
+        }
+        body = self.render()
+        self.assertIn("passed its checks in the cluster", body)
+        self.assertIn("**Promote Dev Image to Prod**", body)
+        self.assertIn("For prod, you start the release, then an approver from the agreed list (not you) approves it.", body)
+
+        dev = "https://example-service.links.dev.project-hub.click/"
+        prod = "https://example-service.links.project-hub.click/"
+        self.progress["steps"]["dev_url_ready"] = {"status": "succeeded", "reference": dev}
+        self.assertIn("Promote Dev Image to Prod", self.render())
+        self.progress["steps"]["prod_url_ready"] = {"status": "succeeded", "reference": prod}
+        body = self.render()
+        self.assertNotIn("Promote Dev Image to Prod", body)
+        self.assertIn("**Who needs to act:** Nobody. Your service is running.", body)
+
     def test_requester_is_told_once_when_the_service_is_live(self):
         url = "https://example-service.links.dev.project-hub.click/"
         self.progress["steps"]["dev_url_ready"] = {"status": "succeeded", "reference": url}
