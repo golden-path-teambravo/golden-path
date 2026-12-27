@@ -157,6 +157,154 @@ class TestRequestStatus(unittest.TestCase):
             self.assertEqual(status.find_status(self.issue), comment)
         self.assertEqual(api.call_count, 2)
 
+    # TEAMBRAVO-123: who acts, where to look, service dashboard, requester notice.
+
+    def test_says_who_needs_to_act_next(self):
+        body = self.render()
+        self.assertIn("**Who needs to act:** An approver from the agreed approver list (not you).", body)
+        self.progress["steps"]["infrastructure_applied"] = {
+            "status": "succeeded",
+            "reference": "https://github.com/golden-path-teambravo/golden-path/actions/runs/777",
+        }
+        self.assertIn("**Who needs to act:** Nobody. The platform is doing this step automatically.", self.render())
+        waiting = status.render_status(self.issue, self.progress, "verification", "in_progress", "verification",
+                                       12345, waiting="url_dns")
+        self.assertIn("Waiting for its DNS record", waiting)
+        self.assertIn("**Who needs to act:** Nobody. The platform is doing this step automatically.", waiting)
+
+    def test_failure_says_what_went_wrong_who_acts_and_where_to_look(self):
+        body = self.render("failure", "governance")
+        self.assertIn("**What went wrong:** Squad access or repository protections could not be applied.", body)
+        self.assertIn("**What to do:**", body)
+        self.assertIn("**Who needs to act:** Whoever looks after the platform", body)
+        self.assertIn("**Where to look:**", body)
+        self.assertIn("Apply Repository Protections", body)
+
+        body = self.render("failure", "validation")
+        self.assertIn("**Who needs to act:** You, the person who requested this service.", body)
+        self.assertIn("request form at the top of this issue", body)
+
+        body = self.render("failure", "url_dns")
+        self.assertIn("**Where to look:** Nothing in your service.", body)
+
+        body = self.render("failure", "verification")
+        self.assertIn("**Who needs to act:** You and your squad.", body)
+        self.assertIn("`kubectl logs`", body)
+
+    def test_every_failure_has_an_owner_and_a_place_to_look(self):
+        for reason in status.FAILURES:
+            with self.subTest(reason=reason):
+                body = self.render("failure", reason)
+                # The platform team leaves after handover; never send developers to it.
+                self.assertNotIn("platform team", body.lower())
+                self.assertIn("**Who needs to act:** ", body)
+                self.assertIn("**Where to look:** ", body)
+
+    def test_service_dashboard_links_to_this_service(self):
+        body = self.render()
+        dev = ("http://localhost:3000/d/linkly-service-overview?var-team=links&var-environment=dev"
+               "&var-namespace=links-dev&var-service=example-service")
+        self.assertIn(f"[Grafana: example-service in dev]({dev})", body)
+        self.assertIn("var-environment=prod&var-namespace=links-prod", body)
+        self.assertIn("svc/monitoring-grafana 3000:80", body)
+        self.assertIn("Shared Grafana URL is not configured", body)
+
+        shared = status.render_status(self.issue, self.progress, "resources", "success", "setup", 12345,
+                                      grafana="https://grafana.example.net/")
+        self.assertIn("(https://grafana.example.net/d/linkly-service-overview?var-team=links", shared)
+        self.assertNotIn("not configured. With approved", shared)
+        self.assertNotIn("localhost:3000", shared)
+
+    def test_service_dashboard_never_uses_an_unsafe_url(self):
+        for url in ("https://user:secret@grafana.example.net", "https://grafana.example.net/?token=secret",
+                    "http://grafana.example.net", "https://grafana.example.net/secret"):
+            with self.subTest(url=url):
+                body = status.render_status(self.issue, self.progress, "resources", "success", "setup", 12345,
+                                            grafana=url)
+                self.assertNotIn("secret", body.replace("non-secret", ""))
+                self.assertIn("http://localhost:3000/d/linkly-service-overview", body)
+
+    def test_no_dashboard_before_the_service_has_a_name(self):
+        del self.progress["steps"]["repository_created"]
+        self.assertNotIn("Service health dashboard", self.render())
+
+    def notify_api(self, comments, author=None):
+        author = author or {"login": "priya-dev", "type": "User"}
+
+        def api(endpoint, method="GET", payload=None):
+            if method == "GET" and "page=" in endpoint:
+                return list(comments)
+            if method == "GET" and endpoint == f"repos/{status.REPOSITORY}/issues/{self.issue}":
+                return {"user": author}
+            if method == "POST":
+                comment = {"id": len(comments) + 1, "user": {"login": "github-actions[bot]"}, "body": payload["body"]}
+                comments.append(comment)
+                return comment
+            if method == "PATCH":
+                cid = int(endpoint.rsplit("/", 1)[1])
+                for comment in comments:
+                    if comment["id"] == cid:
+                        comment["body"] = payload["body"]
+                        return comment
+            raise AssertionError(f"unexpected API call {method} {endpoint}")
+        return api
+
+    def notices(self, comments):
+        return [c["body"] for c in comments if c["body"].startswith(status.NOTICE_MARKER)]
+
+    def test_requester_is_told_once_when_the_service_is_live(self):
+        url = "https://example-service.links.dev.project-hub.click/"
+        self.progress["steps"]["dev_url_ready"] = {"status": "succeeded", "reference": url}
+        comments = []
+        with patch.object(status, "github_api", side_effect=self.notify_api(comments)), \
+                patch.object(status, "read_progress", return_value=self.progress):
+            status.update_status(self.issue, "verification", "success", "verification", 12345)
+            status.update_status(self.issue, "verification", "success", "verification", 12346)
+        (notice,) = self.notices(comments)
+        self.assertIn("@priya-dev your service `example-service` is live in dev: " + url, notice)
+
+    def test_requester_is_told_when_blocked_and_again_only_if_it_changes(self):
+        comments = []
+        with patch.object(status, "github_api", side_effect=self.notify_api(comments)), \
+                patch.object(status, "read_progress", return_value=self.progress):
+            status.update_status(self.issue, "resources", "failure", "resources", 12345)
+            status.update_status(self.issue, "resources", "failure", "resources", 12346)
+            self.assertEqual(len(self.notices(comments)), 1)
+            status.update_status(self.issue, "resources", "in_progress", "resources", 12347)
+            status.update_status(self.issue, "resources", "failure", "resources", 12348)
+        notices = self.notices(comments)
+        self.assertEqual(len(notices), 2)
+        self.assertIn("@priya-dev your service request for `example-service` needs attention.", notices[0])
+        self.assertIn("**What went wrong:** The AWS infrastructure request could not be proposed or verified.", notices[0])
+        self.assertIn("**Who needs to act:** Whoever looks after the platform", notices[0])
+
+    def test_no_notice_while_work_is_in_progress(self):
+        comments = []
+        with patch.object(status, "github_api", side_effect=self.notify_api(comments)), \
+                patch.object(status, "read_progress", return_value=self.progress):
+            status.update_status(self.issue, "resources", "in_progress", "resources", 12345)
+        self.assertEqual(self.notices(comments), [])
+
+    def test_bots_and_unsafe_logins_are_never_mentioned(self):
+        for author in ({"login": "renovate[bot]", "type": "Bot"}, {"login": "bad name", "type": "User"},
+                       {"login": "-start", "type": "User"}, None):
+            with self.subTest(author=author):
+                comments = []
+                api = self.notify_api(comments, author or {"type": "User"})
+                with patch.object(status, "github_api", side_effect=api), \
+                        patch.object(status, "read_progress", return_value=self.progress):
+                    status.update_status(self.issue, "resources", "failure", "resources", 12345)
+                self.assertEqual(self.notices(comments), [])
+
+    def test_notice_has_no_secrets_or_raw_errors(self):
+        comments = []
+        with patch.object(status, "github_api", side_effect=self.notify_api(comments)), \
+                patch.object(status, "read_progress", return_value=self.progress):
+            status.update_status(self.issue, "setup", "failure", "governance", 12345)
+        (notice,) = self.notices(comments)
+        self.assertNotIn("sha256:", notice)
+        self.assertNotIn("token", notice.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

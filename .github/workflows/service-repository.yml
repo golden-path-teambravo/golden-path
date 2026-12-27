@@ -91,6 +91,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           ARGOCD_DASHBOARD_URL: ${{ vars.ARGOCD_DASHBOARD_URL }}
+          GRAFANA_DASHBOARD_URL: ${{ vars.GRAFANA_DASHBOARD_URL }}
         run: python3 -m scripts.provisioning.request_status "$ISSUE" setup in_progress setup
 
       # Validate the current request again; the saved validated hash cannot change.
@@ -545,6 +546,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           ARGOCD_DASHBOARD_URL: ${{ vars.ARGOCD_DASHBOARD_URL }}
+          GRAFANA_DASHBOARD_URL: ${{ vars.GRAFANA_DASHBOARD_URL }}
           STATUS_OUTCOME: ${{ job.status }}
           STATUS_REASON: >-
             ${{ steps.request.outcome == 'failure' && 'validation' ||
@@ -627,4 +629,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           STATUS_OUTCOME: ${{ job.status }}
           ARGOCD_DASHBOARD_URL: ${{ vars.ARGOCD_DASHBOARD_URL }}
+          GRAFANA_DASHBOARD_URL: ${{ vars.GRAFANA_DASHBOARD_URL }}
         run: python3 -m scripts.provisioning.request_status "$ISSUE" resources "$STATUS_OUTCOME" resources
