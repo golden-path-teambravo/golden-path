@@ -44,9 +44,14 @@ resource "aws_iam_role" "sqs_monitoring" {
 
 data "aws_iam_policy_document" "sqs_monitoring" {
   statement {
-    sid       = "ReadCloudWatchMetrics"
-    effect    = "Allow"
-    actions   = ["cloudwatch:GetMetricStatistics"]
+    sid    = "DiscoverAndReadMetrics"
+    effect = "Allow"
+    actions = [
+      "cloudwatch:GetMetricStatistics",
+      "cloudwatch:GetMetricData",
+      "cloudwatch:ListMetrics",
+      "tag:GetResources"
+    ]
     resources = ["*"]
 
     condition {
