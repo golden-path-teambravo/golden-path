@@ -142,7 +142,7 @@ class ErrorResponseLoggingTest(ServerTest):
         host, port = self.server.server_address[:2]
         with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
             with socket.create_connection((host, port), timeout=TIMEOUT_SECONDS) as conn:
-                conn.sendall(b"GARBAGE\r\n\r\n")
+                conn.sendall(b"GET / extra HTTP/1.0\r\n\r\n")
                 reply = conn.recv(4096).decode("latin-1")
         self.assertTrue(reply.startswith("HTTP/1.0 400"), reply)
         [line] = [json.loads(l) for l in out.getvalue().splitlines()]
