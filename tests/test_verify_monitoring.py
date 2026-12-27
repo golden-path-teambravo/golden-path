@@ -322,5 +322,111 @@ class DeadlineTests(unittest.TestCase):
                 )
 
 
+class ReleaseBindingTests(unittest.TestCase):
+    def setUp(self):
+        self.digest = "sha256:" + "a" * 64
+        self.args = SimpleNamespace(
+            team="links",
+            service="link-api",
+            env="dev",
+            kubectl="kubectl",
+            context=None,
+            expected_digest=self.digest,
+        )
+
+    def pods_with_digest(self, digest):
+        import json
+
+        return json.dumps({
+            "items": [{
+                "metadata": {"name": "pod-a"},
+                "status": {
+                    "phase": "Running",
+                    "containerStatuses": [{
+                        "imageID": "registry.example/service@" + digest,
+                    }],
+                },
+            }],
+        })
+
+    def test_expected_digest_passes(self):
+        with (
+            patch.object(vm.time, "monotonic", return_value=0),
+            patch.object(
+                vm.subprocess, "check_output",
+                return_value=self.pods_with_digest(self.digest),
+            ),
+        ):
+            self.assertEqual(
+                vm.current_pods(self.args, 100), {"pod-a"}
+            )
+
+    def test_wrong_digest_fails(self):
+        with (
+            patch.object(vm.time, "monotonic", return_value=0),
+            patch.object(
+                vm.subprocess, "check_output",
+                return_value=self.pods_with_digest(
+                    "sha256:" + "b" * 64
+                ),
+            ),
+        ):
+            with self.assertRaisesRegex(
+                ValueError, "expected image digest"
+            ):
+                vm.current_pods(self.args, 100)
+
+
+class RetryTests(unittest.TestCase):
+    def execute(self, results):
+        clock = [0]
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        argv = [
+            "verify_monitoring.py",
+            "--team", "links",
+            "--service", "link-api",
+            "--env", "dev",
+            "--timeout", "30",
+            "--interval", "15",
+        ]
+
+        with (
+            patch.object(vm.sys, "argv", argv),
+            patch.object(
+                vm, "load_request", return_value={"queue": False}
+            ),
+            patch.object(
+                vm.time, "monotonic", side_effect=lambda: clock[0]
+            ),
+            patch.object(vm.time, "sleep", side_effect=sleep),
+            patch.object(vm, "verify", side_effect=results) as verify,
+            patch("builtins.print"),
+        ):
+            rc = vm.main()
+            return rc, verify.call_count, clock[0]
+
+    def test_missing_metrics_can_recover(self):
+        failed = {
+            "cpu": {"pass": False, "detail": "Empty metric result"}
+        }
+        passed = {"cpu": {"pass": True, "detail": [0]}}
+
+        self.assertEqual(
+            self.execute([failed, passed]), (0, 2, 15)
+        )
+
+    def test_missing_metrics_exhaust_deadline(self):
+        failed = {
+            "cpu": {"pass": False, "detail": "Empty metric result"}
+        }
+
+        self.assertEqual(
+            self.execute([failed, failed]), (1, 2, 30)
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

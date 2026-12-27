@@ -134,11 +134,32 @@ def current_pods(args, deadline):
 
     pods = json.loads(output)["items"]
 
-    return {
-        pod["metadata"]["name"]
-        for pod in pods
+    running = [
+        pod for pod in pods
         if not pod["metadata"].get("deletionTimestamp")
         and pod["status"].get("phase") == "Running"
+    ]
+
+    if args.expected_digest:
+        for pod in running:
+            statuses = pod["status"].get(
+                "containerStatuses", []
+            )
+
+            if not statuses or not all(
+                container.get("imageID", "").endswith(
+                    "@" + args.expected_digest
+                )
+                for container in statuses
+            ):
+                raise ValueError(
+                    "Workload does not match expected image digest: "
+                    + pod["metadata"]["name"]
+                )
+
+    return {
+        pod["metadata"]["name"]
+        for pod in running
     }
 
 
@@ -399,8 +420,14 @@ def main():
     parser.add_argument("--grafana-url", default="http://localhost:3000")
     parser.add_argument("--report", type=Path)
     parser.add_argument("--markdown", type=Path)
+    parser.add_argument("--expected-digest")
 
     args = parser.parse_args()
+
+    if args.expected_digest and not re.fullmatch(
+        r"sha256:[0-9a-f]{64}", args.expected_digest
+    ):
+        parser.error("Invalid expected image digest")
 
     if not NAME_RE.fullmatch(args.service):
         parser.error("Invalid service name")
@@ -465,6 +492,7 @@ def main():
             args.env,
         ),
         "checks": checks,
+        "expected_digest": args.expected_digest,
     }
 
     output = json.dumps(report, indent=2) + "\n"
