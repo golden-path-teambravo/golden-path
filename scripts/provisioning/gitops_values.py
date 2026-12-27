@@ -109,6 +109,9 @@ def generate_values(config, image_repository, image_digest):
                 "environment": environment,
             },
             "resources": copy.deepcopy(SIZES[size]),
+            # The templates add this to every log line (TEAMBRAVO-97), so logs
+            # from dev and prod can be told apart.
+            "env": [{"name": "ENVIRONMENT", "value": environment}],
         }
 
         if service_type == "worker":
@@ -121,6 +124,7 @@ def generate_values(config, image_repository, image_digest):
             })
 
         else:
+            values["env"].append({"name": "PORT", "value": "8080"})
             values.update({
                 "containerPort": 8080,
                 "service": {
@@ -128,9 +132,6 @@ def generate_values(config, image_repository, image_digest):
                     "type": "ClusterIP",
                     "port": 80,
                 },
-                "env": [
-                    {"name": "PORT", "value": "8080"},
-                ],
                 "ingress": ingress_values(service, team, environment),
                 "livenessProbe": {
                     "httpGet": {
@@ -147,7 +148,7 @@ def generate_values(config, image_repository, image_digest):
             })
 
         if resources:
-            entries = values.setdefault("env", [])
+            entries = values["env"]
             entries.append({"name": "AWS_REGION", "value": region})
             if "queue" in resources:
                 entries.append({"name": "QUEUE_URL", "value":

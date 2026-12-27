@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"log"
 	"time"
 )
 
@@ -34,7 +33,7 @@ func Run(ctx context.Context, q Queue, handle Handler) {
 			if ctx.Err() != nil {
 				return
 			}
-			log.Printf("receive failed, retrying in %s: %v", retryDelay, err)
+			logger.Error("receive failed, retrying", "retry_in", retryDelay.String(), "error", err.Error())
 			wait(ctx, retryDelay)
 			continue
 		}
@@ -54,14 +53,20 @@ func process(ctx context.Context, q Queue, handle Handler, msg Message) {
 	// Finish a message that has started, even if shutdown begins meanwhile.
 	work := context.WithoutCancel(ctx)
 
+	started := time.Now()
+
 	if err := handle(work, msg); err != nil {
-		log.Printf("message %s failed, leaving it on the queue to retry: %v", msg.ID, err)
+		logger.Error("message failed, left on the queue to retry", "message_id", msg.ID, "error", err.Error())
 		return
 	}
 
 	if err := q.Delete(work, msg.ReceiptHandle); err != nil {
-		log.Printf("message %s processed but not deleted, it may be processed again: %v", msg.ID, err)
+		logger.Warn("message processed but not deleted, it may be processed again", "message_id", msg.ID, "error", err.Error())
+		return
 	}
+
+	logger.Info("message processed", "message_id", msg.ID,
+		"duration_ms", float64(time.Since(started).Microseconds())/1000)
 }
 
 func wait(ctx context.Context, d time.Duration) {

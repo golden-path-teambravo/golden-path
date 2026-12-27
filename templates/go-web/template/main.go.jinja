@@ -1,13 +1,82 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
-	"log"
+	"io"
+	"log/slog"
 	"net/http"
 	"os"
+	"regexp"
+	"time"
 )
 
 const serviceName = "{{ service }}"
+
+// newLogger writes one JSON object per line with the same fields as the other
+// Golden Path templates: time, level, msg, service and environment. On-call
+// engineers can then search every service the same way.
+func newLogger(w io.Writer) *slog.Logger {
+	environment := os.Getenv("ENVIRONMENT") // set by the platform: dev or prod
+	if environment == "" {
+		environment = "local"
+	}
+	return slog.New(slog.NewJSONHandler(w, nil)).With("service", serviceName, "environment", environment)
+}
+
+// A caller may pass its own request ID so one request can be followed across
+// services. Anything else is replaced, so the logs never carry arbitrary input.
+var requestIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+
+func requestID(r *http.Request) string {
+	if id := r.Header.Get("X-Request-Id"); requestIDPattern.MatchString(id) {
+		return id
+	}
+	b := make([]byte, 16)
+	rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (s *statusRecorder) WriteHeader(code int) {
+	s.status = code
+	s.ResponseWriter.WriteHeader(code)
+}
+
+// logRequests logs every request except successful health checks, which
+// Kubernetes makes every few seconds. Only the path is logged: never the query
+// string, headers or body, because they can contain tokens or personal data.
+func logRequests(logger *slog.Logger, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started := time.Now()
+		id := requestID(r)
+		// Returned so a caller can quote it when reporting a problem.
+		w.Header().Set("X-Request-Id", id)
+
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+
+		if r.URL.Path == "/healthz" && rec.status == http.StatusOK {
+			return
+		}
+		level := slog.LevelInfo
+		if rec.status >= 500 {
+			level = slog.LevelError
+		}
+		logger.Log(r.Context(), level, "request",
+			"request_id", id,
+			"method", r.Method,
+			"path", r.URL.Path,
+			"status", rec.status,
+			"duration_ms", float64(time.Since(started).Microseconds())/1000,
+		)
+	})
+}
 
 func newMux() *http.ServeMux {
 	mux := http.NewServeMux()
@@ -25,11 +94,16 @@ func newMux() *http.ServeMux {
 }
 
 func main() {
+	logger := newLogger(os.Stdout)
+
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "{{ port }}"
 	}
 
-	log.Printf("%s listening on :%s", serviceName, port)
-	log.Fatal(http.ListenAndServe(":"+port, newMux()))
+	logger.Info("listening", "port", port)
+	if err := http.ListenAndServe(":"+port, logRequests(logger, newMux())); err != nil {
+		logger.Error("server stopped", "error", err.Error())
+		os.Exit(1)
+	}
 }

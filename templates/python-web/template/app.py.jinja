@@ -3,15 +3,59 @@
 It uses only the Python standard library (http.server). That keeps the starter
 dependency-free for this exercise; http.server is not a general-purpose
 production web server.
+
+Logs are one JSON object per line on stdout, with the same fields as the Go
+templates, so on-call engineers can search every service the same way:
+time, level, msg, service, environment, and for requests request_id, method,
+path, status and duration_ms. Query strings, headers and bodies are never
+logged, because they can contain tokens or personal data.
 """
+import json
 import os
+import re
 import signal
 import sys
 import threading
+import time
+import uuid
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SERVICE_NAME = "{{ service }}"
 DEFAULT_PORT = {{ port }}
+
+# Set by the platform in the GitOps values (dev or prod).
+ENVIRONMENT = os.environ.get("ENVIRONMENT", "local")
+
+# A caller may pass its own request ID so one request can be followed across
+# services. Anything else is replaced, so the logs never carry arbitrary input.
+REQUEST_ID_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,64}")
+
+_log_lock = threading.Lock()
+
+
+def log(level, msg, stream=None, **fields):
+    """Write one JSON log line to stdout."""
+    record = {
+        "time": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+        "level": level,
+        "msg": msg,
+        "service": SERVICE_NAME,
+        "environment": ENVIRONMENT,
+        **fields,
+    }
+    line = json.dumps(record, separators=(",", ":"))
+    with _log_lock:
+        out = stream or sys.stdout
+        out.write(line + "\n")
+        out.flush()
+
+
+def request_id_from(value):
+    """Return the caller's request ID if it is safe to log, otherwise a new one."""
+    if value and REQUEST_ID_PATTERN.fullmatch(value):
+        return value
+    return uuid.uuid4().hex
 
 
 def get_port(environ=os.environ):
@@ -29,14 +73,25 @@ class Handler(BaseHTTPRequestHandler):
     server_version = SERVICE_NAME
     sys_version = ""
 
+    def handle_one_request(self):
+        # Every request, including ones http.server answers itself (400 for a
+        # malformed request, 501 for an unsupported method), starts here.
+        self.started = time.monotonic()
+        self.request_id = None
+        super().handle_one_request()
+
     def do_GET(self):
-        path = self.path.split("?", 1)[0]
+        path = self.request_path()
         if path == "/healthz":
             self.reply(200, "ok")
         elif path == "/":
             self.reply(200, f"Hello from {SERVICE_NAME}")
         else:
             self.reply(404, "not found")
+
+    def request_path(self):
+        """The path without its query string, which can hold tokens."""
+        return getattr(self, "path", "").split("?", 1)[0]
 
     def reply(self, status, text):
         body = f"{text}\n".encode()
@@ -45,6 +100,41 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def send_response(self, code, message=None):
+        # http.server sends every response through here, error responses too,
+        # so every response gets a request ID and one JSON log line.
+        if self.request_id is None:
+            headers = getattr(self, "headers", None)
+            self.request_id = request_id_from(headers.get("X-Request-Id") if headers else None)
+        super().send_response(code, message)
+        # Returned so a caller can quote it when reporting a problem.
+        self.send_header("X-Request-Id", self.request_id)
+
+    def log_request(self, code="-", size="-"):
+        # Called by send_response, before the response is written, so the line
+        # is never lost if the caller disconnects. Kubernetes probes call
+        # /healthz every few seconds; logging them would bury real requests,
+        # so only failed health checks are logged.
+        status = int(code) if str(code).isdigit() else 0
+        path = self.request_path()
+        if path == "/healthz" and status == 200:
+            return
+        log(
+            "ERROR" if status >= 500 else "INFO",
+            "request",
+            request_id=self.request_id,
+            method=self.command,
+            path=path,
+            status=status,
+            duration_ms=round((time.monotonic() - self.started) * 1000, 1),
+        )
+
+    def log_message(self, format, *args):
+        # Replaces http.server's plain-text logs, which include the full
+        # request line (query string too). Every response is logged as JSON
+        # in log_request instead, error responses included.
+        pass
 
 
 def make_server(port, host="0.0.0.0"):
@@ -56,13 +146,13 @@ def main():
     try:
         port = get_port()
     except ValueError as error:
-        print(f"{SERVICE_NAME}: {error}", file=sys.stderr)
+        log("ERROR", "invalid configuration", stream=sys.stderr, error=str(error))
         return 2
 
     server = make_server(port)
 
     def stop(signum, frame):
-        print(f"{SERVICE_NAME} received {signal.Signals(signum).name}, shutting down", flush=True)
+        log("INFO", "shutting down", signal=signal.Signals(signum).name)
         # Signal handlers run in the main thread, which is inside serve_forever().
         # shutdown() waits for serve_forever() to return, so it must run in
         # another thread or it would wait for itself forever.
@@ -71,10 +161,10 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
 
-    print(f"{SERVICE_NAME} listening on port {port}", flush=True)
+    log("INFO", "listening", port=port)
     server.serve_forever()
     server.server_close()
-    print(f"{SERVICE_NAME} stopped", flush=True)
+    log("INFO", "stopped")
     return 0
 
 

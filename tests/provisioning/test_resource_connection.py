@@ -22,7 +22,7 @@ class ResourceValues(unittest.TestCase):
         values = generate_values(CONFIG, IMAGE, DIGEST)
         for env, value in values.items():
             settings = {item["name"]: item["value"] for item in value["env"]}
-            self.assertEqual(settings, {"AWS_REGION": "eu-west-2",
+            self.assertEqual(settings, {"ENVIRONMENT": env, "AWS_REGION": "eu-west-2",
                 "QUEUE_URL": f"https://sqs.eu-west-2.amazonaws.com/264724983119/linkly-demo-worker-{env}",
                 "BUCKET_NAME": f"linkly-demo-worker-{env}-264724983119"})
             self.assertFalse(value["service"]["enabled"])
