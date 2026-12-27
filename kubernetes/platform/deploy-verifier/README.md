@@ -19,6 +19,53 @@ Installed by `scripts/bootstrap-deploy-verifier.sh`; the manifests come from
 `scripts/deploy-verifier/render.py`. Argo CD does not manage anything here, and
 no AppProject can deploy to the `deploy-verifier` namespace.
 
+## Monitoring verification (TEAMBRAVO-122)
+
+The existing access-verifier runner also reports:
+
+- `monitoring-check/<team>/<service>/<env>`.
+
+Monitoring verification runs for registered services with and without
+requested AWS resources, after a successful deploy check from the
+trusted deployment verifier App.
+
+The verifier checks:
+
+- Workload ownership labels.
+- The expected deployed image digest.
+- Ready-pod, CPU, memory and restart metrics.
+- Metric coverage for the running workload pods.
+- SQS exporter availability, queue metrics and shared alert rule health
+  when a queue is requested.
+
+An empty metric result is a failure, not a zero value.
+
+Up to three monitoring checks execute concurrently per polling cycle.
+Each subprocess has a 150-second verification deadline and a
+165-second outer timeout. Monitoring consumes part of the existing
+access runner's execution budget.
+
+Monitoring results are reported independently of AWS access verification
+and do not change the production promotion gate.
+
+Completed results are reported on the original service request issue,
+including a dashboard link filtered by team, environment, namespace
+and service. Grafana remains private and requires authorised access
+through a local port-forward.
+
+The existing access verifier GitHub App is reused. No additional
+GitHub App or AWS permissions are required for monitoring verification.
+
+### Known limitations
+
+- SQS queues must be configured in the existing YACE exporter before
+  monitoring verification can succeed.
+- CloudWatch may omit datapoints for inactive queues. Missing metrics
+  are reported explicitly rather than converted to zero.
+- Monitoring checks do not send synthetic alerts or modify queues.
+- A completed failed check remains evidence for that release; a
+  subsequent release obtains a new verification result.
+
 ## Two GitHub Apps
 
 Each runner has its own GitHub App, its own private key and its own Secret,
