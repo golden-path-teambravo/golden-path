@@ -200,7 +200,7 @@ opts = ["CreateNamespace=false", "FailOnSharedResource=true"]
 checks = {
     "names": sorted(items) == ["dev-services", "prod-services"],
     "sync": sp("dev-services").get("automated") == {"enabled": True, "selfHeal": True, "prune": False}
-            and "automated" not in sp("prod-services")
+            and sp("prod-services").get("automated") == {"enabled": True, "selfHeal": False, "prune": False}
             and sp("dev-services")["syncOptions"] == opts and sp("prod-services")["syncOptions"] == opts,
     "projects": [items[n]["spec"]["template"]["spec"]["project"] for n in ("dev-services", "prod-services")] == ["dev", "prod"],
 }
@@ -208,7 +208,7 @@ sys.exit(not checks[sys.argv[2]])
 PY
 }
 ok "both ApplicationSets applied: dev-services and prod-services" 'sets_check names'
-ok "dev syncs automatically with self-heal, prod has no automatic sync, both FailOnSharedResource" 'sets_check sync'
+ok "dev syncs automatically with self-heal, prod automatically without self-heal (TEAMBRAVO-119), both FailOnSharedResource" 'sets_check sync'
 ok "fixed projects: dev-services uses dev, prod-services uses prod" 'sets_check projects'
 ok "Argo CD installed with the values file that turns on stricter Git file matching" 'grep -q "^helm upgrade --install argocd .* --values .*kubernetes/argocd/values.yaml" "$C/log" && grep -q "^    applicationsetcontroller.enable.new.git.file.globbing: true$" "$C/repo/kubernetes/argocd/values.yaml"'
 ok "record ConfigMap holds revision, PR, chart and golden-path commit" 'cm=$(stdin_n \$); grep -q "gitopsRevision: \"\\?$REV" "$cm" && grep -q "gitopsPullRequest: \"3\"" "$cm" && grep -q "chartVersion: 10.20.9" "$cm" && grep -q "goldenPathCommit: " "$cm"'
@@ -369,7 +369,11 @@ prune() { sed -i 's/prune: false/prune: true/' "$C/fix/tree/argocd/applicationse
 AS="fix/tree/argocd/applicationsets"
 pre81() { sed -i '/- FailOnSharedResource=true/d' "$C/$AS/dev-services.yaml"; }
 permissive() { sed -i -e '/- path: "services\/\(analytics\|accounts\|growth\|integrations\|mobile\)\//d' -e 's#services/links/\*/values-dev.yaml#services/*/*/values-dev.yaml#' "$C/$AS/dev-services.yaml"; }
-prodauto() { sed -i 's/^      syncPolicy:$/&\n        automated: {enabled: true, selfHeal: true, prune: false}/' "$C/$AS/prod-services.yaml"; }
+prodheal() { sed -i 's/selfHeal: false/selfHeal: true/' "$C/$AS/prod-services.yaml"; }
+prodmanual() { sed -i '/^        automated:$/,/^          prune: false$/d' "$C/$AS/prod-services.yaml"; }
+prodprune() { sed -i 's/prune: false/prune: true/' "$C/$AS/prod-services.yaml"; }
+prodkube() { sed -i 's/kubeVersion: "1.36.0"/kubeVersion: "1.30.0"/' "$C/$AS/prod-services.yaml"; }
+prodnoapis() { sed -i '/^            apiVersions:$/,/^              - networking.k8s.io\/v1\/Ingress$/d' "$C/$AS/prod-services.yaml"; }
 prodgone() { rm "$C/$AS/prod-services.yaml"; }
 prodasdev() { sed -i 's/^      project: prod$/      project: dev/' "$C/$AS/prod-services.yaml"; }
 prodreadsdev() { sed -i '/\$values/s/values-prod.yaml/values-dev.yaml/' "$C/$AS/prod-services.yaml"; }
@@ -464,7 +468,11 @@ fail_case "scmProvider ApplicationSet" "only the Git generator is allowed" scm
 fail_case "root Application smuggled in" "only ApplicationSets are allowed" rootapp
 fail_case "pre-81 dev ApplicationSet (no FailOnSharedResource)" "sync options must be exactly" pre81
 fail_case "dev generator reading every squad folder" "differs from the approved dev ApplicationSet" permissive
-fail_case "automatic prod sync" "automatic prod sync is not approved" prodauto
+fail_case "prod with self-heal" "self-healing must stay off in prod" prodheal
+fail_case "manual prod sync (TEAMBRAVO-119 requires automatic)" "automatic sync is required" prodmanual
+fail_case "prod with prune" "automatic pruning must stay disabled" prodprune
+fail_case "prod with another kubeVersion" "differs from the approved prod ApplicationSet at spec.template.spec.sources[0].helm.kubeVersion" prodkube
+fail_case "prod without pinned apiVersions" "differs from the approved prod ApplicationSet at spec.template.spec.sources[0].helm.apiVersions" prodnoapis
 fail_case "prod ApplicationSet missing" "are both required" prodgone
 fail_case "prod ApplicationSet with project dev" "template project must be the fixed name prod" prodasdev
 fail_case "prod ApplicationSet reading dev values" "differs from the approved prod ApplicationSet" prodreadsdev
