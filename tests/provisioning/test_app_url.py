@@ -3,6 +3,7 @@
 import contextlib
 import datetime
 import io
+import os
 import socket
 import ssl
 import unittest
@@ -145,6 +146,16 @@ class PublishTest(unittest.TestCase):
         notices = [c["body"] for c in self.comments if c["body"].startswith(status.NOTICE_MARKER)]
         self.assertEqual(len(notices), 1)
         self.assertIn(f"@priya-dev your service is live in dev: https://{DEV_HOST}/", notices[0])
+
+    def test_verification_keeps_the_shared_grafana_link(self):
+        # Imad, #153: verification rebuilt the status with a localhost Grafana link.
+        progress.record_success(self.issue, "repository_created", "https://github.com/golden-path-teambravo/orders")
+        progress.record_success(self.issue, "team_recorded", "team:mobile")
+        with patch.dict(os.environ, {"GRAFANA_DASHBOARD_URL": "https://grafana.example.net"}):
+            self.record()
+        body = self.status_body()
+        self.assertIn("(https://grafana.example.net/d/linkly-service-overview?var-team=mobile&var-environment=dev", body)
+        self.assertNotIn("localhost:3000", body)
 
     def test_next_action_gives_the_live_urls(self):
         self.gitops.releases["prod"] = "d" * 40

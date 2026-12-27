@@ -271,7 +271,10 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(env, {"GITOPS_TOKEN": "${{ steps.app-token.outputs.token }}",
                                "GH_TOKEN": "${{ github.token }}",
                                "DEPLOY_VERIFIER_APP_ID": "${{ vars.DEPLOY_VERIFIER_APP_ID }}",
-                               "ACCESS_VERIFIER_APP_ID": "${{ vars.ACCESS_VERIFIER_APP_ID }}"})
+                               "ACCESS_VERIFIER_APP_ID": "${{ vars.ACCESS_VERIFIER_APP_ID }}",
+                               # Non-secret: keep the shared dashboards when the status is rebuilt (#153).
+                               "ARGOCD_DASHBOARD_URL": "${{ vars.ARGOCD_DASHBOARD_URL }}",
+                               "GRAFANA_DASHBOARD_URL": "${{ vars.GRAFANA_DASHBOARD_URL }}"})
         self.assertFalse(self.steps["Checkout Repository"]["with"]["persist-credentials"])
 
 

@@ -141,7 +141,11 @@ PROD_RELEASE = (
 # comment records a state only after its notice was delivered, so a failed
 # notice is tried again on the next update.
 NOTICE_MARKER = "<!-- linkly-request-notice:v1 -->"
-NOTICE_STATE = re.compile(r"<!-- linkly-request-notice-state:([a-z_-]+) -->\Z")
+# The status comment ends with the last delivered state and how many notices have
+# been delivered. Each notice carries the number it was sent as, so a notice that
+# was posted when the status update then failed is found again on retry.
+NOTICE_STATE = re.compile(r"<!-- linkly-request-notice-state:([a-z_-]+):([0-9]+) -->\Z")
+NOTICE_FOR = "<!-- linkly-request-notice-for:{number}:{state} -->"
 LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}")
 
 # Shared Linkly Service Overview dashboard (TEAMBRAVO-88).
@@ -266,7 +270,7 @@ def next_action(done):
 
 
 def render_status(issue, progress, phase, outcome, reason, run_id, dashboard="", waiting=None, grafana="",
-                  notified=None):
+                  notified=None, notices=0):
     if (
         waiting is not None and waiting not in WAITING
     ) or (
@@ -372,37 +376,48 @@ def render_status(issue, progress, phase, outcome, reason, run_id, dashboard="",
         "",
         f"[Latest workflow run](https://github.com/{REPOSITORY}/actions/runs/{run_id})",
     ])
-    if notified:
-        lines.extend(["", f"<!-- linkly-request-notice-state:{notified} -->"])
+    if notified or notices:
+        lines.extend(["", f"<!-- linkly-request-notice-state:{notified or 'none'}:{notices} -->"])
     return "\n".join(lines)
 
 
-def find_status(issue):
+def bot_comments(issue):
+    """Every comment the platform bot wrote on the issue."""
     endpoint = f"repos/{REPOSITORY}/issues/{issue}/comments"
-    matches = []
-    page = 1
+    found, page = [], 1
     while True:
         comments = github_api(f"{endpoint}?per_page=100&page={page}")
-        for comment in comments:
-            if (
-                (comment.get("user") or {}).get("login") == BOT_LOGIN
-                and (comment.get("body") or "").startswith(MARKER + "\n")
-            ):
-                matches.append(comment)
+        found += [c for c in comments if (c.get("user") or {}).get("login") == BOT_LOGIN]
         if len(comments) < 100:
-            break
+            return found
         page += 1
+
+
+def find_status(issue, comments=None):
+    if comments is None:
+        comments = bot_comments(issue)
+    matches = [c for c in comments if (c.get("body") or "").startswith(MARKER + "\n")]
     if len(matches) > 1:
         raise ValueError("Multiple status comments")
     return matches[0] if matches else None
 
 
 def stored_state(body):
+    """(last delivered state or None, number of notices delivered) from a status comment."""
     match = NOTICE_STATE.search(body or "")
-    return match.group(1) if match else None
+    if not match:
+        return None, 0
+    state = match.group(1)
+    return (None if state == "none" else state), int(match.group(2))
 
 
-def notice_body(login, state, done, reason):
+def notice_already_posted(comments, number, state):
+    """True if an earlier try posted this notice but could not save the status."""
+    marker = NOTICE_FOR.format(number=number, state=state)
+    return any((c.get("body") or "").startswith(NOTICE_MARKER + "\n" + marker + "\n") for c in comments)
+
+
+def notice_body(login, state, done, reason, number=1):
     # Early failures (an invalid request form) happen before the service has a repository.
     service = done["repository_created"].rsplit("/", 1)[-1] if "repository_created" in done else None
     named = f"your service `{service}`" if service else "your service"
@@ -416,42 +431,54 @@ def notice_body(login, state, done, reason):
         text = (f"{request} needs attention.\n\n"
                 f"**What went wrong:** {failure}\n\n"
                 f"**Who needs to act:** {FAILURE_OWNERS.get(reason, PLATFORM)}")
-    return (f"{NOTICE_MARKER}\n@{login} {text}\n\n"
+    return (f"{NOTICE_MARKER}\n{NOTICE_FOR.format(number=number, state=state)}\n@{login} {text}\n\n"
             "The status comment on this issue says what to do next and where to look.")
 
 
-def notify_requester(issue, state, done, reason):
+def notify_requester(issue, state, done, reason, number=1):
     """Mention the person who opened the request. Skip bots and odd logins."""
     user = github_api(f"repos/{REPOSITORY}/issues/{issue}").get("user") or {}
     login = user.get("login")
     if user.get("type") != "User" or not isinstance(login, str) or not LOGIN.fullmatch(login):
         return False
     github_api(f"repos/{REPOSITORY}/issues/{issue}/comments", method="POST",
-               payload={"body": notice_body(login, state, done, reason)})
+               payload={"body": notice_body(login, state, done, reason, number)})
     return True
 
 
-def update_status(issue, phase, outcome, reason, run_id, dashboard="", waiting=None, grafana=""):
+def update_status(issue, phase, outcome, reason, run_id, dashboard=None, waiting=None, grafana=None):
     if not isinstance(issue, int) or isinstance(issue, bool) or issue < 1:
         raise ValueError("Invalid issue")
-    comment = find_status(issue)
+    # Every workflow that rebuilds the status keeps the shared dashboards (Imad, #153).
+    if dashboard is None:
+        dashboard = os.environ.get("ARGOCD_DASHBOARD_URL", "")
+    if grafana is None:
+        grafana = os.environ.get("GRAFANA_DASHBOARD_URL", "")
+    comments = bot_comments(issue)
+    comment = find_status(issue, comments)
     # Fetch the machine-readable progress immediately before rendering.
     progress = read_progress(issue)
     if phase == "gitops" and not {"request_validated", "repository_created"} <= verified_steps(progress).keys():
         raise ValueError("GitOps status requires an existing verified service request")
     done = verified_steps(progress)
     # Tell the requester once each time they become blocked or their service goes live.
-    previous = stored_state(comment["body"]) if comment else None
+    previous, notices = stored_state(comment["body"]) if comment else (None, 0)
     state = notice_state(done, outcome, reason)
     notified = state if state and state == previous else None
     if state and state != previous:
-        try:
-            notify_requester(issue, state, done, reason)
-            notified = state
-        except (subprocess.CalledProcessError, OSError, ValueError, KeyError) as error:
-            # Not recorded as delivered, so the next update tries again. The status is still saved.
-            print(f"::warning::requester notice not sent ({type(error).__name__}); retrying on the next update")
-    body = render_status(issue, progress, phase, outcome, reason, run_id, dashboard, waiting, grafana, notified)
+        number = notices + 1
+        if notice_already_posted(comments, number, state):
+            # Posted on an earlier try whose status update failed: do not mention twice.
+            notified, notices = state, number
+        else:
+            try:
+                notify_requester(issue, state, done, reason, number)
+                notified, notices = state, number
+            except (subprocess.CalledProcessError, OSError, ValueError, KeyError) as error:
+                # Not recorded as delivered, so the next update tries again. The status is still saved.
+                print(f"::warning::requester notice not sent ({type(error).__name__}); retrying on the next update")
+    body = render_status(issue, progress, phase, outcome, reason, run_id, dashboard, waiting, grafana,
+                         notified, notices)
     if comment is None:
         github_api(f"repos/{REPOSITORY}/issues/{issue}/comments", method="POST", payload={"body": body})
     elif comment["body"] != body:

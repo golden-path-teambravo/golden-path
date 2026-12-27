@@ -349,11 +349,59 @@ class TestRequestStatus(unittest.TestCase):
             self.assertIn("requester notice not sent", out.getvalue())
             (saved,) = [c for c in comments if c["body"].startswith(status.MARKER)]
             self.assertIn("Action required", saved["body"])          # the status was still saved
-            self.assertIsNone(status.stored_state(saved["body"]))     # but not marked as delivered
+            self.assertIsNone(status.stored_state(saved["body"])[0])  # but not marked as delivered
             status.update_status(self.issue, "resources", "failure", "resources", 12346)
             status.update_status(self.issue, "resources", "failure", "resources", 12347)
         self.assertEqual(len(self.notices(comments)), 1)
         self.assertEqual(len(attempts), 2)
+
+    def test_a_delivered_notice_is_not_repeated_when_the_status_save_failed(self):
+        # Imad's second review: the mention is posted, then saving the status fails.
+        comments = []
+        api = self.notify_api(comments)
+        saves = []
+
+        def status_save_fails_once(endpoint, method="GET", payload=None):
+            if method in ("POST", "PATCH") and payload["body"].startswith(status.MARKER):
+                saves.append(1)
+                if len(saves) == 1:
+                    raise subprocess.CalledProcessError(1, ["gh", "api"])
+            return api(endpoint, method, payload)
+
+        with patch.object(status, "github_api", side_effect=status_save_fails_once), \
+                patch.object(status, "read_progress", return_value=self.progress):
+            with self.assertRaises(subprocess.CalledProcessError):
+                status.update_status(self.issue, "resources", "failure", "resources", 12345)
+            self.assertEqual(len(self.notices(comments)), 1)
+            status.update_status(self.issue, "resources", "failure", "resources", 12346)
+            status.update_status(self.issue, "resources", "failure", "resources", 12347)
+        self.assertEqual(len(self.notices(comments)), 1)                # never mentioned twice
+        (saved,) = [c for c in comments if c["body"].startswith(status.MARKER)]
+        self.assertIn("Action required", saved["body"])                  # the status was saved on retry
+        self.assertEqual(status.stored_state(saved["body"]), ("blocked-resources", 1))
+
+    def test_the_same_failure_after_a_recovery_is_announced_again(self):
+        comments = []
+        with patch.object(status, "github_api", side_effect=self.notify_api(comments)), \
+                patch.object(status, "read_progress", return_value=self.progress):
+            status.update_status(self.issue, "resources", "failure", "resources", 1)
+            status.update_status(self.issue, "resources", "in_progress", "resources", 2)
+            status.update_status(self.issue, "resources", "failure", "resources", 3)
+        notices = self.notices(comments)
+        self.assertEqual(len(notices), 2)
+        self.assertIn("<!-- linkly-request-notice-for:1:blocked-resources -->", notices[0])
+        self.assertIn("<!-- linkly-request-notice-for:2:blocked-resources -->", notices[1])
+
+    def test_rebuilding_the_status_keeps_the_shared_dashboards(self):
+        comments = []
+        env = {"ARGOCD_DASHBOARD_URL": "https://argocd.example.net", "GRAFANA_DASHBOARD_URL": "https://grafana.example.net"}
+        with patch.object(status, "github_api", side_effect=self.notify_api(comments)), \
+                patch.object(status, "read_progress", return_value=self.progress), \
+                patch.dict(status.os.environ, env):
+            body = status.update_status(self.issue, "verification", "success", "verification", 12345)
+        self.assertIn("(https://grafana.example.net/d/linkly-service-overview?var-team=links", body)
+        self.assertIn("https://argocd.example.net/applications", body)
+        self.assertNotIn("localhost:3000", body)
 
     def test_no_notice_while_work_is_in_progress(self):
         comments = []
