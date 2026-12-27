@@ -42,6 +42,8 @@ GITOPS_REPO_URL="git@github.com:${GITOPS_REPO}.git"
 MANAGED_LABEL="platform.linkly.internal/managed-by=bootstrap-argocd"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ARGOCD_DIR="${REPO_ROOT}/kubernetes/argocd"
+# Traefik may read TLS Secrets only in the squad namespaces (scripts/bootstrap-platform.sh).
+TRAEFIK_TLS_ACCESS="${REPO_ROOT}/kubernetes/platform/traefik/tls-secret-access.yaml"
 VALUES_FILE="${ARGOCD_DIR}/values.yaml"
 PIN_FILE="${ARGOCD_DIR}/gitops-revision"
 LOCK_FILE="${ARGOCD_DIR}/gitops-admin-manifests"
@@ -72,7 +74,8 @@ for f in \
   "$MONITORING_PIN_FILE" \
   "$MONITORING_LOCK_FILE" \
   "${MONITORING_DIR}/namespace.yaml" \
-  "${MONITORING_DIR}/application.yaml"; do
+  "${MONITORING_DIR}/application.yaml" \
+  "$TRAEFIK_TLS_ACCESS"; do
   [[ -r "$f" ]] || fail "cannot read $f"
 done
 
@@ -348,6 +351,9 @@ echo "==> Applying squad namespaces and RBAC from ${rev}"
 # Conflicts are not forced: if someone else changed one of these fields, the
 # script stops instead of overwriting their change.
 ssa -f "${WORK}/namespaces.json" || fail "could not apply platform/namespaces (see the message above)"
+
+echo "==> Letting Traefik read TLS Secrets in the squad namespaces"
+ssa -f "$TRAEFIK_TLS_ACCESS" || fail "could not apply ${TRAEFIK_TLS_ACCESS}"
 
 echo "==> Applying the monitoring namespace"
 

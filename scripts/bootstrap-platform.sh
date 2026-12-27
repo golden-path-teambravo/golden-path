@@ -63,7 +63,8 @@ strip_cr() { local v="$1"; echo "${v//$'\r'/}"; }
 for cmd in aws kubectl helm git "$PYTHON"; do
   command -v "$cmd" >/dev/null || fail "$cmd is not installed"
 done
-for f in "$LOCK_FILE" "${PLATFORM_DIR}/namespaces.yaml"; do
+for f in "$LOCK_FILE" "${PLATFORM_DIR}/namespaces.yaml" "${PLATFORM_DIR}/traefik/rbac.yaml" \
+  "${PLATFORM_DIR}/traefik/tls-secret-access.yaml"; do
   [[ -r "$f" ]] || fail "cannot read $f"
 done
 
@@ -162,6 +163,23 @@ install_release() { # RELEASE [helm arguments...]
 install_release aws-load-balancer-controller \
   --set-string "clusterName=${CLUSTER_NAME}" --set-string "region=${AWS_REGION}" \
   --set-string "vpcId=${vpc_id}"
+# Traefik's RBAC is ours, not the chart's: no Secret access outside the
+# namespaces it watches (kubernetes/platform/traefik/rbac.yaml). Applied before
+# the chart, so a re-run that removes the chart's ClusterRole leaves no gap.
+echo "==> Applying Traefik's RBAC"
+kc apply --server-side --field-manager="$FIELD_MANAGER" --request-timeout=60s \
+  -f "${PLATFORM_DIR}/traefik/rbac.yaml" >/dev/null
+# The squad namespaces are created by scripts/bootstrap-argocd.sh, which then
+# applies these Roles. On a re-run they already exist: apply them here too.
+tls_namespaces="$(sed -n 's/^  namespace: //p' "${PLATFORM_DIR}/traefik/tls-secret-access.yaml" | sort -u)"
+# shellcheck disable=SC2086 # one argument per namespace
+if kc get namespace $tls_namespaces --request-timeout=60s >/dev/null 2>&1; then
+  kc apply --server-side --field-manager="$FIELD_MANAGER" --request-timeout=60s \
+    -f "${PLATFORM_DIR}/traefik/tls-secret-access.yaml" >/dev/null
+  echo "    TLS Secret access in $(wc -w <<<"$tls_namespaces") squad namespaces"
+else
+  echo "    squad namespaces not created yet: scripts/bootstrap-argocd.sh grants TLS Secret access"
+fi
 # Traefik's CRDs are not installed: only the Kubernetes Ingress provider is on.
 install_release traefik --skip-crds
 # cert-manager installs its CRDs from the chart (crds.enabled, kept on uninstall).
