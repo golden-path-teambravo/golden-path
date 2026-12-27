@@ -1,7 +1,50 @@
 #!/usr/bin/env bash
 echo "aws $*" >>"$LOG"
 case "$1 $2" in
-  "sts get-caller-identity") printf '%s\r\n' "${FAKE_ACCOUNT:-111122223333}" ;;
+  "sts get-caller-identity")
+    if [[ " $* " == *" --query Arn "* ]]; then
+      printf '%s\r\n' "${FAKE_SLACK_READER_ARN:-arn:aws:sts::111122223333:assumed-role/linkly-slack-webhook-reader-role/test}"
+    else
+      printf '%s\r\n' "${FAKE_ACCOUNT:-111122223333}"
+    fi
+    ;;
+  "secretsmanager get-secret-value")
+    if [[ -n "${FAKE_SLACK_ERROR:-}" ]]; then
+      echo "error: simulated Secrets Manager retrieval failure" >&2
+      exit 1
+    fi
+
+    "$PYTHON" - <<'PY'
+import json
+import os
+
+keys = (
+    "platform", "links", "analytics", "accounts",
+    "growth", "integrations", "mobile",
+)
+
+version = os.environ.get("FAKE_SLACK_VERSION", "initial")
+
+values = {
+    key: f"https://example.invalid/slack-test-{version}-{key}"
+    for key in keys
+}
+
+mode = os.environ.get("FAKE_SLACK_MODE", "")
+
+if mode == "missing":
+    del values["mobile"]
+elif mode == "empty":
+    values["mobile"] = ""
+elif mode == "extra":
+    values["unexpected"] = "invalid"
+elif mode == "malformed":
+    print(json.dumps("not-valid-json"))
+    raise SystemExit(0)
+
+print(json.dumps(json.dumps(values)))
+PY
+    ;;
   "eks describe-cluster") echo ACTIVE ;;
   "eks update-kubeconfig")
     while [[ $# -gt 0 ]]; do [[ "$1" == --kubeconfig ]] && kc="$2"; shift; done

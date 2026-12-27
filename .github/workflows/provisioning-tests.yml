@@ -9,8 +9,11 @@ on:
       - "templates/**"
       - "scripts/check-gitops-freshness.sh"
       - "tests/gitops/test-freshness.sh"
+      - ".github/workflows/service-repository.yml"
       - ".github/workflows/sync-service-images.yml"
+      - ".github/workflows/reusable-gitops-update.yml"
       - ".github/workflows/provisioning-tests.yml"
+      - ".github/workflows/record-verification.yml"
 
 permissions:
   contents: read

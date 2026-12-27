@@ -15,8 +15,8 @@ ACTIONS_APP_ID = 15368
 CHECKS = f"repos/golden-path-teambravo/orders/commits/{SHA}/check-runs"
 
 
-def check(status="completed", conclusion="success", slug="github-actions"):
-    return {"name": sr.REQUIRED_CHECK, "status": status, "conclusion": conclusion,
+def check(status="completed", conclusion="success", slug="github-actions", check_id=100):
+    return {"id": check_id, "head_sha": SHA, "name": sr.REQUIRED_CHECK, "status": status, "conclusion": conclusion,
             "app": {"slug": slug, "id": ACTIONS_APP_ID}}
 
 
@@ -130,6 +130,21 @@ class WaitForRequiredCheck(unittest.TestCase):
     def test_checks_from_other_apps_are_ignored(self):
         with self.assertRaisesRegex(ValueError, "Timed out"):
             self.run_wait([[check(slug="someone-else")]] * 5, timeout=60)
+
+
+    def test_separate_successful_suites_no_longer_block_retry(self):
+        self.run_wait([[check(check_id=100), check(check_id=200)]])
+
+    def test_newer_failure_cannot_fall_back_to_old_success(self):
+        with self.assertRaisesRegex(ValueError, "did not pass"):
+            self.run_wait([[check(check_id=100), check(check_id=200, conclusion="failure")]])
+
+    def test_waits_for_newer_pending_check_even_with_old_success(self):
+        _, sleeps = self.run_wait([
+            [check(), check(check_id=200, status="in_progress", conclusion=None)],
+            [check(), check(check_id=200)],
+        ])
+        self.assertEqual(sleeps, [20])
 
     def test_invalid_sha_is_refused(self):
         with patch.object(sr, "github_api") as api:
@@ -287,6 +302,49 @@ class GitHubApi(unittest.TestCase):
         done = subprocess.CompletedProcess([], 0, stdout="", stderr="")
         with patch.object(sr.subprocess, "run", return_value=done):
             self.assertEqual(sr.github_api("orgs/x", method="PUT", data={}), {})
+
+
+
+
+class LatestRequiredCheck(unittest.TestCase):
+    def select(self, checks):
+        with patch.object(sr, "github_api", return_value={"check_runs": checks}):
+            return sr.get_required_check_app_id("orders", SHA)
+
+    def test_selection_does_not_depend_on_api_order(self):
+        self.assertEqual(self.select([check(check_id=200), check(check_id=100)]), ACTIONS_APP_ID)
+        with self.assertRaisesRegex(ValueError, "not passed"):
+            self.select([check(check_id=200, conclusion="failure"), check(check_id=100)])
+
+    def test_wrong_sha_and_missing_ids_fail_closed(self):
+        for changes in ({"head_sha": "b" * 40}, {"id": None}):
+            candidate = check()
+            candidate.update(changes)
+            with self.assertRaises(ValueError):
+                self.select([candidate])
+
+    def test_other_app_with_same_slug_is_not_trusted(self):
+        candidate = check()
+        candidate['app']['id'] = 999
+        with self.assertRaisesRegex(ValueError, "No matching"):
+            self.select([candidate])
+
+    def test_newest_pending_check_does_not_pass_governance(self):
+        with self.assertRaisesRegex(ValueError, "not passed"):
+            self.select([check(), check(check_id=200, status="queued", conclusion=None)])
+
+    def test_truncated_page_fails_closed(self):
+        with patch.object(sr, "github_api", return_value={"check_runs": [check()], "total_count": 2}):
+            with self.assertRaisesRegex(ValueError, "Incomplete"):
+                sr.get_required_check_app_id("orders", SHA)
+
+    def test_later_pages_are_checked_before_accepting_success(self):
+        pages = [{"check_runs": [check(check_id=i) for i in range(1, 101)], "total_count": 101},
+                 {"check_runs": [check(check_id=101, conclusion="failure")], "total_count": 101}]
+        with patch.object(sr, "github_api", side_effect=pages) as api:
+            with self.assertRaisesRegex(ValueError, "not passed"):
+                sr.get_required_check_app_id("orders", SHA)
+        self.assertIn('page=2', api.call_args.args[0])
 
 
 if __name__ == "__main__":

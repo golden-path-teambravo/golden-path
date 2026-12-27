@@ -31,7 +31,7 @@ data "aws_iam_policy_document" "trust" {
   }
 }
 
-# Access to this service's own queues and buckets only
+# Access to this service's own queues, buckets and secrets only
 data "aws_iam_policy_document" "access" {
   dynamic "statement" {
     for_each = length(var.queue_arns) > 0 ? [1] : []
@@ -78,6 +78,52 @@ data "aws_iam_policy_document" "access" {
       ]
 
       resources = [for arn in var.bucket_arns : "${arn}/*"]
+    }
+  }
+
+  # The automatic access test (TEAMBRAVO-117) removes the object versions and
+  # delete markers it creates, only under its own prefix
+  dynamic "statement" {
+    for_each = length(var.bucket_arns) > 0 ? [1] : []
+
+    content {
+      sid       = "CleanUpAccessTestVersions"
+      effect    = "Allow"
+      actions   = ["s3:DeleteObjectVersion"]
+      resources = [for arn in var.bucket_arns : "${arn}/_linkly-access-test/*"]
+    }
+  }
+
+  dynamic "statement" {
+    for_each = length(var.bucket_arns) > 0 ? [1] : []
+
+    content {
+      sid       = "ListAccessTestVersions"
+      effect    = "Allow"
+      actions   = ["s3:ListBucketVersions"]
+      resources = var.bucket_arns
+
+      condition {
+        test     = "StringLike"
+        variable = "s3:prefix"
+        values   = ["_linkly-access-test/*"]
+      }
+    }
+  }
+
+  dynamic "statement" {
+    for_each = length(var.secret_arns) > 0 ? [1] : []
+
+    content {
+      sid    = "ReadOwnSecrets"
+      effect = "Allow"
+
+      actions = [
+        "secretsmanager:GetSecretValue",
+        "secretsmanager:DescribeSecret"
+      ]
+
+      resources = var.secret_arns
     }
   }
 }

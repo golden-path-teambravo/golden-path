@@ -36,6 +36,23 @@ denied() {
     result "$name" pass "denied"
   else result "$name" fail "failed for another reason: $(echo "$out" | tail -1 | cut -c1-200)"; fi
 }
+# denied_put CHECK BUCKET BODY: a write under PREFIX that must be refused. If
+# it is unexpectedly allowed, remove exactly the version it created (or the
+# object, in a bucket without versioning) so the failed check leaves nothing.
+denied_put() {
+  name="$1"; target="$2"
+  if out=$(aws s3api put-object --bucket "$target" --key "${PREFIX}probe" --body "$3" \
+      --query VersionId --output text 2>&1); then
+    case "$out" in
+      ""|None|null) removed=$(aws s3api delete-object --bucket "$target" --key "${PREFIX}probe" >/dev/null 2>&1 && echo yes) ;;
+      *) removed=$(aws s3api delete-object --bucket "$target" --key "${PREFIX}probe" --version-id "$out" >/dev/null 2>&1 && echo yes) ;;
+    esac
+    if [ "${removed:-}" = yes ]; then result "$name" fail "was allowed (the test object was removed again)"
+    else result "$name" fail "was allowed, and the test object could not be removed; the bucket lifecycle rule expires it after 1 day"; fi
+  elif echo "$out" | grep -Eq "$REFUSED"; then
+    result "$name" pass "denied"
+  else result "$name" fail "failed for another reason: $(echo "$out" | tail -1 | cut -c1-200)"; fi
+}
 
 # --- identity -------------------------------------------------------------
 if [ -n "${AWS_ACCESS_KEY_ID:-}" ] || [ -n "${AWS_SECRET_ACCESS_KEY:-}" ]; then
@@ -85,8 +102,9 @@ cleanup() {
     aws s3api delete-object --bucket "$BUCKET" --key "${PREFIX}probe" >/dev/null 2>&1 || true
   fi
   # Remove every version and delete marker this run left. Needs
-  # s3:ListBucketVersions and s3:DeleteObjectVersion on the test prefix;
-  # without them the bucket lifecycle rule expires the leftovers.
+  # s3:ListBucketVersions and s3:DeleteObjectVersion on the test prefix
+  # (TEAMBRAVO-117). The bucket lifecycle rule is only a backstop, so a
+  # leftover fails the check.
   if versions=$(aws s3api list-object-versions --bucket "$BUCKET" --prefix "$PREFIX" \
       --query '[Versions,DeleteMarkers][][].[Key,VersionId]' --output text 2>/dev/null); then
     if echo "$versions" | while read -r key version; do
@@ -96,13 +114,17 @@ cleanup() {
     done; then
       result s3-cleanup pass "all versions and delete markers under the test prefix removed"
     else
-      result s3-cleanup note "some versions under the test prefix could not be removed; the bucket lifecycle rule expires them"
+      result s3-cleanup fail "some versions under the test prefix could not be removed; the bucket lifecycle rule expires them after 1 day"
     fi
   else
-    result s3-cleanup note "this role cannot list versions; the noncurrent version and delete marker under the test prefix are left to the bucket lifecycle rule"
+    result s3-cleanup fail "cannot list versions under the test prefix (s3:ListBucketVersions); the bucket lifecycle rule expires the leftovers after 1 day"
   fi
 }
+# Clean up on every exit, also when the Job is stopped (SIGTERM at its
+# deadline or when it is deleted) or interrupted.
 trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
 empty="/tmp/empty.$$"
 : >"$empty"
 if [ -n "${BUCKET:-}" ]; then
@@ -116,9 +138,9 @@ if [ -n "${BUCKET:-}" ]; then
     else result s3-read fail "could not read back the probe object"; fi
     allowed s3-delete aws s3api delete-object --bucket "$BUCKET" --key "${PREFIX}probe"
   else
-    denied s3-write aws s3api put-object --bucket "$BUCKET" --key "${PREFIX}probe" --body "$body"
+    denied_put s3-write "$BUCKET" "$body"
   fi
 fi
-[ -z "${OTHER_BUCKET:-}" ] || denied s3-other-environment aws s3api put-object --bucket "$OTHER_BUCKET" --key "${PREFIX}probe" --body "$empty"
-[ -z "${CANARY_BUCKET:-}" ] || denied s3-other-service aws s3api put-object --bucket "$CANARY_BUCKET" --key "${PREFIX}probe" --body "$empty"
+[ -z "${OTHER_BUCKET:-}" ] || denied_put s3-other-environment "$OTHER_BUCKET" "$empty"
+[ -z "${CANARY_BUCKET:-}" ] || denied_put s3-other-service "$CANARY_BUCKET" "$empty"
 exit 0

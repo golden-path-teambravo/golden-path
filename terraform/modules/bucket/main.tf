@@ -64,6 +64,40 @@ resource "aws_s3_bucket_lifecycle_configuration" "this" {
     }
   }
 
+  # Backstop for the automatic access test (TEAMBRAVO-117), which removes its
+  # own objects, versions and delete markers: if a test is killed before it
+  # cleans up, anything left under its prefix expires after a day. S3 does not
+  # allow days and expired_object_delete_marker in one expiration, hence two rules.
+  rule {
+    id     = "access-test-current"
+    status = "Enabled"
+
+    filter {
+      prefix = "_linkly-access-test/"
+    }
+
+    expiration {
+      days = 1
+    }
+  }
+
+  rule {
+    id     = "access-test-versions"
+    status = "Enabled"
+
+    filter {
+      prefix = "_linkly-access-test/"
+    }
+
+    noncurrent_version_expiration {
+      noncurrent_days = 1
+    }
+
+    expiration {
+      expired_object_delete_marker = true
+    }
+  }
+
   depends_on = [aws_s3_bucket_versioning.this]
 }
 

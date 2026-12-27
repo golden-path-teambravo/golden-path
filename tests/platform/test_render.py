@@ -5,6 +5,7 @@ Renders the pinned charts with the values in kubernetes/platform/ using real
 Usage: test_render.py REPO_ROOT CHART_DIR
 """
 import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -227,6 +228,12 @@ econfig = dict(l.split("=", 1) for l in open(os.path.join(EDNS_DIR, "config.env"
 expect("config names the hostname policy and binding; approved project domain and zone",
        econfig == {"PROJECT_DOMAIN": "project-hub.click", "ZONE_ID": "Z0252879EK2ZQHSL3BBK", "HOSTNAME_POLICY": "ingress-hostnames",
                    "HOSTNAME_POLICY_BINDING": "ingress-hostnames-squads"}, econfig)
+foundation_vars = open(os.path.join(REPO, "terraform", "foundation", "variables.tf"), encoding="utf-8").read()
+fdomain = re.search(r'variable\s+"project_domain"\s*\{[^}]*?default\s*=\s*"([^"]+)"', foundation_vars)
+expect("config domain is the domain of the foundation zone (project_domain)",
+       fdomain is not None and fdomain.group(1) == econfig.get("PROJECT_DOMAIN"), fdomain and fdomain.group(1))
+expect("config zone ID is a Route 53 hosted zone ID, as the script requires",
+       re.fullmatch(r"Z[A-Z0-9]{1,32}", econfig.get("ZONE_ID", "")) is not None)
 hostname_docs = [d for d in yaml.safe_load_all(open(os.path.join(PLATFORM, "admission", "ingress-hostnames.yaml"),
                                                     encoding="utf-8")) if d]
 hpolicy = one(hostname_docs, "ValidatingAdmissionPolicy")
@@ -272,7 +279,13 @@ expect("issuer template: solver limited to the project domain",
        and len(issuer["spec"]["acme"]["solvers"]) == 1)
 config = dict(l.split("=", 1) for l in open(os.path.join(PLATFORM, "cert-manager", "issuer-config.env"), encoding="utf-8").read().splitlines()
               if l and not l.startswith("#"))
-expect("issuer config committed empty (issuers not activated)", config == {"PROJECT_DOMAIN": "", "ACME_EMAIL": ""}, config)
+expect("issuer config: only the project domain, the same one ExternalDNS and the hostname policy use",
+       config == {"PROJECT_DOMAIN": "project-hub.click"} and econfig["PROJECT_DOMAIN"] == config["PROJECT_DOMAIN"]
+       and "'.project-hub.click'" in open(os.path.join(PLATFORM, "admission", "ingress-hostnames.yaml"), encoding="utf-8").read(),
+       config)
+expect("issuer config: no ACME contact email committed (it is supplied at run time)",
+       not re.search(r"(?im)^\s*ACME_EMAIL\s*=|@", "".join(l for l in open(os.path.join(PLATFORM, "cert-manager", "issuer-config.env"),
+                                                               encoding="utf-8") if not l.lstrip().startswith("#"))))
 
 print()
 print(f"{passed} passed, {failed} failed")

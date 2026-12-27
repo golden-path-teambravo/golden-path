@@ -8,3 +8,9 @@ variable "service_manifest_dir" {
     error_message = "service_manifest_dir must be a relative path inside this module."
   }
 }
+
+variable "enable_access_test_resources" {
+  description = "Create the temporary access-test queues, bucket and Pod Identity roles for live acceptance testing"
+  type        = bool
+  default     = false
+}

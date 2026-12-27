@@ -179,6 +179,17 @@ override_resource {
   target = aws_iam_role_policy_attachment.vpc_cni
 }
 
+override_resource {
+  target = aws_iam_role.slack_webhook_reader
+  values = {
+    arn = "arn:aws:iam::111122223333:role/linkly-slack-webhook-reader-role"
+  }
+}
+
+override_resource {
+  target = aws_iam_role_policy.slack_webhook_reader
+}
+
 run "foundation_boundary" {
   command = apply
 
@@ -542,4 +553,207 @@ run "external_dns_rejects_unnormalised_domain" {
   }
 
   expect_failures = [var.external_dns_zone]
+}
+
+# Service role boundary (TEAMBRAVO-117): the access test may list and delete
+# object versions only under its own prefix, and never in the state bucket
+run "service_boundary_access_test_cleanup" {
+  command = apply
+
+  assert {
+    condition = [
+      for s in jsondecode(aws_iam_policy.service_boundary.policy).Statement : flatten([s.Resource])
+      if try(s.Sid, "") == "CleanUpAccessTestVersions" && s.Effect == "Allow" &&
+      flatten([s.Action]) == ["s3:DeleteObjectVersion"] && !can(s.Condition)
+    ] == [["arn:aws:s3:::linkly-*/_linkly-access-test/*"]]
+    error_message = "DeleteObjectVersion must be allowed on linkly-*/_linkly-access-test/* only."
+  }
+
+  assert {
+    condition = [
+      for s in jsondecode(aws_iam_policy.service_boundary.policy).Statement : flatten([s.Resource])
+      if try(s.Sid, "") == "ListAccessTestVersions" && s.Effect == "Allow" &&
+      flatten([s.Action]) == ["s3:ListBucketVersions"] &&
+      keys(s.Condition) == ["StringLike"] && keys(s.Condition.StringLike) == ["s3:prefix"] &&
+      flatten([s.Condition.StringLike["s3:prefix"]]) == ["_linkly-access-test/*"]
+    ] == [["arn:aws:s3:::linkly-*"]]
+    error_message = "ListBucketVersions must be allowed on linkly-* buckets only with s3:prefix _linkly-access-test/*."
+  }
+
+  # No other statement grants version actions or any S3 wildcard
+  assert {
+    condition = alltrue(flatten([
+      for s in jsondecode(aws_iam_policy.service_boundary.policy).Statement : [
+        for a in flatten([s.Action]) :
+        !strcontains(a, "*") && (!contains(["s3:DeleteObjectVersion", "s3:ListBucketVersions"], a) ||
+        contains(["CleanUpAccessTestVersions", "ListAccessTestVersions"], try(s.Sid, "")))
+      ] if s.Effect == "Allow"
+    ]))
+    error_message = "Only the two access-test statements may allow S3 version actions, and no Allow may use a wildcard action."
+  }
+
+  # Application objects keep exactly the permissions they had
+  assert {
+    condition = jsonencode([
+      for s in jsondecode(aws_iam_policy.service_boundary.policy).Statement : [sort(flatten([s.Action])), flatten([s.Resource])]
+      if try(s.Sid, "") == "UseServiceObjects"
+    ]) == jsonencode([[["s3:DeleteObject", "s3:GetObject", "s3:PutObject"], ["arn:aws:s3:::linkly-*/*"]]])
+    error_message = "The application object permissions must not change."
+  }
+
+  assert {
+    condition = anytrue([
+      for s in jsondecode(aws_iam_policy.service_boundary.policy).Statement :
+      s.Effect == "Deny" && flatten([s.Action]) == ["s3:*"] &&
+      toset(flatten([s.Resource])) == toset([
+        "arn:aws:s3:::linkly-tfstate-111122223333-eu-west-2",
+        "arn:aws:s3:::linkly-tfstate-111122223333-eu-west-2/*",
+      ])
+    ])
+    error_message = "The boundary must still deny every S3 action on the state bucket."
+  }
+}
+
+run "slack_webhook_reader_disabled" {
+  command = plan
+
+  assert {
+    condition = (
+      length(aws_iam_role.slack_webhook_reader) == 0 &&
+      length(aws_iam_role_policy.slack_webhook_reader) == 0 &&
+      output.slack_webhook_reader_role_arn == null
+    )
+
+    error_message = "No Slack webhook reader may exist without configuration."
+  }
+}
+
+run "slack_webhook_reader_role" {
+  command = apply
+
+  variables {
+    slack_webhook_reader = {
+      secret_arn    = "arn:aws:secretsmanager:eu-west-2:111122223333:secret:linkly/monitoring/slack-webhooks-AbCdEf"
+      principal_arn = "arn:aws:iam::111122223333:role/AccountFullAccessRole"
+    }
+  }
+
+  assert {
+    condition = (
+      aws_iam_role.slack_webhook_reader[0].name ==
+      "linkly-slack-webhook-reader-role"
+    )
+
+    error_message = "The Slack webhook reader role name is incorrect."
+  }
+
+  assert {
+    condition = (
+      length(jsondecode(aws_iam_role.slack_webhook_reader[0].assume_role_policy).Statement) == 1 &&
+      jsondecode(aws_iam_role.slack_webhook_reader[0].assume_role_policy).Statement[0].Effect == "Allow" &&
+      jsondecode(aws_iam_role.slack_webhook_reader[0].assume_role_policy).Statement[0].Principal.AWS == var.slack_webhook_reader.principal_arn &&
+      toset(flatten([
+        jsondecode(aws_iam_role.slack_webhook_reader[0].assume_role_policy).Statement[0].Action
+      ])) == toset(["sts:AssumeRole"])
+    )
+
+    error_message = "The role must trust only the configured bootstrap principal."
+  }
+
+  assert {
+    condition = (
+      length(jsondecode(aws_iam_role_policy.slack_webhook_reader[0].policy).Statement) == 1 &&
+      jsondecode(aws_iam_role_policy.slack_webhook_reader[0].policy).Statement[0].Effect == "Allow" &&
+      toset(flatten([
+        jsondecode(aws_iam_role_policy.slack_webhook_reader[0].policy).Statement[0].Action
+      ])) == toset(["secretsmanager:GetSecretValue"]) &&
+      toset(flatten([
+        jsondecode(aws_iam_role_policy.slack_webhook_reader[0].policy).Statement[0].Resource
+      ])) == toset([var.slack_webhook_reader.secret_arn])
+    )
+
+    error_message = "The reader must have read-only access to the exact Slack webhook secret."
+  }
+
+  assert {
+    condition = alltrue([
+      for key, value in merge(var.tags, {
+        service = "slack-webhook-reader"
+      }) :
+      aws_iam_role.slack_webhook_reader[0].tags[key] == value
+    ])
+
+    error_message = "The reader role must have the expected mandatory tags."
+  }
+
+  assert {
+    condition = (
+      output.slack_webhook_reader_role_arn ==
+      aws_iam_role.slack_webhook_reader[0].arn
+    )
+
+    error_message = "The reader output must return the role ARN."
+  }
+}
+
+run "slack_webhook_reader_rejects_wildcard_secret" {
+  command = plan
+
+  variables {
+    slack_webhook_reader = {
+      secret_arn    = "arn:aws:secretsmanager:eu-west-2:111122223333:secret:*"
+      principal_arn = "arn:aws:iam::111122223333:role/AccountFullAccessRole"
+    }
+  }
+
+  expect_failures = [var.slack_webhook_reader]
+}
+
+run "slack_webhook_reader_rejects_wildcard_principal" {
+  command = plan
+
+  variables {
+    slack_webhook_reader = {
+      secret_arn    = "arn:aws:secretsmanager:eu-west-2:111122223333:secret:linkly/monitoring/slack-webhooks-AbCdEf"
+      principal_arn = "*"
+    }
+  }
+
+  expect_failures = [var.slack_webhook_reader]
+}
+
+run "service_boundary_secret_reads" {
+  command = apply
+
+  assert {
+    condition = [
+      for s in jsondecode(aws_iam_policy.service_boundary.policy).Statement :
+      flatten([s.Resource])
+      if try(s.Sid, "") == "ReadServiceSecrets" &&
+      s.Effect == "Allow" &&
+      toset(flatten([s.Action])) == toset([
+        "secretsmanager:GetSecretValue",
+        "secretsmanager:DescribeSecret"
+      ])
+      ] == [[
+        "arn:aws:secretsmanager:eu-west-2:111122223333:secret:linkly/apps/$${aws:PrincipalTag/team}/$${aws:PrincipalTag/service}/$${aws:PrincipalTag/environment}/*"
+    ]]
+
+    error_message = "Secret access must be restricted to the service principal's team, service and environment."
+  }
+
+  assert {
+    condition = alltrue(flatten([
+      for s in jsondecode(aws_iam_policy.service_boundary.policy).Statement : [
+        for action in flatten([s.Action]) :
+        !startswith(action, "secretsmanager:") ||
+        contains([
+          "secretsmanager:GetSecretValue",
+          "secretsmanager:DescribeSecret"
+        ], action)
+      ] if s.Effect == "Allow"
+    ]))
+
+    error_message = "The service boundary must not grant additional Secrets Manager actions."
+  }
 }

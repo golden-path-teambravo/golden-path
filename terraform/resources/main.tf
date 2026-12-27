@@ -12,7 +12,7 @@ locals {
 # Used to prove that each environment's role can only reach its own queue.
 module "access_test_queue" {
   source   = "../modules/queue"
-  for_each = toset(["dev", "prod"])
+  for_each = var.enable_access_test_resources ? toset(["dev", "prod"]) : toset([])
 
   name = "${local.project_name}-access-test-${each.key}"
 
@@ -27,6 +27,7 @@ module "access_test_queue" {
 # S3 bucket for private endpoint access verification
 module "access_test_bucket" {
   source = "../modules/bucket"
+  count  = var.enable_access_test_resources ? 1 : 0
 
   name = "${local.project_name}-access-test-dev-${data.aws_caller_identity.current.account_id}"
 
@@ -40,7 +41,7 @@ module "access_test_bucket" {
 
 module "access_test_access" {
   source   = "../modules/service-access"
-  for_each = toset(["dev", "prod"])
+  for_each = var.enable_access_test_resources ? toset(["dev", "prod"]) : toset([])
 
   project_name    = local.project_name
   service         = "access-test"
@@ -51,7 +52,7 @@ module "access_test_access" {
   boundary_arn    = local.service_boundary_arn
   queue_arns      = [module.access_test_queue[each.key].queue_arn]
 
-  bucket_arns = each.key == "dev" ? [module.access_test_bucket.bucket_arn] : []
+  bucket_arns = each.key == "dev" ? [module.access_test_bucket[0].bucket_arn] : []
 
   tags = {
     team        = "links"

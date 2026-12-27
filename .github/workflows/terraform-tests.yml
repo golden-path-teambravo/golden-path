@@ -1,0 +1,63 @@
+name: Terraform tests
+
+# Runs the offline terraform test suites (IAM boundaries and service access
+# policies, bucket lifecycle, DNS zone, stack manifests). Every suite uses
+# fake provider credentials, mock providers or overrides: no AWS credentials
+# are configured and nothing is planned against a real account.
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - terraform/**
+      - .github/workflows/terraform-tests.yml
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: terraform test (${{ matrix.dir }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        dir:
+          - terraform/modules/bucket
+          - terraform/modules/dns_zone
+          - terraform/modules/iam
+          - terraform/modules/service-access
+          - terraform/foundation
+          - terraform/platform
+          - terraform/resources
+    steps:
+      - name: Checkout
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: 1.16.2
+          terraform_wrapper: false
+
+      - name: Initialise
+        working-directory: ${{ matrix.dir }}
+        run: |
+          if [ -f .terraform.lock.hcl ]; then
+            terraform init -backend=false -input=false -lockfile=readonly
+          else
+            terraform init -backend=false -input=false
+          fi
+
+      - name: Test
+        working-directory: ${{ matrix.dir }}
+        run: terraform test -no-color
+
+      - name: Malformed manifest stops the plan
+        if: matrix.dir == 'terraform/resources'
+        working-directory: ${{ matrix.dir }}
+        run: bash tests/malformed/check_malformed.sh

@@ -27,7 +27,25 @@ override_data {
   values = { account_id = "264724983119" }
 }
 
-# An empty directory adds nothing and leaves access-test exactly as it is.
+variables {
+  enable_access_test_resources = true
+}
+
+run "access_tests_disabled_by_default" {
+  command = plan
+
+  variables {
+    enable_access_test_resources = false
+    service_manifest_dir         = "tests/fixtures/empty"
+  }
+
+  assert {
+    condition     = length(module.access_test_queue) == 0 && length(module.access_test_bucket) == 0 && length(module.access_test_access) == 0
+    error_message = "Disabled access tests must not create queues, a bucket or Pod Identity roles."
+  }
+}
+
+# An empty directory adds nothing and leaves explicitly enabled access-test resources unchanged.
 run "empty_directory_adds_nothing" {
   command = plan
 
@@ -297,5 +315,36 @@ run "image_only_service" {
   assert {
     condition     = length(module.service_queue) == 0 && length(module.service_bucket) == 0 && length(module.service_access) == 0
     error_message = "An image-only service must not create queues, buckets or Pod Identity."
+  }
+}
+
+run "application_secret_grants" {
+  command = plan
+
+  assert {
+    condition = toset(
+      local.service_access_resources["eid-e2e-web/dev"].secret_arns
+      ) == toset([
+        "arn:aws:secretsmanager:eu-west-2:264724983119:secret:linkly/apps/growth/eid-e2e-web/dev/teambravo-91-test-d7M245"
+    ])
+
+    error_message = "The demo dev service must receive its exact approved secret ARN."
+  }
+
+  assert {
+    condition = length(
+      local.service_access_resources["eid-e2e-web/prod"].secret_arns
+    ) == 0
+
+    error_message = "The demo secret must not be granted to production."
+  }
+
+  assert {
+    condition = alltrue([
+      for key, resources in local.service_access_resources :
+      key == "eid-e2e-web/dev" || length(resources.secret_arns) == 0
+    ])
+
+    error_message = "No other service environment may receive the test secret."
   }
 }

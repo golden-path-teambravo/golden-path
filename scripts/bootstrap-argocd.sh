@@ -19,6 +19,9 @@
 #   CLUSTER_NAME         EKS cluster name, e.g. linkly-eks
 #   AWS_REGION           AWS region, e.g. eu-west-2
 #   GITOPS_SSH_KEY_FILE  path to the deploy key's private key file
+#   SLACK_WEBHOOK_READER_PROFILE
+#       AWS CLI profile for the scoped Slack webhook reader role.
+#       Defaults to linkly-slack-webhook-reader.
 # AWS credentials come from the environment, for example AWS_PROFILE=linkly.
 # GitHub access comes from the GitHub CLI (gh auth login), with read access to
 # golden-path-gitops.
@@ -48,6 +51,9 @@ MONITORING_LOCK_FILE="${MONITORING_DIR}/gitops-manifests"
 MONITORING_VALUES_PATH="platform/monitoring/values.yaml"
 POLICY="${REPO_ROOT}/scripts/argocd_admin_policy.py"
 PYTHON="${PYTHON:-python3}"
+SLACK_WEBHOOK_HELPER="${REPO_ROOT}/scripts/slack_webhook_secret.py"
+SLACK_WEBHOOK_SECRET_NAME="linkly/monitoring/slack-webhooks"
+SLACK_WEBHOOK_READER_PROFILE="${SLACK_WEBHOOK_READER_PROFILE:-linkly-slack-webhook-reader}"
 
 fail() { echo "error: $*" >&2; exit 1; }
 policy() { "$PYTHON" "$POLICY" "$@"; }
@@ -61,6 +67,7 @@ for f in \
   "$PIN_FILE" \
   "$LOCK_FILE" \
   "$POLICY" \
+  "$SLACK_WEBHOOK_HELPER" \
   "${ARGOCD_DIR}"/projects/{default,dev,prod,monitoring}.yaml \
   "$MONITORING_PIN_FILE" \
   "$MONITORING_LOCK_FILE" \
@@ -76,7 +83,8 @@ grep -q -- '-----BEGIN OPENSSH PRIVATE KEY-----' "$GITOPS_SSH_KEY_FILE" ||
 
 # The files that decide what is applied must be exactly as committed.
 [[ -z "$(git -C "$REPO_ROOT" status --porcelain --untracked-files=all -- kubernetes/argocd \
-  scripts/bootstrap-argocd.sh scripts/argocd_admin_policy.py)" ]] ||
+  scripts/bootstrap-argocd.sh scripts/argocd_admin_policy.py \
+  scripts/slack_webhook_secret.py)" ]] ||
   fail "kubernetes/argocd or the bootstrap scripts have uncommitted changes"
 golden_path_commit="$(git -C "$REPO_ROOT" rev-parse HEAD)"
 
@@ -267,6 +275,41 @@ cluster_status="$(aws eks describe-cluster --name "$CLUSTER_NAME" --region "$AWS
 cluster_status="${cluster_status//$'\r'/}"
 [[ "$cluster_status" == "ACTIVE" ]] || fail "cluster ${CLUSTER_NAME} is ${cluster_status}, not ACTIVE"
 
+echo "==> Retrieving Slack webhook credentials"
+
+# Disable shell tracing before handling sensitive values.
+set +x
+
+reader_arn="$(aws sts get-caller-identity \
+  --profile "$SLACK_WEBHOOK_READER_PROFILE" \
+  --region "$AWS_REGION" \
+  --query Arn \
+  --output text \
+  --no-cli-pager 2>/dev/null)" ||
+  fail "could not authenticate using the Slack webhook reader profile"
+
+reader_arn="${reader_arn//$'\r'/}"
+
+[[ "$reader_arn" == "arn:aws:sts::${AWS_ACCOUNT_ID}:assumed-role/linkly-slack-webhook-reader-role/"* ]] ||
+  fail "Slack webhook reader profile is not using the expected IAM role"
+
+slack_secret_string="$(aws secretsmanager get-secret-value \
+  --profile "$SLACK_WEBHOOK_READER_PROFILE" \
+  --region "$AWS_REGION" \
+  --secret-id "$SLACK_WEBHOOK_SECRET_NAME" \
+  --query SecretString \
+  --output json \
+  --no-cli-pager 2>/dev/null)" ||
+  fail "could not retrieve Slack webhook credentials from Secrets Manager"
+
+slack_webhook_manifest="$(printf '%s' "$slack_secret_string" |
+  "$PYTHON" "$SLACK_WEBHOOK_HELPER")" ||
+  fail "Slack webhook credentials failed validation"
+
+unset slack_secret_string
+
+echo "    All seven Slack webhook credentials validated"
+
 aws eks update-kubeconfig --name "$CLUSTER_NAME" --region "$AWS_REGION" \
   --kubeconfig "$KUBECONFIG" --alias "$CLUSTER_NAME" >/dev/null
 CONTEXT="$CLUSTER_NAME"
@@ -310,6 +353,16 @@ echo "==> Applying the monitoring namespace"
 
 ssa -f "${WORK}/monitoring-namespace.json" ||
   fail "could not apply the monitoring namespace"
+
+echo "==> Restoring Slack webhook Secret"
+
+printf '%s\n' "$slack_webhook_manifest" |
+  ssa --force-conflicts -f - 2>/dev/null ||
+  fail "could not restore monitoring/slack-webhooks Secret"
+
+unset slack_webhook_manifest
+
+echo "    monitoring/slack-webhooks reconciled"
 
 echo "==> Applying the AppProjects"
 # Argo CD creates the default project with everything allowed, so conflicts

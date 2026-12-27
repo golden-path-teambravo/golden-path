@@ -11,8 +11,17 @@
 #   --dry-run    print the ClusterIssuer and stop; no AWS or cluster access
 #
 # Refuses to run until kubernetes/platform/cert-manager/issuer-config.env sets
-# both PROJECT_DOMAIN and ACME_EMAIL, committed. Creating an issuer registers
-# an ACME account; it does not request a certificate.
+# PROJECT_DOMAIN, committed. Creating an issuer registers an ACME account; it
+# does not request a certificate.
+#
+# The ACME contact email is never committed. It is read from ACME_EMAIL in the
+# environment or, if that is empty and the script runs in a terminal, from a
+# prompt that does not echo. It is validated as before, written only into the
+# temporary issuer file (never onto a command line) and never printed: --dry-run
+# shows it as "<not shown>", shell tracing is switched off, and API errors have
+# it replaced. The issuer file (mode 600, in a private temporary directory) is
+# written just before the apply and removed straight after it and on any exit.
+# An ACME_EMAIL line in issuer-config.env is refused.
 #
 # Before applying either issuer, server-side dry runs in every squad namespace
 # check that what the HTTP-01 solver creates (an Ingress for the namespace's own
@@ -28,8 +37,15 @@
 # names in the project domain, and its current CertificateRequest must be
 # Approved and Ready. Secrets are never read.
 #
-# Environment (not needed with --dry-run): AWS_ACCOUNT_ID, CLUSTER_NAME, AWS_REGION.
+# Environment: ACME_EMAIL (or the prompt). Not needed with --dry-run:
+# AWS_ACCOUNT_ID, CLUSTER_NAME, AWS_REGION.
 set -euo pipefail
+# The contact email stays in this shell only: no process the script starts
+# (git, sed, aws, kubectl, ...) inherits it in its environment.
+export -n ACME_EMAIL
+# Shell tracing (bash -x, or xtrace in an exported SHELLOPTS) would print the
+# email wherever it is expanded, so it is switched off before the email is read.
+case "$-" in *x*) set +x; echo "note: shell tracing is off in this script: it would print the contact email" >&2 ;; esac
 
 fail() { echo "error: $*" >&2; exit 1; }
 strip_cr() { local v="$1"; echo "${v//$'\r'/}"; }
@@ -75,41 +91,67 @@ for cmd in git sed; do command -v "$cmd" >/dev/null || fail "$cmd is not install
   fail "kubernetes/platform/cert-manager or this script have uncommitted changes"
 
 # Reads KEY=value lines; the file is never sourced.
-PROJECT_DOMAIN="" ACME_EMAIL=""
+PROJECT_DOMAIN="" lineno=0
 while IFS= read -r line || [[ -n "$line" ]]; do
+  lineno=$((lineno + 1))
   line="${line%$'\r'}"
   [[ -z "$line" || "$line" == \#* ]] && continue
   case "$line" in
     PROJECT_DOMAIN=*) PROJECT_DOMAIN="${line#PROJECT_DOMAIN=}" ;;
-    ACME_EMAIL=*) ACME_EMAIL="${line#ACME_EMAIL=}" ;;
-    *) fail "issuer-config.env: unexpected line: ${line}" ;;
+    # Never echo this line: it may hold an address that must not be logged.
+    ACME_EMAIL=*) fail "issuer-config.env must not contain ACME_EMAIL: the contact email is supplied at run time, never committed" ;;
+    # Only the line number: the line itself could hold an address in another form.
+    *) fail "issuer-config.env: unexpected line ${lineno} (only PROJECT_DOMAIN=... and comments are allowed)" ;;
   esac
 done <"$CONFIG"
 
-[[ -n "$PROJECT_DOMAIN" && -n "$ACME_EMAIL" ]] ||
-  fail "PROJECT_DOMAIN and ACME_EMAIL must both be set in kubernetes/platform/cert-manager/issuer-config.env (reviewed PR) before an issuer is activated"
+[[ -n "$PROJECT_DOMAIN" ]] ||
+  fail "PROJECT_DOMAIN must be set in kubernetes/platform/cert-manager/issuer-config.env (reviewed PR) before an issuer is activated"
 DOMAIN_RE='^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$'
 RESERVED_RE='(^|\.)(test|example|invalid|localhost|local|internal)$|(^|\.)example\.(com|net|org)$'
 [[ "$PROJECT_DOMAIN" =~ $DOMAIN_RE && ${#PROJECT_DOMAIN} -le 253 ]] ||
   fail "PROJECT_DOMAIN must be a lowercase DNS name without a trailing dot"
 [[ ! "$PROJECT_DOMAIN" =~ $RESERVED_RE ]] || fail "PROJECT_DOMAIN must be a real public domain, not a reserved test name"
+
+# The contact email: from the environment, else a prompt that does not echo
+# (only when standard input is a terminal). Never printed.
+ACME_EMAIL="${ACME_EMAIL:-}"
+if [[ -z "$ACME_EMAIL" && -t 0 ]]; then
+  IFS= read -r -s -p "ACME contact email (not shown): " ACME_EMAIL || ACME_EMAIL=""
+  echo >&2
+fi
+ACME_EMAIL="${ACME_EMAIL//$'\r'/}"
+[[ -n "$ACME_EMAIL" ]] ||
+  fail "no ACME contact email: run in a terminal to be asked for it, or set ACME_EMAIL in the environment (never commit it)"
 [[ "$ACME_EMAIL" =~ ^[a-z0-9._%+-]+@(.+)$ ]] || fail "ACME_EMAIL must be a lowercase email address"
 email_domain="${BASH_REMATCH[1]}"
 [[ "$email_domain" =~ $DOMAIN_RE && ! "$email_domain" =~ $RESERVED_RE ]] ||
   fail "ACME_EMAIL must use a real, monitored address (Let's Encrypt rejects reserved domains)"
 
+umask 077 # the issuer file holds the email: readable only by this user
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 # Values are validated above, so they contain no sed metacharacters but '.'.
 # CRs are removed first: a Windows checkout (core.autocrlf) has CRLF endings.
+# The email is not passed to sed: it would be visible on the process list. It
+# is filled in below by the shell itself, quoted (it may start with a YAML
+# indicator such as '%'; validation allows no quote or backslash).
 tr -d '\r' <"$TEMPLATE" | sed -e "s|^  name: NAME$|  name: ${NAME}|" -e "s|name: NAME-account-key|name: ${NAME}-account-key|" \
-  -e "s|server: SERVER$|server: ${SERVER}|" -e "s|email: ACME_EMAIL$|email: ${ACME_EMAIL}|" \
-  -e "s|- PROJECT_DOMAIN$|- ${PROJECT_DOMAIN}|" >"${WORK}/issuer.yaml"
-! grep -Eq 'NAME|SERVER|ACME_EMAIL|PROJECT_DOMAIN' <(grep -v '^#' "${WORK}/issuer.yaml") ||
+  -e "s|server: SERVER$|server: ${SERVER}|" \
+  -e "s|- PROJECT_DOMAIN$|- ${PROJECT_DOMAIN}|" >"${WORK}/template.yaml"
+[[ "$(grep -c '^    email: ACME_EMAIL$' "${WORK}/template.yaml")" == 1 ]] ||
+  fail "the template must have exactly one 'email: ACME_EMAIL' line"
+! grep -Eq 'NAME|SERVER|ACME_EMAIL|PROJECT_DOMAIN' <(grep -v -e '^#' -e '^    email: ACME_EMAIL$' "${WORK}/template.yaml") ||
   fail "the template still has an unfilled placeholder"
+render_issuer() { # EMAIL_TEXT -> the issuer on stdout (printf and read are builtins: no command line)
+  local l
+  while IFS= read -r l; do
+    if [[ "$l" == "    email: ACME_EMAIL" ]]; then printf '    email: "%s"\n' "$1"; else printf '%s\n' "$l"; fi
+  done <"${WORK}/template.yaml"
+}
 
 if [[ "$DRY_RUN" == true ]]; then
-  cat "${WORK}/issuer.yaml"
+  render_issuer "<not shown>"
   exit 0
 fi
 
@@ -220,6 +262,14 @@ if [[ "$ISSUER" == production ]]; then
 fi
 
 echo "==> Applying ClusterIssuer ${NAME} for ${PROJECT_DOMAIN}"
-kc apply --server-side --field-manager="$FIELD_MANAGER" -f "${WORK}/issuer.yaml"
+# Written only now, so the email is on disk for as short a time as possible.
+render_issuer "$ACME_EMAIL" >"${WORK}/issuer.yaml"
+# An API error can quote field values: the email is replaced before printing.
+if ! applied="$(kc apply --server-side --field-manager="$FIELD_MANAGER" -f "${WORK}/issuer.yaml" 2>&1)"; then
+  rm -f "${WORK}/issuer.yaml"
+  fail "applying ClusterIssuer ${NAME} failed: ${applied//"$ACME_EMAIL"/<not shown>}"
+fi
+rm -f "${WORK}/issuer.yaml"
+printf '%s\n' "${applied//"$ACME_EMAIL"/<not shown>}"
 kc wait --for=condition=Ready "clusterissuer/${NAME}" --timeout=2m
 echo "ClusterIssuer ${NAME} is Ready. No certificate was requested."

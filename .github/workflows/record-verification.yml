@@ -1,0 +1,59 @@
+name: Record Release Verification
+
+# Reports the in-cluster deploy verifier's results on each service's original
+# request issue (TEAMBRAVO-116, TEAMBRAVO-117); see
+# kubernetes/platform/deploy-verifier/README.md. The cluster only runs during
+# coordinated windows, so the schedule does nothing unless the repository
+# variable DEPLOY_VERIFIER_ACTIVE is "true" (a skipped job uses no minutes).
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: record-verification
+  cancel-in-progress: false
+
+jobs:
+  record:
+    name: Record Verification Results
+
+    if: >-
+      github.repository == 'golden-path-teambravo/golden-path' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || vars.DEPLOY_VERIFIER_ACTIVE == 'true')
+
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    environment: gitops-update
+
+    steps:
+      - name: Generate GitHub App Token
+        id: app-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1
+        with:
+          app-id: ${{ vars.GITOPS_APP_ID }}
+          private-key: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}
+          owner: golden-path-teambravo
+          repositories: golden-path-gitops
+          permission-checks: read
+          permission-contents: read
+
+      - name: Checkout Repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          persist-credentials: false
+
+      - name: Record Results on Request Issues
+        env:
+          GITOPS_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_TOKEN: ${{ github.token }}
+          DEPLOY_VERIFIER_APP_ID: ${{ vars.DEPLOY_VERIFIER_APP_ID }}
+          ACCESS_VERIFIER_APP_ID: ${{ vars.ACCESS_VERIFIER_APP_ID }}
+        run: python3 -B -m scripts.provisioning.record_verification

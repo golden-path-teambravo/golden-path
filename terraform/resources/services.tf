@@ -142,12 +142,13 @@ locals {
     contains(local.reserved_service_accounts, identity)
   ]))
 
-  # What each role may use: its own environment's main queue and bucket only.
+  # What each role may use: its own approved resources only.
   # The dead-letter queue is never included.
   service_access_resources = {
     for key, env in local.service_envs : key => {
       queue_arns  = env.queue ? [module.service_queue[key].queue_arn] : []
       bucket_arns = env.bucket ? [module.service_bucket[key].bucket_arn] : []
+      secret_arns = try(local.service_secret_arns[key], [])
     }
   }
 
@@ -217,6 +218,7 @@ module "service_access" {
 
   queue_arns  = local.service_access_resources[each.key].queue_arns
   bucket_arns = local.service_access_resources[each.key].bucket_arns
+  secret_arns = local.service_access_resources[each.key].secret_arns
 
   tags = local.service_tags[each.key]
 

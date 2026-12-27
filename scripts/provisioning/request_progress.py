@@ -47,6 +47,14 @@ REFERENCE_PATTERNS = {
 
     "gitops_pr_created":
         rf"{ORG_URL}/golden-path-gitops/pull/[1-9][0-9]*",
+
+    # The first passing check runs from the in-cluster deploy verifier, on
+    # the GitOps release commit (TEAMBRAVO-116, TEAMBRAVO-117).
+    "deployment_verified":
+        rf"{ORG_URL}/golden-path-gitops/runs/[1-9][0-9]*",
+
+    "access_verified":
+        rf"{ORG_URL}/golden-path-gitops/runs/[1-9][0-9]*",
 }
 
 

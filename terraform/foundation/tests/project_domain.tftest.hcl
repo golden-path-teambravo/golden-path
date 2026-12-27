@@ -19,6 +19,14 @@ override_data {
   values = { account_id = "111122223333" }
 }
 
+override_data {
+  target = data.aws_iam_role.bootstrap_admin
+
+  values = {
+    arn = "arn:aws:iam::111122223333:role/AccountFullAccessRole"
+  }
+}
+
 run "agreed_domain_plans_its_zone" {
   command = plan
 

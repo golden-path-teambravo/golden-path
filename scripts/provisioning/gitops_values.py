@@ -19,6 +19,37 @@ from scripts.provisioning.service_request import (
 )
 
 
+# Public routing for web services (TEAMBRAVO-121). The host names follow the
+# agreed scheme that the admission policy and the GitOps validator enforce:
+# <service>.<squad>.dev.<domain> in dev and <service>.<squad>.<domain> in prod.
+# ExternalDNS creates the DNS record from the host, Traefik routes it, and
+# cert-manager issues the certificate named in the annotation.
+DOMAIN = "project-hub.click"
+CLUSTER_ISSUER = "letsencrypt-production"
+
+
+def service_host(service, team, environment):
+    """Return the public host name a squad owns for one service."""
+
+    if environment == "dev":
+        return f"{service}.{team}.dev.{DOMAIN}"
+    return f"{service}.{team}.{DOMAIN}"
+
+
+def ingress_values(service, team, environment):
+    """Ingress for a web service: one owned host, Traefik and a TLS certificate."""
+
+    host = service_host(service, team, environment)
+
+    return {
+        "enabled": True,
+        "className": "traefik",
+        "annotations": {"cert-manager.io/cluster-issuer": CLUSTER_ISSUER},
+        "hosts": [{"host": host, "paths": [{"path": "/", "pathType": "Prefix"}]}],
+        "tls": [{"hosts": [host], "secretName": f"{service}-tls"}],
+    }
+
+
 def generate_values(config, image_repository, image_digest):
     """Generate values for the requested environments."""
 
@@ -100,6 +131,7 @@ def generate_values(config, image_repository, image_digest):
                 "env": [
                     {"name": "PORT", "value": "8080"},
                 ],
+                "ingress": ingress_values(service, team, environment),
                 "livenessProbe": {
                     "httpGet": {
                         "path": "/healthz",

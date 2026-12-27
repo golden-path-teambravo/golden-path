@@ -157,12 +157,18 @@ These are the only Route 53 calls the v0.24.0 AWS provider makes with these flag
 
 cert-manager is installed with its CRDs (kept if the release is removed). Leader election runs in the `cert-manager` namespace, so nothing is created in `kube-system`. It has **no AWS permissions**: HTTP-01 needs no Route 53 access, so there is no IAM role or Pod Identity association.
 
-**Issuers are a separate step.** The bootstrap creates no ClusterIssuer, so no certificate can be requested. [`scripts/activate-cluster-issuers.sh`](../../scripts/activate-cluster-issuers.sh) adds them and refuses to run until [`cert-manager/issuer-config.env`](cert-manager/issuer-config.env) sets **both** `PROJECT_DOMAIN` (the TEAMBRAVO-84 domain) and `ACME_EMAIL` (a monitored team address, used by Let's Encrypt for expiry and policy notices). Both are committed empty.
+**Issuers are a separate step.** The bootstrap creates no ClusterIssuer, so no certificate can be requested. [`scripts/activate-cluster-issuers.sh`](../../scripts/activate-cluster-issuers.sh) adds them. It needs two values:
+
+- `PROJECT_DOMAIN`, committed in [`cert-manager/issuer-config.env`](cert-manager/issuer-config.env): `project-hub.click` (TEAMBRAVO-84, the same domain ExternalDNS and the hostname policy use).
+- The ACME contact email, **never committed**. The script asks for it in a prompt that does not echo, or reads `ACME_EMAIL` from the environment. It refuses an `ACME_EMAIL` line in `issuer-config.env`. It validates the address as before (lowercase, a real domain, no reserved names), writes it only into the temporary issuer file (never onto a command line or into the environment of a command it runs), and never prints it: `--dry-run` shows `email: "<not shown>"`, shell tracing (`bash -x`) is switched off inside the script, and an API error that quotes the address has it replaced. The issuer file is private to the user (mode 600 in a private temporary directory), written just before the apply and deleted straight after it and on any exit, Ctrl-C included.
+
+Let's Encrypt no longer sends expiry emails (the service ended on 4 June 2025) and no longer stores account addresses; an address sent through ACME is passed to its general mailing list. Expiry and renewal failures must therefore be caught by monitoring, not by this address.
 
 ```bash
-# 1. In a reviewed PR, set PROJECT_DOMAIN and ACME_EMAIL in issuer-config.env.
-# 2. Check what would be applied (no AWS or cluster access):
+# 1. Check what would be applied (no AWS or cluster access); the script asks for the email:
 scripts/activate-cluster-issuers.sh staging --dry-run
+# 2. Or set it once for the session without echo or shell history, and clear it afterwards:
+read -rs -p 'ACME contact email: ' ACME_EMAIL; echo; export ACME_EMAIL
 # 3. Staging first (untrusted test certificates, generous rate limits):
 AWS_ACCOUNT_ID=264724983119 CLUSTER_NAME=linkly-eks AWS_REGION=eu-west-2 \
   scripts/activate-cluster-issuers.sh staging
@@ -170,6 +176,7 @@ AWS_ACCOUNT_ID=264724983119 CLUSTER_NAME=linkly-eks AWS_REGION=eu-west-2 \
 #    then name it. Production is refused until that Certificate was issued by staging:
 AWS_ACCOUNT_ID=264724983119 CLUSTER_NAME=linkly-eks AWS_REGION=eu-west-2 \
   scripts/activate-cluster-issuers.sh production --staging-certificate links-dev/hello-web-tls
+unset ACME_EMAIL
 ```
 
 Before applying either issuer, the script dry-runs the objects the HTTP-01 solver creates in **every** squad namespace: an Ingress for the namespace's own host (`cert-check.<squad>.dev.<domain>` or `cert-check.<squad>.<domain>`), a ClusterIP Service and the `acmesolver` Pod. All three must be admitted by the hostname policy, Pod Security (`restricted`) and any ResourceQuota or LimitRange in force, or nothing is applied. Dry runs store nothing.
@@ -205,6 +212,7 @@ The activation script checks all three by dry run (above). If quotas or the host
 |---|---|
 | Once issuers exist, any Ingress with the annotation in a squad namespace can request a certificate (ingress-shim), using up rate limits | The solver only serves the project domain. Ingresses come from reviewed GitOps PRs. The hostname-ownership policy limits each squad to its own names |
 | The ACME account key (`<issuer>-account-key` Secret in `cert-manager`) identifies the team to Let's Encrypt | Only the platform team can read `cert-manager` Secrets |
+| The contact email is stored in each ClusterIssuer (`spec.acme.email`, `status.acme.lastRegisteredEmail`) | ClusterIssuers are cluster-scoped; squads have only namespaced roles and cannot read them. Do not record `kubectl get clusterissuer -o yaml` (or `describe`) in evidence; check readiness with a `jsonpath` on the Ready condition only |
 
 ## Rollback and removal
 

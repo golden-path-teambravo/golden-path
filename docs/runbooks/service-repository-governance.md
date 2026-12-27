@@ -215,3 +215,15 @@ Remove the disposable test repository after validation and evidence collection, 
 - [TEAMBRAVO-66](https://pilot-program.coderco.io/production-simulation/browse/TEAMBRAVO-66/): Set up scoped GitHub access for the front door.
 - [TEAMBRAVO-67](https://pilot-program.coderco.io/production-simulation/browse/TEAMBRAVO-67/): Generate a service repo from an approved request.
 - [Reusable Workflow Release, Upgrade and Rollback](workflow-release-and-rollback.md)
+
+### Multiple CI checks for one commit
+
+GitHub may return more than one `build / Test and Build` check for a commit
+when CI is dispatched again or runs in separate check suites. `filter=latest`
+only removes older checks within each suite. Setup and verification therefore
+select the highest check-run ID for the exact requested commit, required check
+name and GitHub Actions App (ID `15368`). All result pages are considered.
+A newer failed check blocks setup; a newer queued or running check makes setup
+wait. An older passing check never overrides it. Required branch protections
+are unchanged. After this fix is merged, an independent approver can comment
+`/retry` on the existing approved request to resume provisioning.
