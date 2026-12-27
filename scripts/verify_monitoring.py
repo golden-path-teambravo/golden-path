@@ -66,19 +66,67 @@ def dashboard_url(base, team, service, env):
     )
 
 
+class KubernetesPrometheus:
+    """Read Prometheus through the same Kubernetes API as the workload."""
+
+    namespace = "monitoring"
+    service = "monitoring-kube-prometheus-prometheus"
+
+    def __init__(self, args):
+        self.args = args
+
+    def request(self, path, deadline, params=None):
+        proxy = (
+            f"/api/v1/namespaces/{self.namespace}/services/"
+            f"http:{self.service}:9090/proxy/api/v1/{path}"
+        )
+
+        if params:
+            proxy += "?" + urlencode(params)
+
+        return json.loads(kubectl_output(
+            self.args, deadline, ["get", "--raw", proxy]
+        ))
+
+    def identity(self, deadline):
+        service = json.loads(kubectl_output(
+            self.args, deadline, [
+                "-n", self.namespace,
+                "get", "service", self.service,
+                "-o", "json",
+            ]
+        ))
+
+        uid = service["metadata"]["uid"]
+
+        if not isinstance(uid, str) or not uid:
+            raise ValueError("Missing Prometheus Service UID")
+
+        return {
+            "transport": "kubernetes-service-proxy",
+            "namespace": self.namespace,
+            "service": self.service,
+            "service_uid": uid,
+            "context": self.args.context or "in-cluster/default",
+        }
+
+
 def api(base, path, deadline, params=None):
     remaining = deadline - time.monotonic()
 
     if remaining <= 0:
         raise TimeoutError("Verification deadline exceeded")
 
-    url = f"{base.rstrip('/')}/api/v1/{path}"
+    if isinstance(base, KubernetesPrometheus):
+        payload = base.request(path, deadline, params)
+    else:
+        url = f"{base.rstrip('/')}/api/v1/{path}"
 
-    if params:
-        url += "?" + urlencode(params)
+        if params:
+            url += "?" + urlencode(params)
 
-    with urlopen(url, timeout=min(10, remaining)) as response:
-        payload = json.load(response)
+        with urlopen(url, timeout=min(10, remaining)) as response:
+            payload = json.load(response)
 
     if payload.get("status") != "success":
         raise ValueError("Prometheus API returned an error")
@@ -109,7 +157,7 @@ def query(base, expression, deadline):
     return results
 
 
-def kubectl_get(args, resource, deadline):
+def kubectl_output(args, deadline, argv):
     remaining = deadline - time.monotonic()
 
     if remaining <= 0:
@@ -120,18 +168,22 @@ def kubectl_get(args, resource, deadline):
     if args.context:
         command += ["--context", args.context]
 
-    command += [
-        "-n", f"{args.team}-{args.env}",
-        "get", resource,
-        "-l", f"app.kubernetes.io/instance={args.service}",
-        "-o", "json",
-    ]
+    command += argv
 
-    output = subprocess.check_output(
+    return subprocess.check_output(
         command,
         text=True,
         timeout=min(10, remaining),
     )
+
+
+def kubectl_get(args, resource, deadline):
+    output = kubectl_output(args, deadline, [
+        "-n", f"{args.team}-{args.env}",
+        "get", resource,
+        "-l", f"app.kubernetes.io/instance={args.service}",
+        "-o", "json",
+    ])
 
     return json.loads(output)["items"]
 
@@ -396,6 +448,8 @@ def sqs_queries(team, service, env):
 
     return {
         "sqs_exporter": 'up{job="sqs-monitoring"}',
+        "sqs_queue_discovery": f"aws_sqs_info{{{main}}}",
+        "sqs_dlq_discovery": f"aws_sqs_info{{{dlq}}}",
         "sqs_queue_depth": f"{depth}{{{main}}}",
         "sqs_oldest_message_age": f"{age}{{{main}}}",
         "sqs_dlq_depth": f"{depth}{{{dlq}}}",
@@ -404,6 +458,18 @@ def sqs_queries(team, service, env):
 
 def verify(args, request, deadline):
     checks = {}
+
+    prometheus = (
+        KubernetesPrometheus(args)
+        if getattr(args, "prometheus_via_kubernetes", False)
+        else args.prometheus_url
+    )
+
+    identity = (
+        prometheus.identity(deadline)
+        if isinstance(prometheus, KubernetesPrometheus)
+        else None
+    )
 
     def check(name, operation):
         try:
@@ -423,7 +489,7 @@ def verify(args, request, deadline):
 
     def metric(expression):
         return query(
-            args.prometheus_url,
+            prometheus,
             expression,
             deadline,
         )
@@ -490,7 +556,7 @@ def verify(args, request, deadline):
 
         def alerts():
             data = api(
-                args.prometheus_url,
+                prometheus,
                 "rules",
                 deadline,
                 {"type": "alert"},
@@ -519,6 +585,17 @@ def verify(args, request, deadline):
         "workload_unchanged",
         lambda: verify_pod_set(args, expected, deadline),
     )
+
+    if identity is not None:
+        def verify_identity():
+            if prometheus.identity(deadline) != identity:
+                raise ValueError(
+                    "Prometheus Service changed during verification"
+                )
+
+            return identity
+
+        check("prometheus_cluster_identity", verify_identity)
 
     return checks
 
@@ -550,6 +627,18 @@ def markdown(report):
         if not check["pass"]:
             lines.append(f"\n- {name}: {check['detail']}")
 
+    identity = report.get("cluster_identity")
+
+    if identity:
+        lines.extend([
+            "",
+            "### Kubernetes monitoring identity",
+            "",
+            f"- Transport: {identity['transport']}",
+            f"- Context: {identity['context']}",
+            f"- Prometheus Service UID: {identity['service_uid']}",
+        ])
+
     return "\n".join(lines) + "\n"
 
 
@@ -563,7 +652,17 @@ def main():
     parser.add_argument("--kubectl", default="kubectl")
     parser.add_argument("--timeout", type=int, default=300)
     parser.add_argument("--interval", type=int, default=15)
-    parser.add_argument("--prometheus-url", default="http://localhost:9090")
+    transport = parser.add_mutually_exclusive_group()
+
+    transport.add_argument(
+        "--prometheus-url",
+        default="http://localhost:9090",
+    )
+
+    transport.add_argument(
+        "--prometheus-via-kubernetes",
+        action="store_true",
+    )
     parser.add_argument("--grafana-url", default="http://localhost:3000")
     parser.add_argument("--report", type=Path)
     parser.add_argument("--markdown", type=Path)
@@ -640,6 +739,11 @@ def main():
         ),
         "checks": checks,
         "expected_digest": args.expected_digest,
+        "cluster_identity": (
+            checks["prometheus_cluster_identity"]["detail"]
+            if checks.get("prometheus_cluster_identity", {}).get("pass")
+            else None
+        ),
     }
 
     output = json.dumps(report, indent=2) + "\n"

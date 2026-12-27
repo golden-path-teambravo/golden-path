@@ -199,6 +199,33 @@ class VerificationTests(unittest.TestCase):
                 100,
             )
 
+    def test_prometheus_identity_unchanged(self):
+        identity = {"service_uid": "current-service"}
+
+        self.args.prometheus_via_kubernetes = True
+
+        with patch.object(
+            vm.KubernetesPrometheus, "identity",
+            return_value=identity,
+        ):
+            checks = self.run_verification()
+
+        self.assertTrue(checks["prometheus_cluster_identity"]["pass"])
+
+    def test_changed_prometheus_identity_fails(self):
+        self.args.prometheus_via_kubernetes = True
+
+        with patch.object(
+            vm.KubernetesPrometheus, "identity",
+            side_effect=[
+                {"service_uid": "original"},
+                {"service_uid": "replacement"},
+            ],
+        ):
+            checks = self.run_verification()
+
+        self.assertFalse(checks["prometheus_cluster_identity"]["pass"])
+
     def test_workload_passes(self):
         checks = self.run_verification()
 
@@ -250,6 +277,8 @@ class VerificationTests(unittest.TestCase):
 
         for name in (
             "sqs_exporter",
+            "sqs_queue_discovery",
+            "sqs_dlq_discovery",
             "sqs_queue_depth",
             "sqs_oldest_message_age",
             "sqs_dlq_depth",
@@ -272,6 +301,46 @@ class VerificationTests(unittest.TestCase):
         )
 
         self.assertFalse(checks["sqs_queue_depth"]["pass"])
+        self.assertFalse(checks["sqs_dlq_depth"]["pass"])
+
+    def test_missing_discovery_fails(self):
+        def missing_discovery(base, expression, deadline):
+            if expression.startswith("aws_sqs_info"):
+                raise ValueError("Empty metric result")
+
+            return self.successful_query(
+                base, expression, deadline
+            )
+
+        checks = self.run_verification(
+            queue=True,
+            query=missing_discovery,
+        )
+
+        self.assertFalse(checks["sqs_queue_discovery"]["pass"])
+        self.assertFalse(checks["sqs_dlq_discovery"]["pass"])
+        self.assertTrue(checks["sqs_queue_depth"]["pass"])
+
+    def test_discovered_queue_without_datapoints_fails(self):
+        def discovery_only(base, expression, deadline):
+            if expression.startswith("aws_sqs_") and not (
+                expression.startswith("aws_sqs_info")
+            ):
+                raise ValueError("Empty metric result")
+
+            return self.successful_query(
+                base, expression, deadline
+            )
+
+        checks = self.run_verification(
+            queue=True,
+            query=discovery_only,
+        )
+
+        self.assertTrue(checks["sqs_queue_discovery"]["pass"])
+        self.assertTrue(checks["sqs_dlq_discovery"]["pass"])
+        self.assertFalse(checks["sqs_queue_depth"]["pass"])
+        self.assertFalse(checks["sqs_oldest_message_age"]["pass"])
         self.assertFalse(checks["sqs_dlq_depth"]["pass"])
 
     def test_unavailable_exporter_fails(self):
@@ -381,6 +450,83 @@ class PodIdentityTests(unittest.TestCase):
         for expression in coverage.values():
             self.assertIn("timestamp(", expression)
             self.assertIn(f">= {CREATED}", expression)
+
+
+class PrometheusProxyTests(unittest.TestCase):
+    def setUp(self):
+        self.args = SimpleNamespace(
+            kubectl="kubectl",
+            context="linkly-eks",
+        )
+
+    def test_query_uses_selected_kubernetes_context(self):
+        import json
+
+        proxy = vm.KubernetesPrometheus(self.args)
+
+        payload = {
+            "status": "success",
+            "data": {
+                "resultType": "vector",
+                "result": [sample(1)],
+            },
+        }
+
+        with (
+            patch.object(vm.time, "monotonic", return_value=0),
+            patch.object(
+                vm.subprocess, "check_output",
+                return_value=json.dumps(payload),
+            ) as kubectl,
+        ):
+            self.assertEqual(
+                vm.query(proxy, "up", 100),
+                [sample(1)],
+            )
+
+        kubectl.assert_called_once_with(
+            [
+                "kubectl", "--context", "linkly-eks",
+                "get", "--raw",
+                "/api/v1/namespaces/monitoring/services/"
+                "http:monitoring-kube-prometheus-prometheus:9090"
+                "/proxy/api/v1/query?query=up",
+            ],
+            text=True,
+            timeout=10,
+        )
+
+    def test_service_identity_records_uid(self):
+        import json
+
+        proxy = vm.KubernetesPrometheus(self.args)
+
+        with (
+            patch.object(vm.time, "monotonic", return_value=0),
+            patch.object(
+                vm.subprocess, "check_output",
+                return_value=json.dumps({
+                    "metadata": {"uid": "test-service-uid"},
+                }),
+            ),
+        ):
+            identity = proxy.identity(100)
+
+        self.assertEqual(
+            identity["transport"], "kubernetes-service-proxy"
+        )
+        self.assertEqual(identity["service_uid"], "test-service-uid")
+        self.assertEqual(identity["context"], "linkly-eks")
+
+    def test_missing_service_identity_is_refused(self):
+        proxy = vm.KubernetesPrometheus(self.args)
+
+        with patch.object(
+            vm, "kubectl_output",
+            return_value='{"metadata":{"uid":""}}',
+        ):
+            with self.assertRaisesRegex(ValueError, "Missing Prometheus Service UID"):
+                proxy.identity(100)
 
 
 class DeadlineTests(unittest.TestCase):

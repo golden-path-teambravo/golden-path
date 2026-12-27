@@ -297,11 +297,15 @@ class Harness(unittest.TestCase):
         self.code = os.path.join(self.tmp, "code")
         fakes.write_exec(os.path.join(self.code, "scripts", "verify_deployment.py"), fakes.VERIFY_DEPLOYMENT)
         fakes.write_exec(os.path.join(self.code, "scripts", "verify_service_access.py"), fakes.VERIFY_ACCESS)
+        fakes.write_exec(os.path.join(self.code, "scripts", "verify_monitoring.py"), fakes.VERIFY_MONITORING)
         self.kubectl = fakes.write_exec(os.path.join(self.tmp, "bin", "kubectl"), fakes.KUBECTL)
         self.k8s = os.path.join(self.tmp, "k8s.json")
         self.set_k8s(applications=[])
         self.verify = os.path.join(self.tmp, "verify.json")
         self.access = os.path.join(self.tmp, "access.json")
+        self.monitoring = os.path.join(self.tmp, "monitoring.json")
+        with open(self.monitoring, "w") as fh:
+            json.dump({}, fh)
         self.set_verify({})
         with open(self.access, "w") as fh:
             json.dump({}, fh)
@@ -310,7 +314,7 @@ class Harness(unittest.TestCase):
                     "CODE_DIR": self.code, "WORK_DIR": os.path.join(self.tmp, "work"), "KUBECTL": self.kubectl,
                     "POD_NAME": "deploy-check-1-abcde", "PYTHON": sys.executable, "INSTALLED_AT": str(INSTALLED),
                     "DEPLOY_VERIFIER_APP_ID": fakes.APP_ID, "ACCESS_VERIFIER_APP_ID": fakes.ACCESS_APP_ID,
-                    "FAKE_K8S": self.k8s, "FAKE_VERIFY": self.verify, "FAKE_ACCESS": self.access}
+                    "FAKE_K8S": self.k8s, "FAKE_VERIFY": self.verify, "FAKE_ACCESS": self.access, "FAKE_MONITORING": self.monitoring}
 
     def commit(self, path, digit, when):
         full = os.path.join(self.work, path)
@@ -320,6 +324,7 @@ class Harness(unittest.TestCase):
         fakes.git(self.work, "add", "-A")
         fakes.git(self.work, "commit", "-q", "-m", f"release {digit}", when=when)
         sha = fakes.git(self.work, "rev-parse", "HEAD")
+        self.github.latest[path] = sha
         if os.path.isdir(self.remote):
             fakes.git(self.work, "push", "-q", self.remote, "main")
         else:
@@ -781,11 +786,24 @@ class AccessModeTest(Harness):
                                                       "queue": True, "bucket": True}),
         }
         self.orders_dev = self.commit("services/mobile/orders/values-dev.yaml", "4", when=T - 600)
-        self.commit("services/mobile/plain/values-dev.yaml", "5", when=T - 590)
+        self.plain_dev = self.commit("services/mobile/plain/values-dev.yaml", "5", when=T - 590)
+
+    def add_successful_deploy(self, service="orders"):
+        sha, digit = (
+            (self.orders_dev, "4")
+            if service == "orders"
+            else (self.plain_dev, "5")
+        )
+        name = f"deploy-check/mobile/{service}/dev"
+
+        return self.github.add_run(
+            name, sha, conclusion="success",
+            external_id=f"{name}/{sha}/sha256:{digit * 64}",
+        )
 
     def test_runs_once_after_a_passing_deploy_check(self):
-        self.github.add_run("deploy-check/mobile/orders/dev", self.orders_dev, conclusion="success")
-        self.github.add_run("deploy-check/mobile/plain/dev", fakes.git(self.work, "rev-parse", "HEAD"))
+        self.add_successful_deploy()
+        self.add_successful_deploy("plain")
         self.assertEqual(self.main("access"), 0, self.output)
         (call,) = self.calls(self.access)          # not plain (no resources), not prod (not released)
         self.assertEqual((call["service"], call["env"], call["kubectl"]), ("orders", "dev", self.kubectl))
@@ -796,6 +814,76 @@ class AccessModeTest(Harness):
         # Once only.
         self.main("access", t=T + 300)
         self.assertEqual(len(self.calls(self.access)), 1)
+
+    def test_monitoring_runs_for_services_without_aws_resources(self):
+        self.add_successful_deploy()
+        self.add_successful_deploy("plain")
+
+        self.assertEqual(self.main("access"), 0, self.output)
+
+        calls = self.calls(self.monitoring)
+        self.assertEqual(
+            {c["service"] for c in calls},
+            {"orders", "plain"},
+        )
+
+        for service in ("orders", "plain"):
+            (result,) = self.github.runs_named(
+                f"monitoring-check/mobile/{service}/dev"
+            )
+            self.assertEqual(result["conclusion"], "success")
+            self.assertEqual(
+                str(result["app"]["id"]), fakes.ACCESS_APP_ID
+            )
+
+        self.main("access", t=T + 300)
+        self.assertEqual(len(self.calls(self.monitoring)), 2)
+
+    def test_monitoring_failure_does_not_block_aws_access(self):
+        self.add_successful_deploy()
+
+        with open(self.monitoring, "w") as fh:
+            json.dump({"orders/dev": "fail"}, fh)
+
+        self.assertEqual(self.main("access"), 0, self.output)
+
+        (monitoring,) = self.github.runs_named(
+            "monitoring-check/mobile/orders/dev"
+        )
+        (access,) = self.github.runs_named(
+            "access-check/mobile/orders/dev"
+        )
+
+        self.assertEqual(monitoring["conclusion"], "failure")
+        self.assertEqual(access["conclusion"], "success")
+
+    def test_monitoring_rejects_invalid_deployment_evidence(self):
+        self.github.add_run(
+            "deploy-check/mobile/orders/dev",
+            self.orders_dev,
+            conclusion="success",
+        )
+
+        self.assertEqual(self.main("access"), 1, self.output)
+        self.assertEqual(self.calls(self.monitoring), [])
+        self.assertIn("invalid deployment evidence", self.output)
+
+    def test_monitoring_rejects_superseded_release(self):
+        self.add_successful_deploy()
+
+        self.github.latest[
+            "services/mobile/orders/values-dev.yaml"
+        ] = "f" * 40
+
+        self.assertEqual(self.main("access"), 0, self.output)
+
+        (result,) = self.github.runs_named(
+            "monitoring-check/mobile/orders/dev"
+        )
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertIn(
+            "Release changed", result["output"]["summary"]
+        )
 
     def test_access_app_identity_and_deploy_app_trust(self):
         # A passing deploy-check from the access verifier's own App (or any App but the
@@ -808,7 +896,7 @@ class AccessModeTest(Harness):
                  and q.get("check_name", "").startswith("deploy-check/")]
         self.assertTrue(reads and all(q["app_id"] == fakes.APP_ID for q in reads))
         # With the deploy App's result it runs, and reports as the access App.
-        self.github.add_run("deploy-check/mobile/orders/dev", self.orders_dev, conclusion="success")
+        self.add_successful_deploy()
         self.main("access", t=T + 300)
         (r,) = self.github.runs_named("access-check/mobile/orders/dev")
         self.assertEqual(str(r["app"]["id"]), fakes.ACCESS_APP_ID)
@@ -822,7 +910,7 @@ class AccessModeTest(Harness):
         self.assertEqual(self.github.runs_named("access-check/mobile/orders/dev"), [])
 
     def test_failure_is_reported(self):
-        self.github.add_run("deploy-check/mobile/orders/dev", self.orders_dev, conclusion="success")
+        self.add_successful_deploy()
         with open(self.access, "w") as fh:
             json.dump({"orders/dev": "fail"}, fh)
         self.main("access")
@@ -848,7 +936,7 @@ class AccessModeTest(Harness):
                                     "--cascade=foreground", "--wait=false"]])
 
     def test_time_budget_leaves_work_for_the_next_run(self):
-        self.github.add_run("deploy-check/mobile/orders/dev", self.orders_dev, conclusion="success")
+        self.add_successful_deploy()
         times = iter([T, T, T + run.ACCESS_START_BUDGET + 1] + [T + 999] * 50)
         with mock.patch.object(run, "now", side_effect=lambda: next(times)):
             out = io.StringIO()

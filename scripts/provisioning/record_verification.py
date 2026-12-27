@@ -46,6 +46,7 @@ NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 RUN_URL = re.compile(r"^https://github\.com/golden-path-teambravo/golden-path-gitops/runs/[1-9][0-9]*$")
 ACCESS_MARKER = "<!-- linkly-access-check:{id} -->"
+MONITORING_MARKER = "<!-- linkly-monitoring-check:{id} -->"
 COMMENT_LIMIT = 60000
 # How long after a passing deploy check a web service's URL may keep waiting
 # for DNS, its certificate or routing before the request shows a failure.
@@ -59,7 +60,11 @@ class GitOps:
         if str(deploy_app_id) == str(access_app_id):
             raise ValueError("DEPLOY_VERIFIER_APP_ID and ACCESS_VERIFIER_APP_ID must name separate GitHub Apps")
         self.token, self.api = token, api.rstrip("/")
-        self.app_ids = {"deploy-check": str(deploy_app_id), "access-check": str(access_app_id)}
+        self.app_ids = {
+            "deploy-check": str(deploy_app_id),
+            "access-check": str(access_app_id),
+            "monitoring-check": str(access_app_id),
+        }
 
     def get(self, path, params):
         url = f"{self.api}{path}?{urllib.parse.urlencode(params)}"
@@ -168,6 +173,41 @@ def access_comment(run, team, service, env, release):
     return body[:COMMENT_LIMIT]
 
 
+def monitoring_comment(run, team, service, env, release):
+    """Report monitoring results and a service-filtered dashboard."""
+    passed = run.get("conclusion") == "success"
+    summary = str((run.get("output") or {}).get("summary") or "")
+
+    params = urllib.parse.urlencode({
+        "var-team": team,
+        "var-environment": env,
+        "var-namespace": f"{team}-{env}",
+        "var-service": service,
+    })
+
+    dashboard = (
+        "http://localhost:3000/d/linkly-service-overview?"
+        + params
+    )
+
+    body = "\n".join([
+        MONITORING_MARKER.format(id=int(run["id"])),
+        f"## Monitoring check: {'passed' if passed else 'failed'}",
+        "",
+        f"`{team}/{service}` in **{env}**, GitOps release "
+        f"[`{release[:12]}`](https://github.com/{GITOPS}/commit/{release}). "
+        f"[Check run]({run['html_url']}) (TEAMBRAVO-122).",
+        "",
+        f"[Open service dashboard]({dashboard})",
+        "",
+        "Grafana requires an authorised local port-forward to port 3000.",
+        "",
+        summary,
+    ])
+
+    return body[:COMMENT_LIMIT]
+
+
 def record(gitops, requests, run_id, check_url=app_url.check, now=None):
     """Report every new result; returns the number of changes made."""
     now = now or datetime.datetime.now(datetime.timezone.utc)
@@ -176,6 +216,7 @@ def record(gitops, requests, run_id, check_url=app_url.check, now=None):
         done = {s for s, e in request_progress.read_progress(issue)["steps"].items() if e["status"] == "succeeded"}
         posted = None
         touched = False
+        monitoring_touched = False
         waiting = []  # (reason, too late) for web URLs that do not work yet, dev first
         for env in envs:
             release = gitops.latest_release(team, service, env)
@@ -218,7 +259,36 @@ def record(gitops, requests, run_id, check_url=app_url.check, now=None):
                     request_progress.record_success(issue, "access_verified", access["html_url"])
                     done.add("access_verified")
                     touched = True
-        if touched:
+            monitoring = gitops.run(
+                "monitoring-check", team, service, env, release
+            )
+            if monitoring and monitoring.get("conclusion") in (
+                "success", "failure"
+            ):
+                if posted is None:
+                    posted = {
+                        c.get("body", "").split("\n", 1)[0]
+                        for c in bot_comments(issue)
+                    }
+
+                marker = MONITORING_MARKER.format(
+                    id=int(monitoring["id"])
+                )
+
+                if marker not in posted:
+                    github_api(
+                        f"repos/{REPOSITORY}/issues/{issue}/comments",
+                        method="POST",
+                        payload={
+                            "body": monitoring_comment(
+                                monitoring, team, service, env, release
+                            )
+                        },
+                    )
+                    posted.add(marker)
+                    monitoring_touched = True
+
+        if touched or monitoring_touched:
             changes += 1
             print(f"{service}: reported on #{issue}")
         if touched or waiting:

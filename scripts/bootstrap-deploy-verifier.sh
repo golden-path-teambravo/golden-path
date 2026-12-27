@@ -96,7 +96,7 @@ EOF
 
 # --- the code: committed, and on origin/main --------------------------------------------
 [[ -z "$(git -C "$REPO_ROOT" status --porcelain --untracked-files=all -- scripts/deploy-verifier \
-  scripts/verify_deployment.py scripts/verify_service_access.py scripts/access-test \
+  scripts/verify_deployment.py scripts/verify_service_access.py scripts/verify_monitoring.py scripts/access-test \
   scripts/bootstrap-deploy-verifier.sh kubernetes/platform/deploy-verifier)" ]] ||
   fail "the deploy verifier files have uncommitted changes"
 git -C "$REPO_ROOT" fetch --quiet origin main || fail "could not fetch origin main"
@@ -179,6 +179,11 @@ expect yes "$DEPLOY_SA" get pods -n links-dev
 expect no "$DEPLOY_SA" get secrets -n "$NAMESPACE"
 expect no "$DEPLOY_SA" create jobs.batch -n links-dev
 expect yes "$ACCESS_SA" create jobs.batch -n links-dev
+expect yes "$ACCESS_SA" list deployments.apps -n links-dev
+expect yes "$ACCESS_SA" get services/monitoring-kube-prometheus-prometheus -n monitoring
+expect yes "$ACCESS_SA" get services/http:monitoring-kube-prometheus-prometheus:9090 -n monitoring --subresource proxy
+expect no "$ACCESS_SA" get services/http:other:9090 -n monitoring --subresource proxy
+expect no "$ACCESS_SA" patch deployments.apps -n links-dev
 expect no "$ACCESS_SA" create jobs.batch -n kube-system
 expect no "$ACCESS_SA" get secrets -n "$NAMESPACE"
 expect no "$ACCESS_SA" create pods -n links-dev
