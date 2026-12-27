@@ -721,3 +721,39 @@ run "slack_webhook_reader_rejects_wildcard_principal" {
 
   expect_failures = [var.slack_webhook_reader]
 }
+
+run "service_boundary_secret_reads" {
+  command = apply
+
+  assert {
+    condition = [
+      for s in jsondecode(aws_iam_policy.service_boundary.policy).Statement :
+      flatten([s.Resource])
+      if try(s.Sid, "") == "ReadServiceSecrets" &&
+      s.Effect == "Allow" &&
+      toset(flatten([s.Action])) == toset([
+        "secretsmanager:GetSecretValue",
+        "secretsmanager:DescribeSecret"
+      ])
+      ] == [[
+        "arn:aws:secretsmanager:eu-west-2:111122223333:secret:linkly/apps/$${aws:PrincipalTag/team}/$${aws:PrincipalTag/service}/$${aws:PrincipalTag/environment}/*"
+    ]]
+
+    error_message = "Secret access must be restricted to the service principal's team, service and environment."
+  }
+
+  assert {
+    condition = alltrue(flatten([
+      for s in jsondecode(aws_iam_policy.service_boundary.policy).Statement : [
+        for action in flatten([s.Action]) :
+        !startswith(action, "secretsmanager:") ||
+        contains([
+          "secretsmanager:GetSecretValue",
+          "secretsmanager:DescribeSecret"
+        ], action)
+      ] if s.Effect == "Allow"
+    ]))
+
+    error_message = "The service boundary must not grant additional Secrets Manager actions."
+  }
+}
