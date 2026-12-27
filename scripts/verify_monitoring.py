@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlencode
 from urllib.request import urlopen
@@ -108,7 +109,7 @@ def query(base, expression, deadline):
     return results
 
 
-def current_pods(args, deadline):
+def kubectl_get(args, resource, deadline):
     remaining = deadline - time.monotonic()
 
     if remaining <= 0:
@@ -121,7 +122,7 @@ def current_pods(args, deadline):
 
     command += [
         "-n", f"{args.team}-{args.env}",
-        "get", "pods",
+        "get", resource,
         "-l", f"app.kubernetes.io/instance={args.service}",
         "-o", "json",
     ]
@@ -132,7 +133,63 @@ def current_pods(args, deadline):
         timeout=min(10, remaining),
     )
 
-    pods = json.loads(output)["items"]
+    return json.loads(output)["items"]
+
+
+def verify_rollout(args, deadline):
+    """Require a completed Golden Path service Deployment."""
+    deployments = kubectl_get(args, "deployments", deadline)
+
+    if len(deployments) != 1:
+        raise ValueError("Expected exactly one service Deployment")
+
+    deployment = deployments[0]
+    metadata = deployment["metadata"]
+    spec = deployment["spec"]
+    status = deployment.get("status", {})
+    desired = spec.get("replicas", 1)
+
+    if (
+        metadata.get("deletionTimestamp")
+        or desired <= 0
+        or status.get("observedGeneration", 0)
+           < metadata["generation"]
+        or any(
+            status.get(field, 0) != desired
+            for field in (
+                "replicas",
+                "updatedReplicas",
+                "readyReplicas",
+                "availableReplicas",
+            )
+        )
+    ):
+        raise ValueError("Deployment rollout is incomplete")
+
+    containers = spec["template"]["spec"]["containers"]
+
+    application = next(
+        (c for c in containers if c["name"] == "service"),
+        None,
+    )
+
+    if not application or not application.get("image", "").endswith(
+        "@" + args.expected_digest
+    ):
+        raise ValueError(
+            "Deployment does not match expected image digest"
+        )
+
+    return desired
+
+
+def current_pods(args, deadline):
+    desired = (
+        verify_rollout(args, deadline)
+        if args.expected_digest else None
+    )
+
+    pods = kubectl_get(args, "pods", deadline)
 
     running = [
         pod for pod in pods
@@ -141,29 +198,87 @@ def current_pods(args, deadline):
     ]
 
     if args.expected_digest:
+        if len(pods) != desired or len(running) != desired:
+            raise ValueError("Deployment rollout is incomplete")
+
         for pod in running:
-            statuses = pod["status"].get(
-                "containerStatuses", []
+            name = pod["metadata"]["name"]
+
+            if not any(
+                condition.get("type") == "Ready"
+                and condition.get("status") == "True"
+                for condition in pod["status"].get("conditions", [])
+            ):
+                raise ValueError(f"Pod is not ready: {name}")
+
+            # The shared service Helm chart names the app container
+            # "service". Sidecars may legitimately use other images.
+            application = next(
+                (
+                    c for c in pod["status"].get("containerStatuses", [])
+                    if c.get("name") == "service"
+                ),
+                None,
             )
 
-            if not statuses or not all(
-                container.get("imageID", "").endswith(
+            if (
+                not application
+                or not application.get("imageID", "").endswith(
                     "@" + args.expected_digest
                 )
-                for container in statuses
             ):
                 raise ValueError(
                     "Workload does not match expected image digest: "
-                    + pod["metadata"]["name"]
+                    + name
                 )
 
     return {
-        pod["metadata"]["name"]
+        pod["metadata"]["name"]: (
+            pod["metadata"]["uid"],
+            datetime.fromisoformat(
+                pod["metadata"]["creationTimestamp"].replace(
+                    "Z", "+00:00"
+                )
+            ).timestamp(),
+        )
         for pod in running
     }
 
 
-def workload_queries(team, service, env):
+def scoped_metric(
+    name, namespace, pod, uid, created, extra="",
+    cadvisor=False, rate=False,
+):
+    """Select samples belonging to the current pod instance."""
+    labels = (
+        f'namespace={json.dumps(namespace)},'
+        f'pod={json.dumps(pod)}'
+    )
+
+    if cadvisor:
+        # cgroupfs uses hyphens; systemd uses underscores.
+        pattern = (
+            f".*pod({re.escape(uid)}|"
+            f"{re.escape(uid.replace('-', '_'))})"
+            "(/|[.]slice(/|$)).*"
+        )
+        labels += f',id=~{json.dumps(pattern)}'
+    else:
+        labels += f',uid={json.dumps(uid)}'
+
+    if extra:
+        labels += "," + extra
+
+    raw = f"{name}{{{labels}}}"
+    metric = f"rate({raw}[5m])" if rate else raw
+
+    return (
+        f"({metric} and "
+        f"(timestamp({raw}) >= {created}))"
+    )
+
+
+def workload_queries(team, service, env, expected):
     namespace = f"{team}-{env}"
 
     labels = (
@@ -182,27 +297,49 @@ def workload_queries(team, service, env):
         '}'
     )
 
+    identities = " or ".join(
+        scoped_metric(
+            "kube_pod_labels", namespace, pod, uid, created
+        )
+        for pod, (uid, created) in sorted(expected.items())
+    )
+
+    ownership += f" and on(namespace,pod,uid) ({identities})"
+
     metrics = {
         "ready_pods": (
-            'kube_pod_status_ready{condition="true"}'
+            "kube_pod_status_ready",
+            'condition="true"',
+            False,
+            False,
         ),
         "cpu_usage": (
-            'rate(container_cpu_usage_seconds_total'
-            '{container!="",container!="POD"}[5m])'
+            "container_cpu_usage_seconds_total",
+            'container!="",container!="POD"',
+            True,
+            True,
         ),
         "memory_usage": (
-            'container_memory_working_set_bytes'
-            '{container!="",container!="POD"}'
+            "container_memory_working_set_bytes",
+            'container!="",container!="POD"',
+            True,
+            False,
         ),
         "container_restarts": (
-            'kube_pod_container_status_restarts_total'
+            "kube_pod_container_status_restarts_total",
+            "",
+            False,
+            False,
         ),
     }
 
     panel_queries = {}
     pod_queries = {}
 
-    for name, metric in metrics.items():
+    for name, (raw, extra, cadvisor, rate) in metrics.items():
+        selector = f"{raw}{{{extra}}}" if extra else raw
+        metric = f"rate({selector}[5m])" if rate else selector
+
         joined = f"{metric} and on(namespace,pod) {labels}"
 
         expression = f"sum({joined})"
@@ -213,7 +350,16 @@ def workload_queries(team, service, env):
             expression += " / 1024 / 1024"
 
         panel_queries[name] = expression
-        pod_queries[name] = f"sum by (pod) ({joined})"
+
+        scoped = " or ".join(
+            scoped_metric(
+                raw, namespace, pod, uid, created,
+                extra=extra, cadvisor=cadvisor, rate=rate,
+            )
+            for pod, (uid, created) in sorted(expected.items())
+        )
+
+        pod_queries[name] = f"sum by (pod) ({scoped})"
 
     return ownership, panel_queries, pod_queries
 
@@ -297,6 +443,7 @@ def verify(args, request, deadline):
         args.team,
         args.service,
         args.env,
+        expected,
     )
 
     def coverage(expression):
@@ -305,7 +452,7 @@ def verify(args, request, deadline):
             for row in metric(expression)
         }
 
-        missing = expected - observed
+        missing = set(expected) - observed
 
         if missing:
             raise ValueError(

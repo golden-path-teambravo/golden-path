@@ -6,6 +6,16 @@ from unittest.mock import patch
 from scripts import verify_monitoring as vm
 
 
+POD_UID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+SECOND_UID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+CREATED = 1700000000.0
+
+PODS = {
+    "pod-a": (POD_UID, CREATED),
+    "pod-b": (SECOND_UID, CREATED),
+}
+
+
 def sample(value, pod=None):
     return {
         "metric": {"pod": pod} if pod else {},
@@ -53,7 +63,7 @@ class QueryTests(unittest.TestCase):
 class ExpressionTests(unittest.TestCase):
     def test_workload_labels(self):
         ownership, panels, per_pod = vm.workload_queries(
-            "links", "link-api", "dev"
+            "links", "link-api", "dev", PODS
         )
 
         self.assertIn('namespace="links-dev"', ownership)
@@ -75,14 +85,14 @@ class ExpressionTests(unittest.TestCase):
 
     def test_cpu_uses_dashboard_units(self):
         _, panels, _ = vm.workload_queries(
-            "links", "link-api", "dev"
+            "links", "link-api", "dev", PODS
         )
         self.assertIn("[5m]", panels["cpu_usage"])
         self.assertTrue(panels["cpu_usage"].endswith("* 1000"))
 
     def test_memory_uses_dashboard_units(self):
         _, panels, _ = vm.workload_queries(
-            "links", "link-api", "dev"
+            "links", "link-api", "dev", PODS
         )
         self.assertTrue(
             panels["memory_usage"].endswith("/ 1024 / 1024")
@@ -135,7 +145,7 @@ class VerificationTests(unittest.TestCase):
             prometheus_url="http://localhost:9090",
         )
 
-        self.pods = {"pod-a", "pod-b"}
+        self.pods = PODS.copy()
 
     def successful_query(self, base, expression, deadline):
         if expression.startswith("up{"):
@@ -301,12 +311,76 @@ class VerificationTests(unittest.TestCase):
 
     def test_changed_workload_fails(self):
         with patch.object(
-            vm, "current_pods", return_value={"replacement-pod"}
+            vm, "current_pods", return_value={"replacement-pod": (SECOND_UID, CREATED)}
         ):
             with self.assertRaisesRegex(
                 ValueError, "Workload changed"
             ):
                 vm.verify_pod_set(self.args, self.pods, 100)
+
+
+class PodIdentityTests(unittest.TestCase):
+    def test_same_name_replacement_fails(self):
+        original = {"pod-a": (POD_UID, CREATED)}
+        replacement = {"pod-a": (SECOND_UID, CREATED + 60)}
+
+        with patch.object(
+            vm, "current_pods", return_value=replacement
+        ):
+            with self.assertRaisesRegex(ValueError, "Workload changed"):
+                vm.verify_pod_set(None, original, 100)
+
+    def test_same_identity_passes(self):
+        with patch.object(
+            vm, "current_pods", return_value=PODS.copy()
+        ):
+            self.assertEqual(
+                vm.verify_pod_set(None, PODS, 100),
+                ["pod-a", "pod-b"],
+            )
+
+    def test_ownership_uses_current_uid(self):
+        ownership, _, _ = vm.workload_queries(
+            "links", "link-api", "dev", PODS
+        )
+
+        self.assertIn("on(namespace,pod,uid)", ownership)
+        self.assertIn(f'uid="{POD_UID}"', ownership)
+
+    def test_kubernetes_metrics_use_uid(self):
+        _, _, coverage = vm.workload_queries(
+            "links", "link-api", "dev", PODS
+        )
+
+        for name in ("ready_pods", "container_restarts"):
+            with self.subTest(metric=name):
+                self.assertIn(
+                    f'uid="{POD_UID}"',
+                    coverage[name],
+                )
+                self.assertIn("timestamp(", coverage[name])
+
+    def test_cadvisor_metrics_use_current_cgroup(self):
+        _, _, coverage = vm.workload_queries(
+            "links", "link-api", "dev", PODS
+        )
+
+        for name in ("cpu_usage", "memory_usage"):
+            with self.subTest(metric=name):
+                self.assertIn("id=~", coverage[name])
+                self.assertIn(
+                    POD_UID.replace("-", "_"),
+                    coverage[name],
+                )
+
+    def test_metric_freshness_uses_creation_timestamp(self):
+        _, _, coverage = vm.workload_queries(
+            "links", "link-api", "dev", PODS
+        )
+
+        for expression in coverage.values():
+            self.assertIn("timestamp(", expression)
+            self.assertIn(f">= {CREATED}", expression)
 
 
 class DeadlineTests(unittest.TestCase):
@@ -334,47 +408,121 @@ class ReleaseBindingTests(unittest.TestCase):
             expected_digest=self.digest,
         )
 
-    def pods_with_digest(self, digest):
-        import json
-
-        return json.dumps({
-            "items": [{
-                "metadata": {"name": "pod-a"},
-                "status": {
-                    "phase": "Running",
-                    "containerStatuses": [{
-                        "imageID": "registry.example/service@" + digest,
-                    }],
+        self.deployment = {
+            "metadata": {"generation": 2},
+            "spec": {
+                "replicas": 1,
+                "template": {
+                    "spec": {
+                        "containers": [{
+                            "name": "service",
+                            "image": "registry.example/service@" + self.digest,
+                        }],
+                    },
                 },
-            }],
-        })
+            },
+            "status": {
+                "observedGeneration": 2,
+                "replicas": 1,
+                "updatedReplicas": 1,
+                "readyReplicas": 1,
+                "availableReplicas": 1,
+            },
+        }
+
+        self.pod = {
+            "metadata": {
+                "name": "pod-a",
+                "uid": POD_UID,
+                "creationTimestamp": "2023-11-14T22:13:20Z",
+            },
+            "status": {
+                "phase": "Running",
+                "conditions": [
+                    {"type": "Ready", "status": "True"},
+                ],
+                "containerStatuses": [{
+                    "name": "service",
+                    "imageID": "registry.example/service@" + self.digest,
+                }],
+            },
+        }
+
+    def current_pods(self, pods=None):
+        with patch.object(
+            vm,
+            "kubectl_get",
+            side_effect=[
+                [self.deployment],
+                [self.pod] if pods is None else pods,
+            ],
+        ):
+            return vm.current_pods(self.args, 100)
 
     def test_expected_digest_passes(self):
-        with (
-            patch.object(vm.time, "monotonic", return_value=0),
-            patch.object(
-                vm.subprocess, "check_output",
-                return_value=self.pods_with_digest(self.digest),
-            ),
-        ):
-            self.assertEqual(
-                vm.current_pods(self.args, 100), {"pod-a"}
-            )
+        self.assertEqual(self.current_pods(), {"pod-a": (POD_UID, CREATED)})
 
     def test_wrong_digest_fails(self):
-        with (
-            patch.object(vm.time, "monotonic", return_value=0),
-            patch.object(
-                vm.subprocess, "check_output",
-                return_value=self.pods_with_digest(
-                    "sha256:" + "b" * 64
-                ),
-            ),
-        ):
-            with self.assertRaisesRegex(
-                ValueError, "expected image digest"
-            ):
-                vm.current_pods(self.args, 100)
+        self.pod["status"]["containerStatuses"][0]["imageID"] = (
+            "registry.example/service@sha256:" + "b" * 64
+        )
+
+        with self.assertRaisesRegex(ValueError, "expected image digest"):
+            self.current_pods()
+
+    def test_wrong_deployment_digest_fails(self):
+        container = self.deployment["spec"]["template"]["spec"]["containers"][0]
+        container["image"] = "registry.example/service@sha256:" + "b" * 64
+
+        with self.assertRaisesRegex(ValueError, "expected image digest"):
+            self.current_pods()
+
+    def test_pending_pod_fails(self):
+        pending = {
+            "metadata": {"name": "pod-b"},
+            "status": {"phase": "Pending"},
+        }
+
+        with self.assertRaisesRegex(ValueError, "rollout is incomplete"):
+            self.current_pods([self.pod, pending])
+
+    def test_terminating_pod_fails(self):
+        self.pod["metadata"]["deletionTimestamp"] = "2026-12-27T12:00:00Z"
+
+        with self.assertRaisesRegex(ValueError, "rollout is incomplete"):
+            self.current_pods()
+
+    def test_incomplete_rollout_fails(self):
+        self.deployment["status"]["updatedReplicas"] = 0
+
+        with self.assertRaisesRegex(ValueError, "rollout is incomplete"):
+            self.current_pods()
+
+    def test_stale_generation_fails(self):
+        self.deployment["status"]["observedGeneration"] = 1
+
+        with self.assertRaisesRegex(ValueError, "rollout is incomplete"):
+            self.current_pods()
+
+    def test_unready_pod_fails(self):
+        self.pod["status"]["conditions"][0]["status"] = "False"
+
+        with self.assertRaisesRegex(ValueError, "Pod is not ready"):
+            self.current_pods()
+
+    def test_different_sidecar_digest_passes(self):
+        self.pod["status"]["containerStatuses"].append({
+            "name": "logging-sidecar",
+            "imageID": "registry.example/logger@sha256:" + "c" * 64,
+        })
+
+        self.assertEqual(self.current_pods(), {"pod-a": (POD_UID, CREATED)})
+
+    def test_missing_application_container_fails(self):
+        self.pod["status"]["containerStatuses"] = []
+
+        with self.assertRaisesRegex(ValueError, "expected image digest"):
+            self.current_pods()
 
 
 class RetryTests(unittest.TestCase):
