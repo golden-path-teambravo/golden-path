@@ -23,11 +23,22 @@ A pass needs all of these:
              services/<team>/<service>/values-<env>.yaml has a valid image, and
              --expected-digest, if also given, is that image's digest
   sync       the Argo CD Application <team>-<service>-<env> finished a sync
-             (phase Succeeded) of one GitOps revision R that is also its current
-             revision and is on --trusted-ref, the sync covered the Deployment (a
-             selective sync that left it out does not count), and it is Synced
-             and Healthy. With E, R must be E or a later commit (E is an ancestor
-             of R); until Argo CD has refreshed, the check waits and then fails
+             (phase Succeeded) of one GitOps revision R on --trusted-ref, the
+             sync covered the Deployment (a selective sync that left it out does
+             not count), and it is Synced and Healthy. With E, R must be E or a
+             later commit (E is an ancestor of R); until Argo CD has refreshed,
+             the check waits and then fails.
+             R must also be the current revision C, or C must be a later commit
+             that changes nothing this Application renders from: Argo CD moves C
+             to every commit on main but starts no sync for a commit that does not
+             change the Application. That needs all of: C is on --trusted-ref and
+             contains R; the Application's sources are the ones the sync used;
+             every input (each source path, its value files, and the local
+             file:// dependencies of a chart, at R and at C) is a plain path in
+             the GitOps repository, with no other repository, chart registry,
+             plugin, extra Helm setting, symlink or submodule; and git diff R C
+             shows no change to any of them. If any of that cannot be
+             established, the check waits and then fails
   digest     the image in the values file at R, read from Git and never from the
              cluster, is the expected image: E's image, or --expected-digest.
              Later commits that did not change this service are fine; a later
@@ -201,11 +212,12 @@ class Verifier:
             raise Failed(f"Argo CD sync {phase}: {str(op.get('message', ''))[:300]}")
         if phase != "Succeeded":
             raise Unavailable(f"no finished Argo CD sync yet (phase {phase or 'none'})")
-        if len(synced_revs) != 1 or synced_revs != current_revs:
+        if len(synced_revs) != 1 or len(current_revs) != 1:
             raise Unavailable(f"last sync was {sorted(synced_revs)}, current revision is {sorted(current_revs)}")
-        revision = next(iter(synced_revs))
-        if not REV_RE.match(revision):
-            raise Failed(f"unexpected revision {revision!r}")
+        revision, current = next(iter(synced_revs)), next(iter(current_revs))
+        for rev in (revision, current):
+            if not REV_RE.match(rev):
+                raise Failed(f"unexpected revision {rev!r}")
         if not self.on_trusted_ref(revision):
             raise Failed(f"Argo CD synced {revision}, which is not on {self.args.trusted_ref}")
         expected = self.args.expected_revision
@@ -217,6 +229,12 @@ class Verifier:
             raise Failed("the last sync was a selective sync that did not include the Deployment (partial sync, not verified)")
         if sync.get("status") != "Synced" or health.get("status") != "Healthy":
             raise Unavailable(f"Application is {sync.get('status')}/{health.get('status')}, not Synced/Healthy")
+        # Argo CD moves the current revision to every new commit on main, but starts no sync when
+        # a commit changes nothing for this Application. The last sync result then names an older
+        # revision. That sync is still the deployed one only if nothing it rendered from changed.
+        self.current_revision, self.inputs = current, None
+        if current != revision:
+            self.inputs = self.unchanged_since_sync(app, revision, current)
         resources = {}
         for r in status.get("resources") or []:
             if r.get("namespace") == self.namespace:
@@ -224,6 +242,117 @@ class Verifier:
         if len(resources.get("Deployment", [])) != 1:
             raise Failed(f"expected one Deployment in {self.namespace}, found {resources.get('Deployment', [])}")
         return revision, resources
+
+    # --- a sync older than the current revision ----------------------------
+    def unchanged_since_sync(self, app, synced, current):
+        """The repository paths the Application renders from, if none changed from synced to current.
+
+        Unavailable (so the check waits, then fails at the deadline) unless all of these are
+        established: current is on the trusted ref and contains synced; the Application's sources
+        are the ones the last sync used; every input is a path in the GitOps repository that Git
+        tracks (no other repository, chart registry, plugin, glob, symlink or submodule); and
+        git diff shows no change to any of them between the two revisions.
+        """
+        if not self.on_trusted_ref(current):
+            raise Unavailable(f"current revision {current} is not on {self.args.trusted_ref}")
+        if not self.is_ancestor(synced, current):
+            raise Unavailable(f"the last sync {synced} is not an ancestor of the current revision {current}")
+        spec = app.get("spec") or {}
+        sources = spec.get("sources") or ([spec["source"]] if spec.get("source") else [])
+        result = ((app.get("status") or {}).get("operationState") or {}).get("syncResult") or {}
+        used = result.get("sources") or ([result["source"]] if result.get("source") else [])
+        if not sources:
+            raise Unavailable("cannot tell what the Application renders from: it has no sources")
+        if canonical(used) != canonical(sources):
+            raise Unavailable("the Application's sources are not the ones its last sync used")
+        paths = set()
+        for path in self.source_paths(sources):
+            paths |= self.chart_paths(path, (synced, current))
+        paths = sorted(paths)
+        for rev in (synced, current):
+            p = self.git("ls-tree", "-r", rev, "--", *paths)
+            if p.returncode:
+                raise Unavailable(f"cannot list the Application's inputs at {rev}: {p.stderr.strip()[:200]}")
+            for line in p.stdout.splitlines():
+                mode, _, rest = line.partition(" ")
+                if mode in ("120000", "160000"):
+                    raise Unavailable(f"input {rest.split(chr(9), 1)[-1]} at {rev} is a symlink or submodule; "
+                                      "its content is not tracked here")
+        p = self.git("diff", "--no-renames", "--name-only", synced, current, "--", *paths)
+        if p.returncode:
+            raise Unavailable(f"cannot compare {synced} and {current}: {p.stderr.strip()[:200]}")
+        changed = p.stdout.split()
+        if changed:
+            raise Unavailable(f"current revision {current} changes {', '.join(changed[:3])}, an input of this "
+                              f"Application, since the last sync {synced} (waiting for Argo CD to sync it)")
+        return paths
+
+    def source_paths(self, sources):
+        """The chart paths and value files of the Application's sources (repository-relative)."""
+        refs, charts, values = {}, [], []
+        for s in sources:
+            if repo_id(s.get("repoURL")) != repo_id(GITOPS_URL):
+                raise Unavailable(f"a source is not the GitOps repository: {str(s.get('repoURL'))[:100]}")
+            unknown = set(s) - {"repoURL", "targetRevision", "path", "ref", "helm", "name"}
+            if unknown:
+                raise Unavailable(f"a source uses {sorted(unknown)}, whose inputs this check cannot track")
+            if s.get("ref"):
+                if s.get("path") or s.get("helm"):
+                    raise Unavailable(f"source ref {s['ref']} also renders a path; not supported")
+                refs[s["ref"]] = s
+        for s in sources:
+            if s.get("ref"):
+                continue
+            if not s.get("path"):
+                raise Unavailable("a source has neither a path nor a ref")
+            base = repo_path(s["path"])
+            helm = s.get("helm") or {}
+            unknown = set(helm) - {"releaseName", "valueFiles"}
+            if unknown:
+                raise Unavailable(f"a source sets helm {sorted(unknown)} in the Application; not supported")
+            charts.append(base)
+            for f in helm.get("valueFiles") or []:
+                if str(f).startswith("$"):
+                    name, _, rest = str(f)[1:].partition("/")
+                    if name not in refs:
+                        raise Unavailable(f"value file {f} names an unknown source ref")
+                    values.append(repo_path(rest))
+                else:
+                    values.append(repo_path(f"{base}/{f}"))
+        if not charts:
+            raise Unavailable("the Application renders no path")
+        return charts + values
+
+    def chart_paths(self, path, revisions, seen=None):
+        """path plus, for a Helm chart, every local (file://) dependency at any of the revisions."""
+        seen = set() if seen is None else seen
+        if path in seen:
+            return set()
+        seen.add(path)
+        found = {path}
+        for rev in revisions:
+            if self.git("cat-file", "-e", f"{rev}:{path}/Chart.yaml").returncode:
+                continue  # a value file, or a path that is not a chart at this revision
+            for legacy in ("requirements.yaml", "requirements.lock"):
+                if not self.git("cat-file", "-e", f"{rev}:{path}/{legacy}").returncode:
+                    raise Unavailable(f"{path}/{legacy} at {rev}: legacy chart dependencies are not supported")
+            p = self.git("show", f"{rev}:{path}/Chart.yaml")
+            try:
+                chart = yaml.safe_load(p.stdout) if not p.returncode else None
+            except yaml.YAMLError:
+                chart = None
+            if not isinstance(chart, dict):
+                raise Unavailable(f"cannot read {path}/Chart.yaml at {rev}")
+            for dep in chart.get("dependencies") or []:
+                repository = str((dep or {}).get("repository") or "")
+                if not repository:
+                    continue  # vendored in the chart's own charts/ folder, which is part of path
+                if not repository.startswith("file://"):
+                    raise Unavailable(f"chart {path} at {rev} depends on {str(dep.get('name'))[:60]} from "
+                                      f"{repository[:100] or 'its charts/ folder'}, which this check cannot track")
+                found |= self.chart_paths(repo_path(f"{path}/{repository[len('file://'):]}"),
+                                          revisions, seen)
+        return found
 
     def check_rollout(self, deployment, image):
         dep = self.kubectl("-n", self.namespace, "get", "deployment", deployment, "-o", "json")
@@ -316,7 +445,8 @@ class Verifier:
             try:
                 stage = "sync"
                 revision, resources = self.check_sync()
-                report.update(revision=revision, gitops_commit=f"{GITOPS_URL}/commit/{revision}")
+                report.update(revision=revision, gitops_commit=f"{GITOPS_URL}/commit/{revision}",
+                              current_revision=self.current_revision)
                 stage = "digest"
                 repository, digest = self.git_values(revision)
                 if digest != want_digest or want_repository not in (None, repository):
@@ -332,7 +462,9 @@ class Verifier:
                 checks = [("release", f"expecting {digest}" + (f", released at {self.args.expected_revision} on "
                                                                f"{self.args.trusted_ref}" if self.args.expected_revision else "")),
                           ("sync", f"Argo CD synced {revision} (Succeeded; it contains {release}) and the "
-                                   "Application is Synced/Healthy"),
+                                   "Application is Synced/Healthy" + (
+                                       f"; the current revision {self.current_revision} contains that sync and "
+                                       f"changes none of its inputs ({', '.join(self.inputs)})" if self.inputs else "")),
                           ("digest", f"Deployment {self.deployment}: {len(ready)} Ready pod(s), all running {digest}")]
                 web = bool(((dep["spec"]["template"]["spec"]["containers"][0].get("readinessProbe") or {}).get("httpGet")))
                 stage = "web" if web else "worker"
@@ -396,6 +528,50 @@ class Verifier:
         except (Unavailable, Failed, KeyError, ValueError) as e:
             out["error"] = str(e)[:300]
         return out
+
+
+def repo_id(url):
+    """A GitHub repository URL in one form: git@github.com:o/r.git and https://github.com/o/r are the same."""
+    u = str(url or "").strip().lower()
+    for prefix in ("git@github.com:", "ssh://git@github.com/", "https://github.com/"):
+        if u.startswith(prefix):
+            u = u[len(prefix):]
+            break
+    else:
+        return None
+    u = u[:-4] if u.endswith(".git") else u
+    return u.rstrip("/") or None
+
+
+def repo_path(path):
+    """A path inside the repository, normalised; Unavailable for anything else."""
+    p = str(path or "")
+    if not p or "://" in p or p.startswith("/") or any(c in p for c in "*?[]\\:\n"):
+        raise Unavailable(f"input path {p[:100]!r} is not a plain path in the GitOps repository")
+    parts = []
+    for part in p.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not parts:
+                raise Unavailable(f"input path {p[:100]!r} leaves the GitOps repository")
+            parts.pop()
+        else:
+            parts.append(part)
+    if not parts:
+        raise Unavailable(f"input path {p[:100]!r} is the whole repository; name the folder")
+    return "/".join(parts)
+
+
+def canonical(sources):
+    """Sources compared without the fields Argo CD may fill in or drop (empty values)."""
+    def clean(v):
+        if isinstance(v, dict):
+            return {k: clean(x) for k, x in v.items() if x not in (None, "", [], {})}
+        if isinstance(v, list):
+            return [clean(x) for x in v]
+        return v
+    return json.dumps([{**clean(s), "repoURL": repo_id(s.get("repoURL"))} for s in sources or []], sort_keys=True)
 
 
 def is_ready(pod):

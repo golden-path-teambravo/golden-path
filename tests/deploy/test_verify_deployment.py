@@ -107,6 +107,8 @@ class VerifyDeployment(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.gitops = os.path.join(self.tmp, "gitops")
         self.git("init", "-q", "-b", "main", self.gitops)
+        self.write("charts/service/Chart.yaml", "apiVersion: v2\nname: service\nversion: 0.1.0\n")
+        self.write("charts/service/templates/deployment.yaml", "kind: Deployment\n")
         self.old_rev = self.commit(OLD)
         self.rev = self.commit(NEW)
         self.kubectl = os.path.join(self.tmp, "kubectl")
@@ -121,6 +123,23 @@ class VerifyDeployment(unittest.TestCase):
                               env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
                                    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}).stdout.strip()
 
+    def write(self, path, text):
+        full = os.path.join(self.gitops, *path.split("/"))
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w") as fh:
+            fh.write(text)
+
+    def commit_files(self, files, message="change"):
+        """Commits {path: text} (None deletes the path) and returns the new revision."""
+        for path, text in files.items():
+            if text is None:
+                self.git("-C", self.gitops, "rm", "-rq", path)
+            else:
+                self.write(path, text)
+        self.git("-C", self.gitops, "add", "-A")
+        self.git("-C", self.gitops, "commit", "--allow-empty", "-qm", message)
+        return self.git("-C", self.gitops, "rev-parse", "HEAD")
+
     def commit(self, digest, service="hello-web"):
         path = os.path.join(self.gitops, "services", "links", service)
         os.makedirs(path, exist_ok=True)
@@ -131,13 +150,26 @@ class VerifyDeployment(unittest.TestCase):
         return self.git("-C", self.gitops, "rev-parse", "HEAD")
 
     # --- scenarios -------------------------------------------------------
+    @staticmethod
+    def sources(service="hello-web"):
+        """The sources dev-services.yaml gives every dev Application (golden-path-gitops)."""
+        repo = "git@github.com:golden-path-teambravo/golden-path-gitops.git"
+        return [{"repoURL": repo, "targetRevision": "main", "path": "charts/service",
+                 "helm": {"releaseName": service,
+                          "valueFiles": [f"$values/services/links/{service}/values-dev.yaml"]}},
+                {"repoURL": repo, "targetRevision": "main", "ref": "values"}]
+
     def application(self, rev=None, synced=None, phase="Succeeded", sync="Synced", health="Healthy",
-                    resources=("Deployment", "Service", "Ingress"), selected=None):
+                    resources=("Deployment", "Service", "Ingress"), selected=None, sources=None, used=None):
+        """synced is Argo CD's current revision (default rev, the revision of the last sync)."""
         rev = rev or self.rev
-        op = {"phase": phase, "syncResult": {"revisions": [rev, rev]}, "operation": {"sync": {}}}
+        sources = self.sources() if sources is None else sources
+        used = sources if used is None else used
+        op = {"phase": phase, "syncResult": {"revisions": [rev, rev], "sources": used}, "operation": {"sync": {}}}
         if selected is not None:
             op["operation"]["sync"]["resources"] = [{"kind": k, "name": "hello-web"} for k in selected]
-        return {"status": {"sync": {"status": sync, "revisions": [synced or rev] * 2},
+        return {"spec": {"sources": sources},
+                "status": {"sync": {"status": sync, "revisions": [synced or rev] * 2},
                            "health": {"status": health}, "operationState": op,
                            "resources": [{"kind": k, "name": "hello-web", "namespace": "links-dev"} for k in resources]}}
 
@@ -435,6 +467,280 @@ class VerifyDeployment(unittest.TestCase):
         else:
             self.assertEqual(self.rc, 1)
         self.assertGreaterEqual(self.read_calls().count("get application"), 2)
+
+    # --- a current revision later than the last sync ------------------------
+    # Argo CD moves its current revision to every commit on main, but starts no sync for a
+    # commit that changes nothing for the Application; its last sync result keeps the older
+    # revision. That is accepted only when nothing the Application renders from changed.
+    APP = "-n argocd get application links-hello-web-dev -o json"
+
+    def synced_at_rev_current(self, current, **kw):
+        self.scenario[self.APP] = self.application(rev=self.rev, synced=current, **kw)
+
+    def assert_waits_then_fails(self, text):
+        self.assert_fails("sync", "timed out")
+        self.assertIn(text, self.report["checks"][0]["detail"])
+
+    def test_unrelated_commit_while_synced_and_healthy_passes(self):
+        unrelated = self.commit_files({"services/links/other-web/values-dev.yaml": "image: {}\n",
+                                       "platform/monitoring/values.yaml": "x: 1\n", "README.md": "docs\n"})
+        self.synced_at_rev_current(unrelated)
+        r = self.run_verifier()
+        self.assertEqual(self.rc, 0, json.dumps(r, indent=1))
+        self.assertEqual(r["revision"], self.rev)  # the sync that deployed it, not the later commit
+        self.assertEqual(r["current_revision"], unrelated)
+        self.assertEqual(r["expected_digest"], NEW)
+        detail = r["checks"][1]["detail"]
+        self.assertIn(f"the current revision {unrelated} contains that sync and changes none of its inputs", detail)
+        self.assertIn("charts/service", detail)
+        self.assertIn("services/links/hello-web/values-dev.yaml", detail)
+
+    def test_several_unrelated_commits_pass(self):
+        for i in range(3):
+            current = self.commit_files({f"services/links/other-{i}/values-dev.yaml": "image: {}\n"})
+        self.synced_at_rev_current(current)
+        self.run_verifier()
+        self.assertEqual(self.rc, 0, self.stderr)
+
+    def test_same_revision_needs_no_input_comparison(self):
+        r = self.run_verifier()
+        self.assertEqual(self.rc, 0, self.stderr)
+        self.assertEqual(r["current_revision"], self.rev)
+        self.assertNotIn("changes none of its inputs", r["checks"][1]["detail"])
+
+    def test_change_to_the_service_values_is_not_accepted(self):
+        # Even a change that keeps the digest: Argo CD has not synced what is now in Git.
+        changed = self.commit_files({"services/links/hello-web/values-dev.yaml":
+                                     f"image:\n  repository: {REPOSITORY}\n  digest: \"{NEW}\"\nreplicas: 3\n"})
+        self.synced_at_rev_current(changed)
+        self.run_verifier()
+        self.assert_waits_then_fails("services/links/hello-web/values-dev.yaml, an input of this Application")
+
+    def test_change_to_the_shared_chart_is_not_accepted(self):
+        for path in ("charts/service/templates/deployment.yaml", "charts/service/Chart.yaml",
+                     "charts/service/values.yaml", "charts/service/.helmignore"):
+            with self.subTest(path=path):
+                self.setUp()
+                text = "apiVersion: v2\nname: service\nversion: 0.2.0\n" if path.endswith("Chart.yaml") \
+                    else f"changed {path}\n"
+                changed = self.commit_files({path: text})
+                self.synced_at_rev_current(changed)
+                self.run_verifier()
+                self.assert_waits_then_fails(f"{path}, an input of this Application")
+
+    def test_local_chart_dependency_is_an_input(self):
+        self.write("charts/common/Chart.yaml", "apiVersion: v2\nname: common\nversion: 0.1.0\n")
+        self.rev = self.commit_files({"charts/service/Chart.yaml": "apiVersion: v2\nname: service\nversion: 0.1.0\n"
+                                      "dependencies:\n  - name: common\n    version: 0.1.0\n"
+                                      "    repository: file://../common\n"})
+        unrelated = self.commit_files({"services/links/other-web/values-dev.yaml": "image: {}\n"})
+        self.synced_at_rev_current(unrelated)
+        r = self.run_verifier(expected=["--expected-digest", NEW])
+        self.assertEqual(self.rc, 0, json.dumps(r, indent=1))
+        self.assertIn("charts/common", r["checks"][1]["detail"])
+        changed = self.commit_files({"charts/common/templates/_helpers.tpl": "{{/* changed */}}\n"})
+        self.synced_at_rev_current(changed)
+        self.run_verifier(expected=["--expected-digest", NEW])
+        self.assert_waits_then_fails("charts/common/templates/_helpers.tpl, an input of this Application")
+
+    def test_dependency_added_after_the_sync_is_an_input(self):
+        # The dependency exists only at the current revision; the chart at either revision counts.
+        self.write("charts/common/Chart.yaml", "apiVersion: v2\nname: common\nversion: 0.1.0\n")
+        changed = self.commit_files({"charts/service/Chart.yaml": "apiVersion: v2\nname: service\nversion: 0.1.0\n"
+                                     "dependencies:\n  - name: common\n    repository: file://../common\n"})
+        self.synced_at_rev_current(changed)
+        self.run_verifier()
+        self.assert_waits_then_fails("an input of this Application")
+
+    def test_inputs_this_check_cannot_track_fail_closed(self):
+        cases = {
+            "registry dependency": ({"charts/service/Chart.yaml": "apiVersion: v2\nname: service\nversion: 0.1.0\n"
+                                     "dependencies:\n  - name: redis\n    version: 1.0.0\n"
+                                     "    repository: https://charts.example.invalid\n"}, "which this check cannot track"),
+            "legacy requirements": ({"charts/service/requirements.yaml": "dependencies: []\n"},
+                                    "legacy chart dependencies are not supported"),
+            "unreadable Chart.yaml": ({"charts/service/Chart.yaml": "- not\n- a map\n"}, "cannot read charts/service/Chart.yaml"),
+        }
+        for name, (files, text) in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.rev = self.commit_files(files)
+                unrelated = self.commit_files({"README.md": f"{name}\n"})
+                self.synced_at_rev_current(unrelated)
+                self.run_verifier(expected=["--expected-digest", NEW])
+                self.assert_waits_then_fails(text)
+
+    def test_symlinked_input_fails_closed(self):
+        os.symlink("../../services/links/other-web/values-dev.yaml",
+                   os.path.join(self.gitops, "charts", "service", "extra.yaml"))
+        self.rev = self.commit_files({"services/links/other-web/values-dev.yaml": "a: 1\n"})
+        unrelated = self.commit_files({"README.md": "docs\n"})
+        self.synced_at_rev_current(unrelated)
+        self.run_verifier(expected=["--expected-digest", NEW])
+        self.assert_waits_then_fails("is a symlink or submodule")
+
+    def test_sources_this_check_cannot_track_fail_closed(self):
+        repo = "git@github.com:golden-path-teambravo/golden-path-gitops.git"
+        chart = self.sources()[0]
+        cases = {
+            "another repository": ([{**chart, "repoURL": "https://github.com/someone/else.git"}], "not the GitOps repository"),
+            "chart registry": ([{"repoURL": repo, "chart": "service", "targetRevision": "1.0.0"}], "['chart']"),
+            "plugin": ([{**chart, "plugin": {"name": "x"}}], "['plugin']"),
+            "kustomize": ([{**chart, "kustomize": {"namePrefix": "x"}}], "['kustomize']"),
+            "helm parameters": ([{**chart, "helm": {**chart["helm"], "parameters": [{"name": "a", "value": "b"}]}}],
+                                "helm ['parameters']"),
+            "inline values": ([{**chart, "helm": {**chart["helm"], "values": "replicas: 9\n"}}], "helm ['values']"),
+            "value file glob": ([{**chart, "helm": {"valueFiles": ["$values/services/links/*/values-dev.yaml"]}},
+                                 self.sources()[1]], "not a plain path"),
+            "value file outside the repository": ([{**chart, "helm": {"valueFiles": ["../../../etc/values.yaml"]}}],
+                                                  "leaves the GitOps repository"),
+            "remote value file": ([{**chart, "helm": {"valueFiles": ["https://example.invalid/v.yaml"]}}], "not a plain path"),
+            "unknown ref": ([{**chart, "helm": {"valueFiles": ["$other/services/links/hello-web/values-dev.yaml"]}}],
+                            "unknown source ref"),
+            "no sources": ([], "it has no sources"),
+        }
+        unrelated = self.commit_files({"README.md": "docs\n"})
+        for name, (sources, text) in cases.items():
+            with self.subTest(name):
+                self.synced_at_rev_current(unrelated, sources=sources)
+                self.run_verifier()
+                self.assert_waits_then_fails(text)
+
+    def test_sources_changed_since_the_sync_fail_closed(self):
+        unrelated = self.commit_files({"README.md": "docs\n"})
+        before = self.sources()
+        before[0]["helm"]["valueFiles"] = ["$values/services/links/hello-web/values-old.yaml"]
+        for used in (before, [], None):
+            with self.subTest(used=used):
+                app = self.application(rev=self.rev, synced=unrelated, used=used or [])
+                if used is None:
+                    del app["status"]["operationState"]["syncResult"]["sources"]
+                self.scenario[self.APP] = app
+                self.run_verifier()
+                self.assert_waits_then_fails("not the ones its last sync used")
+
+    def test_equivalent_repository_url_forms_are_the_same_source(self):
+        unrelated = self.commit_files({"README.md": "docs\n"})
+        used = self.sources()
+        for s in used:
+            s["repoURL"] = "https://github.com/golden-path-teambravo/golden-path-gitops"
+        self.synced_at_rev_current(unrelated, used=used)
+        self.run_verifier()
+        self.assertEqual(self.rc, 0, self.stderr)
+
+    def test_current_revision_that_does_not_contain_the_sync_fails(self):
+        self.synced_at_rev_current(self.old_rev)  # Argo CD's current revision is older than its last sync
+        self.run_verifier()
+        self.assert_waits_then_fails(f"the last sync {self.rev} is not an ancestor of the current revision {self.old_rev}")
+
+    def test_current_revision_off_the_trusted_ref_fails(self):
+        self.git("-C", self.gitops, "checkout", "-qb", "side")
+        side = self.commit_files({"README.md": "side\n"})
+        self.git("-C", self.gitops, "checkout", "-q", "main")
+        self.synced_at_rev_current(side)
+        self.run_verifier()
+        self.assert_waits_then_fails(f"current revision {side} is not on main")
+
+    def test_unknown_current_revision_fails(self):
+        self.synced_at_rev_current("d" * 40)
+        self.run_verifier()
+        self.assert_waits_then_fails("is not on main")
+
+    def test_missing_or_ambiguous_revision_information_fails(self):
+        cases = {"no current revision": lambda a: a["status"]["sync"].pop("revisions"),
+                 "two current revisions": lambda a: a["status"]["sync"].update(revisions=[self.rev, self.old_rev]),
+                 "no sync result revision": lambda a: a["status"]["operationState"]["syncResult"].pop("revisions")}
+        for name, change in cases.items():
+            with self.subTest(name):
+                app = self.application()
+                change(app)
+                self.scenario[self.APP] = app
+                self.run_verifier()
+                self.assert_waits_then_fails("last sync was")
+        app = self.application()
+        app["status"]["sync"]["revisions"] = ["not-a-commit"] * 2
+        self.scenario[self.APP] = app
+        self.run_verifier(timeout="600")
+        self.assert_fails("sync", "unexpected revision 'not-a-commit'")
+
+    def test_out_of_sync_with_a_later_revision_is_not_accepted(self):
+        unrelated = self.commit_files({"README.md": "docs\n"})
+        self.synced_at_rev_current(unrelated, sync="OutOfSync")
+        self.run_verifier()
+        self.assert_waits_then_fails("not Synced/Healthy")
+
+    def test_wrong_deployed_digest_after_an_unrelated_commit_fails(self):
+        unrelated = self.commit_files({"README.md": "docs\n"})
+        self.synced_at_rev_current(unrelated)
+        self.scenario["-n links-dev get deployment hello-web -o json"] = self.deployment(digest=OLD)
+        self.run_verifier()
+        self.assert_fails("digest", f"Deployment runs {REPOSITORY}@{OLD}, expected {REPOSITORY}@{NEW}")
+        self.scenario["-n links-dev get deployment hello-web -o json"] = self.deployment()
+        self.scenario["-n links-dev get pods -l app.kubernetes.io/name=service -o json"] = \
+            {"items": [pod("hello-web-1", NEW), pod("hello-web-2", OLD)]}
+        self.run_verifier()
+        self.assert_fails("digest", f"runs ['{REPOSITORY}@{OLD}'], not {NEW}")
+
+    def test_later_release_of_the_service_still_supersedes_after_an_unrelated_commit(self):
+        later = self.commit(NEWER)
+        unrelated = self.commit_files({"README.md": "docs\n"})
+        self.scenario[self.APP] = self.application(rev=later, synced=unrelated)
+        self.run_verifier(timeout="600")
+        self.assert_fails("digest", "superseded")
+
+    def test_pass_then_unrelated_commit_still_passes(self):
+        r = self.run_verifier()
+        self.assertEqual(self.rc, 0, self.stderr)
+        self.assertEqual(r["revision"], self.rev)
+        unrelated = self.commit_files({"README.md": "docs\n"})
+        self.synced_at_rev_current(unrelated)
+        r = self.run_verifier()
+        self.assertEqual(self.rc, 0, json.dumps(r, indent=1))
+        self.assertEqual((r["revision"], r["current_revision"]), (self.rev, unrelated))
+
+    def test_degradation_after_a_pass_and_an_unrelated_commit_fails(self):
+        self.run_verifier()
+        self.assertEqual(self.rc, 0, self.stderr)
+        unrelated = self.commit_files({"README.md": "docs\n"})
+        degraded = {
+            "application Degraded": (lambda: self.synced_at_rev_current(unrelated, health="Degraded"),
+                                     "sync", "not Synced/Healthy"),
+            "pod no longer Ready": (lambda: self.scenario.update({
+                "-n links-dev get pods -l app.kubernetes.io/name=service -o json":
+                    {"items": [pod("hello-web-1", NEW), pod("hello-web-2", NEW, ready=False)]}}),
+                "digest", "1 Ready pods, expected 2"),
+            "rollout incomplete": (lambda: self.scenario.update({
+                "-n links-dev get deployment hello-web -o json": {**self.deployment(),
+                    "status": {"observedGeneration": 3, "replicas": 2, "updatedReplicas": 2,
+                               "readyReplicas": 1, "availableReplicas": 1}}}), "digest", "rollout not complete"),
+            "health endpoint failing": (lambda: self.scenario.update({
+                "get --raw /api/v1/namespaces/links-dev/services/http:hello-web:http/proxy/healthz":
+                    {"_fail": "Error from server (ServiceUnavailable)"}}), "web", "ServiceUnavailable"),
+        }
+        for name, (change, stage, text) in degraded.items():
+            with self.subTest(name):
+                self.web_scenario()
+                self.synced_at_rev_current(unrelated)
+                change()
+                self.run_verifier()
+                self.assert_fails(stage, text)
+
+    def test_relevant_change_during_the_check_is_not_a_pass(self):
+        unrelated = self.commit_files({"README.md": "docs\n"})
+        changed = self.commit_files({"charts/service/templates/deployment.yaml": "kind: Deployment # v2\n"})
+        self.scenario[self.APP] = [self.application(rev=self.rev, synced=unrelated),
+                                   self.application(rev=self.rev, synced=changed)]
+        self.run_verifier()
+        self.assert_waits_then_fails("charts/service/templates/deployment.yaml, an input of this Application")
+
+    def test_comparison_only_reads_git(self):
+        unrelated = self.commit_files({"README.md": "docs\n"})
+        self.synced_at_rev_current(unrelated)
+        self.run_verifier()
+        self.assertEqual(self.rc, 0, self.stderr)
+        calls = self.read_calls()
+        self.assertNotRegex(calls, r"\b(apply|patch|delete|create|annotate|label|sync)\b")
+        self.assertNotIn("secret", calls.lower())
 
     # --- web and worker ----------------------------------------------------
     def test_service_health_failure(self):
