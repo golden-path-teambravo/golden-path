@@ -46,6 +46,7 @@ CODE = [
     "scripts/deploy-verifier/requirements.txt",
     "scripts/verify_deployment.py",
     "scripts/verify_service_access.py",
+    "scripts/verify_monitoring.py",
     "scripts/access-test/probe.sh",
 ]
 

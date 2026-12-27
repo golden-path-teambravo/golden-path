@@ -21,7 +21,7 @@ from tests.deploy_verifier import fakes
 from tests.deploy_verifier.test_run import REPO
 
 FILES = [".gitignore", "scripts/bootstrap-deploy-verifier.sh", "scripts/verify_deployment.py", "scripts/verify_service_access.py",
-         "scripts/access-test/probe.sh"] + \
+         "scripts/verify_monitoring.py", "scripts/access-test/probe.sh"] + \
         [f"scripts/deploy-verifier/{f}" for f in ("run.py", "github_app.py", "install_tools.py", "render.py",
                                                   "requirements.txt", "key_exposure.py")]
 

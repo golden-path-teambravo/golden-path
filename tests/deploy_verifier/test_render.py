@@ -143,7 +143,7 @@ class RenderTest(unittest.TestCase):
         for p in render.CODE:
             if p.endswith(".py"):
                 for m in re.findall(r"^(?:import|from) (\w+)", worktree(COMMIT, p), re.M):
-                    self.assertIn(m, {"argparse", "base64", "datetime", "hashlib", "json", "os", "re", "secrets",
+                    self.assertIn(m, {"argparse", "base64", "datetime", "hashlib", "json", "math", "os", "pathlib", "re", "secrets",
                                       "shutil", "subprocess", "sys", "tempfile", "time", "urllib", "yaml",
                                       "github_app"}, f"{p} imports {m}")
 

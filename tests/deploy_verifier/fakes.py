@@ -38,6 +38,7 @@ class GitHub:
         self.installs = installs if installs is not None else {app_id: set(installed), ACCESS_APP_ID: set(installed)}
         self.grant = grant            # override: (repository) -> permissions the token gets
         self.files = files or {}      # platform repo path -> text
+        self.latest = {}             # GitOps values path -> latest commit
         self.runs = []                # every check run, any App
         self.tokens = {}              # token -> (repository, permissions)
         self.token_app = {}           # token -> the App ID it was minted for
@@ -125,6 +126,11 @@ class GitHub:
                 if parts[:3] != ["repos"] + repo.split("/"):
                     return self.reply(404, {"message": "Not Found"})
                 rest = parts[3:]
+                if rest == ["commits"] and method == "GET":
+                    if perms.get("contents") not in ("read", "write"):
+                        return self.reply(403, {"message": "Resource not accessible by integration"})
+                    sha = fake.latest.get(query.get("path"))
+                    return self.reply(200, [{"sha": sha}] if sha else [])
                 if rest[:1] == ["commits"] and rest[2:] == ["check-runs"] and method == "GET":
                     if perms.get("checks") not in ("read", "write"):
                         return self.reply(403, {"message": "Resource not accessible by integration"})
@@ -266,6 +272,47 @@ with open(args.report, "w") as fh:
     json.dump({"service": args.service, "environment": args.env, "team": request["team"], "result": result}, fh)
 with open(args.markdown, "w") as fh:
     fh.write(f"Access check for {args.service} in {args.env}: {result}\n")
+sys.exit(0 if result == "pass" else 1)
+'''
+
+
+# verify_monitoring.py stand-in.
+VERIFY_MONITORING = r'''#!/usr/bin/env python3
+import argparse, json, os, sys
+
+ap = argparse.ArgumentParser()
+for a in (
+    "--team", "--service", "--env", "--expected-digest",
+    "--prometheus-url", "--timeout", "--report",
+    "--markdown", "--kubectl",
+):
+    ap.add_argument(a)
+
+args = ap.parse_args()
+
+with open(os.environ["FAKE_MONITORING"] + ".calls", "a") as fh:
+    fh.write(json.dumps(vars(args)) + "\n")
+
+with open(os.environ["FAKE_MONITORING"]) as fh:
+    result = json.load(fh).get(
+        f"{args.service}/{args.env}", "pass"
+    )
+
+report = {
+    "team": args.team,
+    "service": args.service,
+    "environment": args.env,
+    "expected_digest": args.expected_digest,
+    "result": result,
+    "checks": {"metrics": {"pass": result == "pass"}},
+}
+
+with open(args.report, "w") as fh:
+    json.dump(report, fh)
+
+with open(args.markdown, "w") as fh:
+    fh.write(f"Monitoring check: {result}\n")
+
 sys.exit(0 if result == "pass" else 1)
 '''
 

@@ -85,6 +85,13 @@ AWAIT_SYNC = 900       # seconds an automated application may take to start sync
 RUN_BUDGET = 180       # seconds from the run's start by which every attempt ends (the CronJob allows 240)
 MIN_ATTEMPT = 20       # an attempt with less time left is not started
 ACCESS_TIMEOUT = 200   # seconds each access Job may take
+MONITORING_TIMEOUT = 150
+MONITORING_BATCH_SIZE = 3
+
+PROMETHEUS_URL = (
+    "http://monitoring-kube-prometheus-prometheus"
+    ".monitoring.svc:9090"
+)
 ACCESS_STALE = 900     # an access check still in progress after this was interrupted: run it again
 ACCESS_START_BUDGET = 360  # no new access check starts this long after the run began (the CronJob allows 840)
 COVERAGE_SINCE = 1798243200  # 2026-12-26T00:00:00Z: every release from then on gets a check run
@@ -642,6 +649,204 @@ def plan_access(deploy_runs, access_runs, t):
     return "run", ""
 
 
+def monitoring_attempt(cfg, tree, team, service, env, digest):
+    """Run the read-only monitoring verifier for one release."""
+    report_path = os.path.join(
+        cfg.work_dir, f"monitoring-{service}-{env}.json"
+    )
+    summary_path = os.path.join(
+        cfg.work_dir, f"monitoring-{service}-{env}.md"
+    )
+
+    argv = [
+        cfg.python,
+        os.path.join(tree, "scripts", "verify_monitoring.py"),
+        "--team", team,
+        "--service", service,
+        "--env", env,
+        "--expected-digest", digest,
+        "--prometheus-url", PROMETHEUS_URL,
+        "--timeout", str(MONITORING_TIMEOUT),
+        "--report", report_path,
+        "--markdown", summary_path,
+        "--kubectl", cfg.kubectl,
+    ]
+
+    try:
+        rc = subprocess.run(
+            argv,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=MONITORING_TIMEOUT + 15,
+        ).returncode
+    except (OSError, subprocess.TimeoutExpired):
+        rc = 2
+
+    try:
+        with open(report_path, encoding="utf-8") as fh:
+            report = json.load(fh)
+        with open(summary_path, encoding="utf-8") as fh:
+            summary = fh.read()
+    except (OSError, ValueError):
+        return False, None, "Monitoring verification could not run."
+
+    if not isinstance(report, dict) or not isinstance(
+        report.get("checks"), dict
+    ):
+        return False, None, "Invalid monitoring verification report."
+
+    passed = (
+        rc == 0
+        and report.get("result") == "pass"
+        and report.get("team") == team
+        and report.get("service") == service
+        and report.get("environment") == env
+        and report.get("expected_digest") == digest
+    )
+
+    if not passed and report.get("result") == "pass":
+        report["result"] = "fail"
+        summary = "Monitoring verification evidence did not match the release."
+
+    return passed, report, summary
+
+
+def run_monitoring(cfg, gh, app_id, tree, base, requests, started):
+    """Verify monitoring after a trusted deployment check."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    candidates = []
+    problems = 0
+
+    for (team, service, env), (sha, _) in sorted(
+        latest_releases(base).items()
+    ):
+        if now() - started > ACCESS_START_BUDGET - MONITORING_TIMEOUT - 15:
+            break
+
+        request = requests.get(service)
+
+        if (
+            service == CANARY
+            or not isinstance(request, dict)
+            or request.get("team") != team
+            or env not in (request.get("environments") or [])
+        ):
+            continue
+
+        name = f"monitoring-check/{team}/{service}/{env}"
+
+        deploy_runs = our_runs(
+            gh, cfg, cfg.app_ids["deploy"], sha,
+            f"deploy-check/{team}/{service}/{env}",
+        )
+
+        runs = our_runs(gh, cfg, app_id, sha, name)
+
+        action, reason = plan_access(
+            deploy_runs, runs, now()
+        )
+
+        if action != "run":
+            if action == "conflict":
+                log(f"{name}: {reason}")
+                problems += 1
+            continue
+
+        external_id = deploy_runs[0].get("external_id") or ""
+        prefix = f"deploy-check/{team}/{service}/{env}/{sha}/"
+        digest = external_id.removeprefix(prefix)
+
+        if (
+            not external_id.startswith(prefix)
+            or not DIGEST_RE.fullmatch(digest)
+        ):
+            log(f"{name}: invalid deployment evidence")
+            problems += 1
+            continue
+
+        existing = put_run(
+            gh, cfg, runs[0] if runs else None,
+            name, sha, f"{name}/{sha}",
+            "in_progress",
+            "Checking service monitoring",
+            f"Release `{sha[:12]}` of {team}/{service} in {env}.",
+            started_at=now(),
+        )
+
+        candidates.append(
+            (team, service, env, sha, digest, existing)
+        )
+
+        if len(candidates) >= MONITORING_BATCH_SIZE:
+            break
+
+    with ThreadPoolExecutor(
+        max_workers=MONITORING_BATCH_SIZE
+    ) as executor:
+        pending = [
+            (
+                candidate,
+                executor.submit(
+                    monitoring_attempt,
+                    cfg, tree, *candidate[:3], candidate[4],
+                ),
+            )
+            for candidate in candidates
+        ]
+
+        for candidate, future in pending:
+            team, service, env, sha, digest, existing = candidate
+            name = f"monitoring-check/{team}/{service}/{env}"
+
+            passed, report, summary = future.result()
+
+            path = f"services/{team}/{service}/values-{env}.yaml"
+
+            commits = gh.request(
+                "GET",
+                f"/repos/{cfg.gitops_repo}/commits",
+                params={
+                    "sha": "main",
+                    "path": path,
+                    "per_page": 1,
+                },
+            )
+
+            if not commits or commits[0].get("sha") != sha:
+                passed = False
+                summary = "Release changed during monitoring verification."
+
+                if isinstance(report, dict):
+                    report["result"] = "fail"
+                    report["checks"]["release_unchanged"] = {
+                        "pass": False,
+                        "detail": summary,
+                    }
+
+            put_run(
+                gh, cfg, existing,
+                name, sha, f"{name}/{sha}",
+                "completed",
+                (
+                    "Monitoring verified"
+                    if passed
+                    else "Monitoring verification failed"
+                ),
+                summary,
+                text=json.dumps(report, indent=2) if report else "",
+                conclusion="success" if passed else "failure",
+            )
+
+            log(
+                f"{name} {sha[:12]}: "
+                f"{'success' if passed else 'failure'}"
+            )
+
+    return problems
+
+
 def run_access(cfg):
     app_id, key = cfg.app("access")
     gitops_token = github_app.installation_token(app_id, key, cfg.gitops_repo, GITOPS_PERMISSIONS, api=cfg.api)
@@ -654,6 +859,9 @@ def run_access(cfg):
     base = clone(cfg, gitops_token, cfg.gitops_repo, os.path.join(cfg.work_dir, "gitops"))
     remove_stale_jobs(cfg)
     started, problems = now(), 0
+    problems += run_monitoring(
+        cfg, gh, app_id, tree, base, requests, started
+    )
     for service, request in sorted(requests.items()):
         if service == CANARY or not isinstance(request, dict) or not (request.get("queue") or request.get("bucket")):
             continue

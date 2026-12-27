@@ -96,7 +96,7 @@ EOF
 
 # --- the code: committed, and on origin/main --------------------------------------------
 [[ -z "$(git -C "$REPO_ROOT" status --porcelain --untracked-files=all -- scripts/deploy-verifier \
-  scripts/verify_deployment.py scripts/verify_service_access.py scripts/access-test \
+  scripts/verify_deployment.py scripts/verify_service_access.py scripts/verify_monitoring.py scripts/access-test \
   scripts/bootstrap-deploy-verifier.sh kubernetes/platform/deploy-verifier)" ]] ||
   fail "the deploy verifier files have uncommitted changes"
 git -C "$REPO_ROOT" fetch --quiet origin main || fail "could not fetch origin main"
