@@ -62,7 +62,7 @@ In the workflow:
 | Wait up to 15 minutes for `build / Test and Build` to pass on the starter commit | `service_rules.py wait-check` | — |
 | Apply the settings and branch protection | `service_rules.py configure --apply --before-team-access` | — |
 | Give the squad team write (push) access | `service_rules.py grant-team` | — |
-| Read back the protections (required check bound to the GitHub Actions app), CODEOWNERS (no errors) and squad access (exactly push; maintain or admin fails) | `service_rules.py verify` | `governance_applied` |
+| Read back the protections (required check bound to the GitHub Actions app), CODEOWNERS (no errors) and squad access (exactly push; maintain or admin fails). GitHub can return the old merge settings for a few seconds after a change, so they are read up to 5 times, 3 seconds apart, before Verify fails | `service_rules.py verify` | `governance_applied` |
 
 `main` is protected **before** the squad gets write access, so nobody can push straight to `main` while the first CI run is going, and a failed setup never leaves write access on an unprotected repository. GitHub reports a team without write access as a CODEOWNERS error, so the CODEOWNERS content is checked before protection and its errors are checked in `verify`, once the squad has access.
 

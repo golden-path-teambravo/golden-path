@@ -154,13 +154,15 @@ class WaitForRequiredCheck(unittest.TestCase):
 
 
 class VerifyGovernance(unittest.TestCase):
-    def verify(self, settings=None, branch=None, check_runs=None):
+    def verify(self, settings=None, branch=None, check_runs=None, reads=None, sleeps=None):
         info = dict(sr.REPOSITORY_SETTINGS, default_branch="main")
         info.update(settings or {})
+        # reads: successive repository responses, to model GitHub catching up.
+        reads = list(reads or [])
 
         def api(path, method="GET", data=None):
             if path == "repos/golden-path-teambravo/orders":
-                return info
+                return dict(sr.REPOSITORY_SETTINGS, **reads.pop(0)) if reads else info
             if path.endswith("/branches/main/protection"):
                 return branch or protection()
             if path.endswith("/commits/main"):
@@ -170,10 +172,27 @@ class VerifyGovernance(unittest.TestCase):
             raise AssertionError(path)
 
         with patch.object(sr, "github_api", side_effect=api):
-            sr.verify_governance("orders")
+            sr.verify_governance("orders", sleep=(sleeps.append if sleeps is not None else lambda s: None))
 
     def test_applied_policy_passes(self):
         self.verify()
+
+    def test_settings_that_settle_after_a_delay_pass(self):
+        # The #121 live test: GitHub briefly returned the old merge settings.
+        sleeps = []
+        self.verify(reads=[{"allow_merge_commit": True}, {"allow_merge_commit": True}], sleeps=sleeps)
+        self.assertEqual(sleeps, [sr.SETTINGS_READ_DELAY_SECONDS] * 2)
+
+    def test_settings_still_wrong_after_every_read_fail(self):
+        sleeps = []
+        with self.assertRaisesRegex(ValueError, "not in place: allow_merge_commit"):
+            self.verify(settings={"allow_merge_commit": True}, sleeps=sleeps)
+        self.assertEqual(len(sleeps), sr.SETTINGS_READ_ATTEMPTS - 1)
+
+    def test_correct_settings_are_not_read_twice(self):
+        sleeps = []
+        self.verify(sleeps=sleeps)
+        self.assertEqual(sleeps, [])
 
     def test_weaker_settings_fail(self):
         cases = (
@@ -208,6 +227,9 @@ class ProtectBeforeAccess(unittest.TestCase):
 
         def api(path, method="GET", data=None):
             calls.append((method, path))
+            if method == "PATCH":
+                # GitHub answers with the repository as it now is.
+                return dict(sr.REPOSITORY_SETTINGS, default_branch="main")
             if method != "GET":
                 return {}
             if path == endpoint:
@@ -248,6 +270,20 @@ class ProtectBeforeAccess(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "CODEOWNERS"):
                 sr.configure_repository("orders", "links", apply=True, before_team_access=True)
         self.assertEqual([c for c in calls if c[0] != "GET"], [])
+
+    def test_settings_github_did_not_accept_stop_before_protection(self):
+        api, calls = self.setup_api()
+
+        def refused(path, method="GET", data=None):
+            if method == "PATCH":
+                calls.append((method, path))
+                return dict(sr.REPOSITORY_SETTINGS, allow_merge_commit=True)
+            return api(path, method, data)
+
+        with patch.object(sr, "github_api", side_effect=refused), patch("builtins.print"):
+            with self.assertRaisesRegex(ValueError, "did not accept the repository settings: allow_merge_commit"):
+                sr.configure_repository("orders", "links", apply=True, before_team_access=True)
+        self.assertNotIn(("PUT", "repos/golden-path-teambravo/orders/branches/main/protection"), calls)
 
     def test_finished_setup_passes_verification(self):
         api, _ = self.setup_api()

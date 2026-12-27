@@ -28,6 +28,12 @@ REPOSITORY_SETTINGS = {
     "delete_branch_on_merge": False,
 }
 
+# GitHub can return the old merge settings for a few seconds after they are
+# changed (seen in the TEAMBRAVO-113 live test on request #121: Verify failed,
+# a /retry with the same code passed). Verify reads them again before failing.
+SETTINGS_READ_ATTEMPTS = 5
+SETTINGS_READ_DELAY_SECONDS = 3
+
 def github_api(endpoint, method="GET", data=None):
     """Execute an authenticated GitHub API request."""
 
@@ -267,16 +273,36 @@ def wait_for_required_check(repository, sha, timeout=CHECK_TIMEOUT_SECONDS,
 
         sleep(poll)
 
-def verify_governance(repository):
+def settings_differences(info):
+    """Repository settings in a GitHub response that are not the agreed values."""
+
+    return [setting for setting, expected in REPOSITORY_SETTINGS.items()
+            if info.get(setting) != expected]
+
+def read_repository_settings(endpoint, sleep=None,
+                             attempts=SETTINGS_READ_ATTEMPTS,
+                             delay=SETTINGS_READ_DELAY_SECONDS):
+    """Read the repository settings, allowing GitHub a few seconds to catch up.
+
+    Returns the settings that are still not the agreed values after the last
+    attempt (an empty list when all are). A weaker setting still fails, just
+    after the retries.
+    """
+
+    sleep = sleep or time.sleep
+    for attempt in range(attempts):
+        problems = settings_differences(github_api(endpoint))
+        if not problems:
+            return []
+        if attempt < attempts - 1:
+            sleep(delay)
+    return problems
+
+def verify_governance(repository, sleep=None):
     """Read the live settings back and fail on anything weaker than the policy."""
 
     endpoint = repository_endpoint(repository)
-    problems = []
-
-    info = github_api(endpoint)
-    for setting, expected in REPOSITORY_SETTINGS.items():
-        if info.get(setting) != expected:
-            problems.append(setting)
+    problems = read_repository_settings(endpoint, sleep=sleep)
 
     protection = github_api(f"{endpoint}/branches/main/protection")
     checks = protection.get("required_status_checks") or {}
@@ -349,11 +375,16 @@ def configure_repository(repository, team_slug, apply=False, before_team_access=
     if github_api(f"{endpoint}/commits/main")["sha"] != sha:
         raise ValueError("main changed during validation.")
 
-    github_api(
+    # GitHub answers the change with the repository as it now is, so a setting
+    # it did not accept fails here, before main is protected.
+    updated = github_api(
         endpoint,
         method="PATCH",
         data=REPOSITORY_SETTINGS,
     )
+    rejected = settings_differences(updated)
+    if rejected:
+        raise ValueError(f"GitHub did not accept the repository settings: {', '.join(rejected)}.")
 
     github_api(
         f"{endpoint}/branches/main/protection",
