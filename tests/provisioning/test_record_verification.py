@@ -32,9 +32,13 @@ class FakeGitOps:
     def __init__(self):
         self.releases = {"dev": R}
         self.runs = {}
+        self.service_values = {}  # env -> values; none means no Ingress (like a worker)
 
     def latest_release(self, team, service, env):
         return self.releases.get(env)
+
+    def values(self, team, service, env, release):
+        return self.service_values.get(env, {"ingress": {"enabled": False}})
 
     def run(self, kind, team, service, env, release):
         return self.runs.get((kind, env))
@@ -236,8 +240,10 @@ class StatusTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 progress.validate_reference(step, "https://github.com/golden-path-teambravo/golden-path/runs/5")
             self.assertIn(step, status.LABELS)
-        self.assertEqual(list(progress.REFERENCE_PATTERNS)[-2:], ["deployment_verified", "access_verified"])
-        self.assertEqual(list(status.LABELS)[-2:], ["deployment_verified", "access_verified"])
+        steps = list(progress.REFERENCE_PATTERNS)
+        self.assertEqual(steps[steps.index("gitops_pr_created") + 1:][:2], ["deployment_verified", "access_verified"])
+        labels = list(status.LABELS)
+        self.assertEqual(labels[labels.index("gitops_pr_created") + 1:][:2], ["deployment_verified", "access_verified"])
 
 
 class WorkflowTest(unittest.TestCase):

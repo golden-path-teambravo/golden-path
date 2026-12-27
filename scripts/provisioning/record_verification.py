@@ -22,6 +22,8 @@ held by one runner). A run from the other App, or any other, is ignored. Issue c
 come from github-actions[bot] like the rest of the request's progress.
 """
 
+import base64
+import datetime
 import json
 import os
 import re
@@ -31,7 +33,10 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from scripts.provisioning import request_progress, request_status
+import yaml
+
+from scripts.provisioning import app_url, request_progress, request_status
+from scripts.provisioning.gitops_values import service_host
 from scripts.provisioning.request_progress import BOT_LOGIN, REPOSITORY, github_api
 
 GITOPS = "golden-path-teambravo/golden-path-gitops"
@@ -42,6 +47,9 @@ SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 RUN_URL = re.compile(r"^https://github\.com/golden-path-teambravo/golden-path-gitops/runs/[1-9][0-9]*$")
 ACCESS_MARKER = "<!-- linkly-access-check:{id} -->"
 COMMENT_LIMIT = 60000
+# How long after a passing deploy check a web service's URL may keep waiting
+# for DNS, its certificate or routing before the request shows a failure.
+URL_WAIT_SECONDS = 1800
 
 
 class GitOps:
@@ -73,6 +81,12 @@ class GitOps:
         sha = str((commits or [{}])[0].get("sha", "")) if commits else ""
         return sha if SHA_RE.match(sha) else None
 
+    def values(self, team, service, env, release):
+        """The service's GitOps values at the release commit."""
+        data = self.get(f"/repos/{GITOPS}/contents/services/{team}/{service}/values-{env}.yaml", {"ref": release})
+        values = yaml.safe_load(base64.b64decode(data["content"]).decode("utf-8"))
+        return values if isinstance(values, dict) else {}
+
     def run(self, kind, team, service, env, release):
         """The one completed check run of this kind from the App that reports it, or None."""
         app_id = self.app_ids[kind]
@@ -84,6 +98,29 @@ class GitOps:
         if len(runs) != 1 or runs[0].get("status") != "completed":
             return None  # none yet, still running, or a conflict the verifier leaves for a person
         return runs[0]
+
+
+def web_host(values, service, team, env):
+    """The service's own public host if its values route exactly that host, else None.
+
+    Workers (no Ingress) and anything other than the owned host are skipped, so
+    only <service>.<squad>[.dev].<domain> is ever checked or published.
+    """
+    ingress = values.get("ingress") if isinstance(values, dict) else None
+    if not isinstance(ingress, dict) or ingress.get("enabled") is not True:
+        return None
+    hosts = [h.get("host") for h in ingress.get("hosts") or [] if isinstance(h, dict)]
+    expected = service_host(service, team, env)
+    return expected if hosts == [expected] else None
+
+
+def seconds_since(timestamp, now):
+    """Seconds since a GitHub ISO timestamp; unknown times count as just now."""
+    try:
+        then = datetime.datetime.fromisoformat(str(timestamp).replace("Z", "+00:00"))
+    except ValueError:
+        return 0
+    return (now - then).total_seconds()
 
 
 def load_requests(folder=REQUESTS):
@@ -131,13 +168,15 @@ def access_comment(run, team, service, env, release):
     return body[:COMMENT_LIMIT]
 
 
-def record(gitops, requests, run_id):
+def record(gitops, requests, run_id, check_url=app_url.check, now=None):
     """Report every new result; returns the number of changes made."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
     changes = 0
     for service, (team, envs, issue) in sorted(requests.items()):
         done = {s for s, e in request_progress.read_progress(issue)["steps"].items() if e["status"] == "succeeded"}
         posted = None
         touched = False
+        waiting = []  # (reason, too late) for web URLs that do not work yet, dev first
         for env in envs:
             release = gitops.latest_release(team, service, env)
             if not release:
@@ -147,6 +186,24 @@ def record(gitops, requests, run_id):
                 request_progress.record_success(issue, "deployment_verified", deploy["html_url"])
                 done.add("deployment_verified")
                 touched = True
+            url_step = f"{env}_url_ready"
+            if deploy and deploy.get("conclusion") == "success" and url_step not in done:
+                # TEAMBRAVO-121: after the release is verified in the cluster,
+                # check its public URL from outside and publish it once it works.
+                try:
+                    host = web_host(gitops.values(team, service, env, release), service, team, env)
+                except (RuntimeError, KeyError, ValueError, yaml.YAMLError):
+                    print(f"{service}: {env} values could not be read; URL not checked")
+                    host = None
+                if host:
+                    problem = check_url(host)
+                    if problem is None:
+                        request_progress.record_success(issue, url_step, f"https://{host}/")
+                        done.add(url_step)
+                        touched = True
+                    else:
+                        late = seconds_since(deploy.get("completed_at"), now) >= URL_WAIT_SECONDS
+                        waiting.append((f"url_{problem}", late))
             access = gitops.run("access-check", team, service, env, release)
             if access and access.get("conclusion") in ("success", "failure"):
                 if posted is None:
@@ -164,8 +221,15 @@ def record(gitops, requests, run_id):
         if touched:
             changes += 1
             print(f"{service}: reported on #{issue}")
+        if touched or waiting:
             try:
-                request_status.update_status(issue, "verification", "success", "verification", run_id)
+                if waiting and waiting[0][1]:
+                    request_status.update_status(issue, "verification", "failure", waiting[0][0], run_id)
+                elif waiting:
+                    request_status.update_status(issue, "verification", "in_progress", "verification", run_id,
+                                                 waiting=waiting[0][0])
+                else:
+                    request_status.update_status(issue, "verification", "success", "verification", run_id)
             except ValueError as e:
                 # Requests from before request status comments existed keep their progress record only.
                 print(f"{service}: status comment not updated ({e})")
