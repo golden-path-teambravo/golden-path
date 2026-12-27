@@ -195,7 +195,18 @@ class LoadRequestsTest(unittest.TestCase):
                 self.assertEqual(rv.load_requests(Path(d)), {"orders": ("mobile", ["dev", "prod"], 108)})
 
     def test_repository_requests_load(self):
-        self.assertIn("rowaida-demo", rv.load_requests())
+        # The default folder is the repository's request folder, and every
+        # manifest there that names its request issue loads with its values.
+        # Expected entries come from the files, not a named service, so removing
+        # a temporary request (as #132 did) does not break the test.
+        self.assertEqual(rv.REQUESTS, Path(__file__).resolve().parents[2] / "terraform" / "resources" / "services")
+        expected = {}
+        for path in sorted(rv.REQUESTS.glob("*.json")):
+            request = json.loads(path.read_text(encoding="utf-8"))
+            if "request_issue" in request:
+                expected[path.stem] = (request["team"], request["environments"], request["request_issue"])
+        self.assertTrue(expected, "no repository request names its request issue")
+        self.assertEqual(rv.load_requests(), expected)
 
 
 class MainTest(unittest.TestCase):
