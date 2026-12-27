@@ -83,12 +83,32 @@ class RenderTest(unittest.TestCase):
         jobs = [b for b in bindings if b["roleRef"]["name"] == "access-verifier-jobs"]
         self.assertEqual(sorted(b["metadata"]["namespace"] for b in jobs), sorted(render.SQUAD_NAMESPACES))
         self.assertEqual({b["metadata"]["namespace"] for b in bindings} - set(render.SQUAD_NAMESPACES),
-                         {"deploy-verifier"})
+                         {"deploy-verifier", "monitoring"})
         rules = self.one("ClusterRole", "access-verifier-jobs")["rules"]
         self.assertEqual(rules[0], {"apiGroups": ["batch"], "resources": ["jobs"],
                                     "verbs": ["create", "get", "list", "delete"]})
         for rule in rules[1:]:
             self.assertEqual(set(rule["verbs"]) - {"get", "list"}, set())
+
+    def test_access_runner_can_read_deployments(self):
+        rules = self.one("ClusterRole", "access-verifier-jobs")["rules"]
+        self.assertIn(
+            {"apiGroups": ["apps"], "resources": ["deployments"],
+             "verbs": ["get", "list"]},
+            rules,
+        )
+
+    def test_monitoring_access_is_read_only_and_named(self):
+        role = self.one("Role", "access-verifier-monitoring")
+        self.assertEqual(role["metadata"]["namespace"], "monitoring")
+        self.assertEqual(role["rules"], [
+            {"apiGroups": [""], "resources": ["services"],
+             "resourceNames": ["monitoring-kube-prometheus-prometheus"],
+             "verbs": ["get"]},
+            {"apiGroups": [""], "resources": ["services/proxy"],
+             "resourceNames": ["http:monitoring-kube-prometheus-prometheus:9090"],
+             "verbs": ["get"]},
+        ])
 
     def test_leases_by_name(self):
         for sa, lease in (("deploy-verifier", "deploy-check"), ("access-verifier", "access-check")):

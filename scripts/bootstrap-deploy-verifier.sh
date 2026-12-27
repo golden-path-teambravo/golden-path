@@ -179,6 +179,11 @@ expect yes "$DEPLOY_SA" get pods -n links-dev
 expect no "$DEPLOY_SA" get secrets -n "$NAMESPACE"
 expect no "$DEPLOY_SA" create jobs.batch -n links-dev
 expect yes "$ACCESS_SA" create jobs.batch -n links-dev
+expect yes "$ACCESS_SA" list deployments.apps -n links-dev
+expect yes "$ACCESS_SA" get services/monitoring-kube-prometheus-prometheus -n monitoring
+expect yes "$ACCESS_SA" get services/http:monitoring-kube-prometheus-prometheus:9090 -n monitoring --subresource proxy
+expect no "$ACCESS_SA" get services/http:other:9090 -n monitoring --subresource proxy
+expect no "$ACCESS_SA" patch deployments.apps -n links-dev
 expect no "$ACCESS_SA" create jobs.batch -n kube-system
 expect no "$ACCESS_SA" get secrets -n "$NAMESPACE"
 expect no "$ACCESS_SA" create pods -n links-dev

@@ -35,10 +35,13 @@ The verifier checks:
 - The expected deployed image digest.
 - Ready-pod, CPU, memory and restart metrics.
 - Metric coverage for the running workload pods.
-- SQS exporter availability, queue metrics and shared alert rule health
+- SQS exporter availability, queue discovery, queue metrics and shared alert rule health
   when a queue is requested.
 
 An empty metric result is a failure, not a zero value.
+
+Prometheus queries use the Kubernetes API Service proxy, binding
+monitoring evidence to the same cluster as the workload verification.
 
 Up to three monitoring checks execute concurrently per polling cycle.
 Each subprocess has a 150-second verification deadline and a
@@ -58,7 +61,7 @@ GitHub App or AWS permissions are required for monitoring verification.
 
 ### Known limitations
 
-- SQS queues must be configured in the existing YACE exporter before
+- SQS queues must be automatically discovered by the existing YACE exporter before
   monitoring verification can succeed.
 - CloudWatch may omit datapoints for inactive queues. Missing metrics
   are reported explicitly rather than converted to zero.
@@ -128,8 +131,9 @@ API. Only the runner container mounts its App key file, at mode 0440.
 | | `deploy-verifier` | `access-verifier` |
 |---|---|---|
 | `argocd` | get/list Applications | none |
-| the 12 squad namespaces | get/list pods, services, events, deployments, ingresses; get `services/proxy` | create/get/list/delete Jobs; get/list pods; get `pods/log`; get serviceaccounts |
+| the 12 squad namespaces | get/list pods, services, events, deployments, ingresses; get `services/proxy` | create/get/list/delete Jobs; get/list pods and deployments; get `pods/log`; get serviceaccounts |
 | `traefik` | get Service `traefik` only | none |
+| `monitoring` | none | get the named Prometheus Service and its GET-only API proxy |
 | `deploy-verifier` | create Leases; get/update Lease `deploy-check`; get/update ConfigMap `deploy-verifier-progress` | create Leases; get/update Lease `access-check` |
 
 Access is granted by RoleBindings in those namespaces only. There is no

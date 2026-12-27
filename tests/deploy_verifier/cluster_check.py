@@ -152,6 +152,11 @@ def rbac_checks(c):
         (DEPLOY, "update", "leases.coordination.k8s.io", "deploy-verifier", "access-check", None, False),
         (DEPLOY, "delete", "leases.coordination.k8s.io", "deploy-verifier", "deploy-check", None, False),
         (ACCESS, "create", "jobs.batch", "links-dev", None, None, True),
+        (ACCESS, "list", "deployments.apps", "links-dev", None, None, True),
+        (ACCESS, "patch", "deployments.apps", "links-dev", None, None, False),
+        (ACCESS, "get", "services", "monitoring", "monitoring-kube-prometheus-prometheus", None, True),
+        (ACCESS, "get", "services", "monitoring", "http:monitoring-kube-prometheus-prometheus:9090", "proxy", True),
+        (ACCESS, "get", "services", "monitoring", "http:other:9090", "proxy", False),
         (ACCESS, "create", "jobs.batch", "mobile-prod", None, None, True),
         (ACCESS, "delete", "jobs.batch", "mobile-prod", None, None, True),
         (ACCESS, "update", "jobs.batch", "links-dev", None, None, False),
@@ -428,7 +433,7 @@ def main():
     c = Cluster()
     try:
         print("API server", json.loads(c.k("version", "-o", "json").stdout)["serverVersion"]["gitVersion"], "ready")
-        for ns in render.SQUAD_NAMESPACES + ["argocd", "traefik", "kube-system", "extra-test"]:
+        for ns in render.SQUAD_NAMESPACES + ["argocd", "traefik", "kube-system", "extra-test", "monitoring"]:
             c.k("create", "namespace", ns, check=False)
         # A stand-in for Argo CD's Application CRD, so kubectl can resolve the resource.
         c.k("apply", "-f", "-", stdin=json.dumps({

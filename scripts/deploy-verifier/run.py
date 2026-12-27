@@ -88,10 +88,6 @@ ACCESS_TIMEOUT = 200   # seconds each access Job may take
 MONITORING_TIMEOUT = 150
 MONITORING_BATCH_SIZE = 3
 
-PROMETHEUS_URL = (
-    "http://monitoring-kube-prometheus-prometheus"
-    ".monitoring.svc:9090"
-)
 ACCESS_STALE = 900     # an access check still in progress after this was interrupted: run it again
 ACCESS_START_BUDGET = 360  # no new access check starts this long after the run began (the CronJob allows 840)
 COVERAGE_SINCE = 1798243200  # 2026-12-26T00:00:00Z: every release from then on gets a check run
@@ -665,7 +661,7 @@ def monitoring_attempt(cfg, tree, team, service, env, digest):
         "--service", service,
         "--env", env,
         "--expected-digest", digest,
-        "--prometheus-url", PROMETHEUS_URL,
+        "--prometheus-via-kubernetes",
         "--timeout", str(MONITORING_TIMEOUT),
         "--report", report_path,
         "--markdown", summary_path,
@@ -696,8 +692,26 @@ def monitoring_attempt(cfg, tree, team, service, env, digest):
     ):
         return False, None, "Invalid monitoring verification report."
 
+    identity = report.get("cluster_identity")
+    identity_check = report["checks"].get(
+        "prometheus_cluster_identity", {}
+    )
+
+    identity_valid = (
+        isinstance(identity, dict)
+        and identity.get("transport") == "kubernetes-service-proxy"
+        and identity.get("namespace") == "monitoring"
+        and identity.get("service") == "monitoring-kube-prometheus-prometheus"
+        and isinstance(identity.get("service_uid"), str)
+        and bool(identity["service_uid"])
+        and isinstance(identity_check, dict)
+        and identity_check.get("pass") is True
+        and identity_check.get("detail") == identity
+    )
+
     passed = (
         rc == 0
+        and identity_valid
         and report.get("result") == "pass"
         and report.get("team") == team
         and report.get("service") == service

@@ -90,6 +90,7 @@ def rbac():
         {"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list"]},
         {"apiGroups": [""], "resources": ["pods/log"], "verbs": ["get"]},
         {"apiGroups": [""], "resources": ["serviceaccounts"], "verbs": ["get"]},
+        {"apiGroups": ["apps"], "resources": ["deployments"], "verbs": ["get", "list"]},
     ]
     out.append({"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole",
                 "metadata": meta("deploy-verifier-read"), "rules": rules_read})
@@ -103,6 +104,14 @@ def rbac():
                         "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": role},
                         "subjects": [{"kind": "ServiceAccount", "name": sa, "namespace": NAMESPACE}]})
     namespaced = [
+        ("access-verifier-monitoring", "monitoring", ACCESS_SA, [
+            {"apiGroups": [""], "resources": ["services"],
+             "resourceNames": ["monitoring-kube-prometheus-prometheus"],
+             "verbs": ["get"]},
+            {"apiGroups": [""], "resources": ["services/proxy"],
+             "resourceNames": ["http:monitoring-kube-prometheus-prometheus:9090"],
+             "verbs": ["get"]},
+        ]),
         ("deploy-verifier-applications", "argocd", DEPLOY_SA,
          [{"apiGroups": ["argoproj.io"], "resources": ["applications"], "verbs": ["get", "list"]}]),
         ("deploy-verifier-traefik", "traefik", DEPLOY_SA,

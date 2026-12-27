@@ -283,11 +283,12 @@ import argparse, json, os, sys
 ap = argparse.ArgumentParser()
 for a in (
     "--team", "--service", "--env", "--expected-digest",
-    "--prometheus-url", "--timeout", "--report",
+    "--timeout", "--report",
     "--markdown", "--kubectl",
 ):
     ap.add_argument(a)
 
+ap.add_argument("--prometheus-via-kubernetes", action="store_true")
 args = ap.parse_args()
 
 with open(os.environ["FAKE_MONITORING"] + ".calls", "a") as fh:
@@ -298,13 +299,28 @@ with open(os.environ["FAKE_MONITORING"]) as fh:
         f"{args.service}/{args.env}", "pass"
     )
 
+identity = {
+    "transport": "kubernetes-service-proxy",
+    "namespace": "monitoring",
+    "service": "monitoring-kube-prometheus-prometheus",
+    "service_uid": "fake-service-uid",
+    "context": "in-cluster/default",
+} if args.prometheus_via_kubernetes else None
+
 report = {
+    "cluster_identity": identity,
     "team": args.team,
     "service": args.service,
     "environment": args.env,
     "expected_digest": args.expected_digest,
     "result": result,
-    "checks": {"metrics": {"pass": result == "pass"}},
+    "checks": {
+        "metrics": {"pass": result == "pass"},
+        "prometheus_cluster_identity": {
+            "pass": identity is not None,
+            "detail": identity,
+        },
+    },
 }
 
 with open(args.report, "w") as fh:

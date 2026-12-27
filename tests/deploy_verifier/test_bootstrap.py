@@ -85,6 +85,9 @@ if argv[:2] == ["auth", "can-i"]:
     rest = " ".join(argv[3:])
     allowed = {("deploy-verifier", "list applications.argoproj.io -n argocd"), ("deploy-verifier", "get pods -n links-dev"),
                ("access-verifier", "create jobs.batch -n links-dev"),
+               ("access-verifier", "list deployments.apps -n links-dev"),
+               ("access-verifier", "get services/monitoring-kube-prometheus-prometheus -n monitoring"),
+               ("access-verifier", "get services/http:monitoring-kube-prometheus-prometheus:9090 -n monitoring --subresource proxy"),
                ("deploy-verifier", "update configmap/deploy-verifier-progress -n deploy-verifier")}
     if os.environ.get("CAN_I_BROKEN"):
         allowed.add(("access-verifier", "get secrets -n deploy-verifier"))
