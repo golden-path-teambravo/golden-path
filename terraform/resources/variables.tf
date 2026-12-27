@@ -12,5 +12,5 @@ variable "service_manifest_dir" {
 variable "enable_access_test_resources" {
   description = "Create the temporary access-test queues, bucket and Pod Identity roles for live acceptance testing"
   type        = bool
-  default     = false
+  default     = true
 }
