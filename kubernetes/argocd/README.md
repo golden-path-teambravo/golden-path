@@ -245,11 +245,44 @@ Pruning is **off** (proposed safety default). If a resource disappears from the 
 
 ### Prod: automatic sync after an approved merge (TEAMBRAVO-119)
 
-Prod used to be synced by hand (TEAMBRAVO-81), so every release waited for a platform admin. Prod Applications now sync automatically once a change is merged to GitOps `main`, with `selfHeal: false` and `prune: false`: a manual change in the cluster is shown as drift but not reverted, and nothing is deleted automatically.
+Prod used to be synced by hand (TEAMBRAVO-81), so every release waited for a platform admin. Prod Applications now sync automatically once a change is merged to GitOps `main`, with `selfHeal: false` and `prune: false`. Nothing is deleted automatically. A manual change in the cluster is not reverted *straight away*: Argo CD only shows it as drift. **It is not protected, though.** Both sources of every prod Application track `main` (the values file and the shared chart), so the next commit to GitOps `main`, even a dev-only change or a chart change, can start an automatic sync of a prod Application that has drifted, and that sync puts back what Git says. An emergency fix made directly in the cluster can therefore be undone by an unrelated merge. Use the pause below whenever you change prod by hand.
 
 The gate is before the merge. The required GitOps check "Independent promotion approval" runs on every pull request: a new prod image comes only from the signed promotion workflow, a new prod service only from the platform's registration PR, and any change to prod values or to the shared chart needs an approval of its latest commit from someone other than its author. People cannot change a prod image digest by hand. The policy (`scripts/argocd_admin_policy.py`) refuses a prod ApplicationSet without automatic sync, with self-heal, or with pruning. It also requires prod's pinned Helm `kubeVersion` and `apiVersions` (`PROD_HELM_KUBE_VERSION`, `PROD_HELM_API_VERSIONS`): Argo CD renders prod with them instead of the cluster's, and the GitOps approval check renders every prod image with the same values, so a chart that picks its image from `.Capabilities` cannot render one image in CI and another in prod. When EKS is upgraded, change `kubeVersion` in `prod-services.yaml` and `PROD_HELM_KUBE_VERSION` together, with a new pin. After each sync, the deploy verifier (TEAMBRAVO-116) reports whether the release is healthy.
 
-Syncing a prod Application, after the GitOps PR is approved and merged:
+#### Emergency fix in prod: pause automatic sync first
+
+Do **not** change the generated Application's `syncPolicy` to stop syncing. The `prod-services` ApplicationSet owns those Applications (`applicationsSync: create-update`) and puts their spec back within minutes, and the policy allows no extra ApplicationSet fields, such as `ignoreApplicationDifferences`. Pause at the **`prod` AppProject** instead, with an Argo CD *deny sync window*. A deny window blocks automatic syncs of the Applications it matches and leaves the ApplicationSet untouched. `manualSync: true` keeps a deliberate manual sync possible during the pause.
+
+The preferred emergency fix is still through Git (roll back or promote a fixed digest through the normal promotion PR), because then nothing has to be paused. Pause only when the fix cannot wait for that.
+
+1. **Pause before touching the cluster.** As a platform admin, add a deny window for the affected Application (or `*` for every prod Application):
+
+   ```bash
+   kubectl -n argocd patch appproject prod --type merge -p \
+     '{"spec":{"syncWindows":[{"kind":"deny","schedule":"* * * * *","duration":"1h","applications":["links-hello-web-prod"],"manualSync":true,"timeZone":"UTC"}]}}'
+   ```
+
+   `schedule: "* * * * *"` with `duration: 1h` makes the window active from now on until it is removed. This merge patch replaces the whole `syncWindows` list, which the approved `prod` project leaves empty.
+2. **Check that the pause is active** before changing anything: in the UI the Application shows a sync window icon and **Sync windows: Deny**, or run `kubectl -n argocd get appproject prod -o jsonpath='{.spec.syncWindows}'`.
+3. **Make the emergency fix** in the cluster and record it (who, when, what, why) in an incident note.
+4. **Put the fix into Git.** Raise the GitOps change that makes `main` match the fix (for example a promotion PR with the fixed digest), and get it approved and merged as usual. While the window is active, the merge does not sync.
+5. **Check before resuming:** in the UI, **App Diff** for the Application must show no difference between the cluster and `main`. If it still shows a difference, resuming will overwrite the fix.
+6. **Resume** by removing the window:
+
+   ```bash
+   kubectl -n argocd patch appproject prod --type json -p '[{"op":"remove","path":"/spec/syncWindows"}]'
+   ```
+
+   Then confirm the Application is **Synced** and **Healthy**.
+
+Notes:
+- While the window is active, **no** automatic prod release reaches the matched Applications. Tell the team, and keep the pause as short as possible.
+- The AppProjects come from this repository and the bootstrap applies them with force (section 4), so re-running `scripts/bootstrap-argocd.sh` removes the window. Do not re-run the bootstrap during a pause.
+- A permanent pause or scheduled freeze must be added to `projects/prod.yaml` and the policy through a reviewed PR, not by hand.
+
+#### Manual sync (only during a pause)
+
+With automatic sync, prod normally needs no manual sync. If an admin has to sync a prod Application by hand while a deny window is active:
 
 1. Open the UI and sign in as admin ("Opening the UI").
 2. Open the prod Application, for example `links-hello-web-prod`, and check that its target revision is `main` and that **App Diff** shows only the change from the merged PR.
