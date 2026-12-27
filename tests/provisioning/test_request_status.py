@@ -262,9 +262,13 @@ class TestRequestStatus(unittest.TestCase):
         }
         self.progress["steps"]["gitops_pr_created"] = {"status": "succeeded", "reference": self.gitops}
         body = self.render()
-        self.assertIn("merges by itself once its checks pass", body)
-        self.assertNotIn("Review the initial GitOps PR", body)
-        self.assertIn("**Who needs to act:** Nobody for dev.", body)
+        # A new service's first GitOps PR is reviewed and merged by a person; only later
+        # dev image updates merge automatically (TEAMBRAVO-115).
+        self.assertIn("must be reviewed and merged by an approver", body)
+        self.assertIn("new images for dev are merged and deployed automatically", body)
+        self.assertNotIn("merges by itself", body)
+        self.assertIn("**Who needs to act:** An approver from the agreed approver list (not you) "
+                      "reviews and merges the first GitOps PR.", body)
 
     def test_after_dev_the_developer_is_told_how_to_reach_prod(self):
         self.progress["steps"]["image_published"] = {

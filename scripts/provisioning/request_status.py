@@ -226,7 +226,9 @@ def next_owner(done):
         return LIVE
     if {"dev_url_ready", "deployment_verified"} & done.keys():
         return "Nobody for dev. For prod, you start the release, then an approver from the agreed list (not you) approves it."
-    return "Nobody for dev. Once its checks pass, the GitOps PR merges and deploys automatically."
+    # A new service's first GitOps PR is never approved automatically (TEAMBRAVO-115 covers
+    # later dev image updates only), so a person reviews and merges it.
+    return "An approver from the agreed approver list (not you) reviews and merges the first GitOps PR."
 
 
 def notice_state(done, outcome, reason):
@@ -264,9 +266,10 @@ def next_action(done):
         return live + ". " + PROD_RELEASE
     if "deployment_verified" in done:
         return "Your service is deployed in dev and passed its checks in the cluster. " + PROD_RELEASE
-    return ("Your first release is on its way. The GitOps PR merges by itself once its checks pass. "
-            "After merge, Argo CD deploys it: open the deployment dashboard below to see if it is synced and healthy. "
-            "A PR on its own does not mean your service is running.")
+    return ("Your first release is waiting for review. The first GitOps PR, linked in the *Initial GitOps PR* row, "
+            "must be reviewed and merged by an approver. After merge, Argo CD deploys it: open the deployment "
+            "dashboard below to see if it is synced and healthy. A PR on its own does not mean your service is running. "
+            "After this first release, new images for dev are merged and deployed automatically.")
 
 
 def render_status(issue, progress, phase, outcome, reason, run_id, dashboard="", waiting=None, grafana="",
