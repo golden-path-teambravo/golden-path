@@ -254,7 +254,7 @@ def guard_cases():
         "same image by tag only": mutate(lambda j: ctr(j).update(image=vsa.IMAGE.split("@")[0])),
         "a different script": mutate(lambda j: ctr(j).update(command=["/bin/sh", "-c", "aws s3 ls"])),
         "the probe plus an extra command": mutate(lambda j: ctr(j).update(
-            command=["/bin/sh", "-c", PROBE + "\naws sqs receive-message --queue-url x\n"])),
+            command=vsa.job_command(PROBE + "\naws sqs receive-message --queue-url x\n"))),
         "aws as the command": mutate(lambda j: ctr(j).update(command=["aws", "sqs", "purge-queue"])),
         "args added": mutate(lambda j: ctr(j).update(args=["x"])),
         "envFrom a Secret": mutate(lambda j: ctr(j).update(envFrom=[{"secretRef": {"name": "app"}}])),

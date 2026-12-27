@@ -214,7 +214,7 @@ def guard(probe):
         ("!has(variables.pod.initContainers) && !has(variables.pod.ephemeralContainers) && "
          "size(variables.pod.containers) == 1 && variables.c.name == 'probe'", "exactly one container, probe"),
         (f"variables.c.image == {cel(vsa.IMAGE)}", "only the pinned AWS CLI image"),
-        (f"has(variables.c.command) && variables.c.command == {cel(['/bin/sh', '-c', probe])}",
+        (f"has(variables.c.command) && variables.c.command == {cel(vsa.job_command(probe))}",
          "only the reviewed probe script"),
         (f"variables.env.all(e, e.name in {cel(ENV_NAMES)} && !has(e.valueFrom))",
          "only the probe's settings, as plain values"),
