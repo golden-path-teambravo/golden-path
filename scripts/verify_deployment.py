@@ -36,7 +36,8 @@ A pass needs all of these:
              every input (each source path, its value files, and the local
              file:// dependencies of a chart, at R and at C) is a plain path in
              the GitOps repository, with no other repository, chart registry,
-             plugin, extra Helm setting, symlink or submodule; and git diff R C
+             plugin, Helm setting other than releaseName, valueFiles, kubeVersion
+             and apiVersions, symlink or submodule; and git diff R C
              shows no change to any of them. If any of that cannot be
              established, the check waits and then fails
   digest     the image in the values file at R, read from Git and never from the
@@ -307,7 +308,9 @@ class Verifier:
                 raise Unavailable("a source has neither a path nor a ref")
             base = repo_path(s["path"])
             helm = s.get("helm") or {}
-            unknown = set(helm) - {"releaseName", "valueFiles"}
+            # kubeVersion and apiVersions (prod-services.yaml) are set in the Application, not read
+            # from Git: a change to them is a change of sources, refused by the comparison above.
+            unknown = set(helm) - {"releaseName", "valueFiles", "kubeVersion", "apiVersions"}
             if unknown:
                 raise Unavailable(f"a source sets helm {sorted(unknown)} in the Application; not supported")
             charts.append(base)

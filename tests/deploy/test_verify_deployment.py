@@ -742,6 +742,58 @@ class VerifyDeployment(unittest.TestCase):
         self.assertNotRegex(calls, r"\b(apply|patch|delete|create|annotate|label|sync)\b")
         self.assertNotIn("secret", calls.lower())
 
+    @staticmethod
+    def prod_sources(service="hello-web"):
+        """The sources prod-services.yaml gives every prod Application (golden-path-gitops)."""
+        repo = "git@github.com:golden-path-teambravo/golden-path-gitops.git"
+        return [{"repoURL": repo, "targetRevision": "main", "path": "charts/service",
+                 "helm": {"releaseName": service,
+                          "valueFiles": [f"$values/services/links/{service}/values-prod.yaml"],
+                          "kubeVersion": "1.36.0",
+                          "apiVersions": ["v1", "v1/Service", "v1/ServiceAccount", "apps/v1", "apps/v1/Deployment",
+                                          "networking.k8s.io/v1", "networking.k8s.io/v1/Ingress"]}},
+                {"repoURL": repo, "targetRevision": "main", "ref": "values"}]
+
+    def prod(self, current, sources=None, used=None):
+        """A prod release of hello-web at self.prod_rev, Argo CD's current revision current."""
+        app = self.application(rev=self.prod_rev, synced=current, sources=sources or self.prod_sources(),
+                               used=used or self.prod_sources())
+        for r in app["status"]["resources"]:
+            r["namespace"] = "links-prod"
+        self.scenario = {k.replace("links-dev", "links-prod"): v for k, v in self.scenario.items()
+                         if "get application" not in k}
+        self.scenario["-n argocd get application links-hello-web-prod -o json"] = app
+
+    def run_prod(self):
+        return self.run_verifier("--env", "prod", expected=["--expected-revision", self.prod_rev])
+
+    def test_prod_sources_unrelated_commit_passes_and_helm_setting_changes_are_refused(self):
+        self.prod_rev = self.commit_files({"services/links/hello-web/values-prod.yaml":
+                                           f"image:\n  repository: {REPOSITORY}\n  digest: \"{NEW}\"\n"})
+        unrelated = self.commit_files({"services/links/other-web/values-prod.yaml": "image: {}\n",
+                                       "services/links/hello-web/values-dev.yaml": "image: {}\n"})
+        self.prod(unrelated)
+        r = self.run_prod()
+        self.assertEqual(self.rc, 0, json.dumps(r, indent=1))
+        self.assertEqual((r["application"], r["revision"], r["current_revision"]),
+                         ("links-hello-web-prod", self.prod_rev, unrelated))
+        self.assertIn("services/links/hello-web/values-prod.yaml", r["checks"][1]["detail"])
+        changes = {"kubeVersion": "1.37.0", "apiVersions": ["v1", "apps/v1", "apps/v1/Deployment"]}
+        for key, value in changes.items():
+            with self.subTest(changed=key):
+                now = self.prod_sources()
+                now[0]["helm"][key] = value  # the Application changed; its last sync rendered with the old one
+                self.web_scenario()
+                self.prod(unrelated, sources=now)
+                self.run_prod()
+                self.assert_waits_then_fails("not the ones its last sync used")
+        prod_values = self.commit_files({"services/links/hello-web/values-prod.yaml":
+                                         f"image:\n  repository: {REPOSITORY}\n  digest: \"{NEW}\"\nreplicas: 2\n"})
+        self.web_scenario()
+        self.prod(prod_values)
+        self.run_prod()
+        self.assert_waits_then_fails("services/links/hello-web/values-prod.yaml, an input of this Application")
+
     # --- web and worker ----------------------------------------------------
     def test_service_health_failure(self):
         self.scenario["get --raw /api/v1/namespaces/links-dev/services/http:hello-web:http/proxy/healthz"] = \
