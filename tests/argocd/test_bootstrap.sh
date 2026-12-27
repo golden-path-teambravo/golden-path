@@ -409,6 +409,7 @@ devtoprod() { sed -i 's/namespace: links-dev/namespace: links-prod/' "$C/repo/ku
 dirty() { build; commit_repo; echo "# local edit" >>"$C/repo/kubernetes/argocd/projects/dev.yaml"; }
 dirtyscript() { build; commit_repo; echo "# local edit" >>"$C/repo/scripts/argocd_admin_policy.py"; }
 untracked() { build; commit_repo; echo "x" >"$C/repo/kubernetes/argocd/projects/extra.yaml"; }
+dirtytls() { build; commit_repo; echo "# local edit" >>"$C/repo/kubernetes/platform/traefik/tls-secret-access.yaml"; }
 badchart() { export CHART_TGZ="$W/fake.tgz"; echo junk >"$CHART_TGZ"; }
 
 # Pin placeholders and invalid SHAs
@@ -525,6 +526,7 @@ fail_case "monitoring values differ from approved PR" \
 fail_case "uncommitted project change" "uncommitted changes" dirty
 fail_case "uncommitted policy change" "uncommitted changes" dirtyscript
 fail_case "untracked file in kubernetes/argocd" "uncommitted changes" untracked
+fail_case "uncommitted Traefik TLS Secret access change" "uncommitted changes" dirtytls
 fail_case "chart hash mismatch" "is not the pinned file" badchart
 export CHART_TGZ="$CHART_ORIG"
 

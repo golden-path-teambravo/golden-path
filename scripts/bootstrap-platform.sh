@@ -172,7 +172,13 @@ echo "==> Applying Traefik's RBAC"
 # here too, before the Traefik upgrade removes the chart's cluster-wide Secret
 # access. Stop, before changing anything, on an API error or when only some of
 # them exist, so Traefik never loses access to an active squad's certificates.
-tls_namespaces="$(sed -n 's/^  namespace: //p' "${PLATFORM_DIR}/traefik/tls-secret-access.yaml" | sort -u)"
+# tr: a Windows checkout (core.autocrlf) has CRLF line endings, and a name
+# ending in \r would be NotFound, so every grant would look unnecessary.
+tls_namespaces="$(sed -n 's/^  namespace: //p' "${PLATFORM_DIR}/traefik/tls-secret-access.yaml" | tr -d '\r' | sort -u)"
+for ns in $tls_namespaces; do
+  [[ "$ns" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || fail "tls-secret-access.yaml: bad namespace name"
+done
+[[ -n "$tls_namespaces" ]] || fail "tls-secret-access.yaml lists no namespaces"
 tls_total="$(wc -w <<<"$tls_namespaces")"
 # shellcheck disable=SC2086 # one argument per namespace
 tls_found="$(kc get namespace $tls_namespaces --ignore-not-found -o name --request-timeout=60s)" \

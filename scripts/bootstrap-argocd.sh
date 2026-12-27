@@ -86,9 +86,10 @@ grep -q -- '-----BEGIN OPENSSH PRIVATE KEY-----' "$GITOPS_SSH_KEY_FILE" ||
 
 # The files that decide what is applied must be exactly as committed.
 [[ -z "$(git -C "$REPO_ROOT" status --porcelain --untracked-files=all -- kubernetes/argocd \
+  kubernetes/platform/traefik/tls-secret-access.yaml \
   scripts/bootstrap-argocd.sh scripts/argocd_admin_policy.py \
   scripts/slack_webhook_secret.py)" ]] ||
-  fail "kubernetes/argocd or the bootstrap scripts have uncommitted changes"
+  fail "kubernetes/argocd, the Traefik TLS Secret access or the bootstrap scripts have uncommitted changes"
 golden_path_commit="$(git -C "$REPO_ROOT" rev-parse HEAD)"
 
 WORK="$(mktemp -d)"

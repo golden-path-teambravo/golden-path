@@ -52,6 +52,9 @@ case "$*" in
       *) skip="${FAKE_SQUAD_NAMESPACES:-all}"; shift 4   # --context C get namespace
          for a in "$@"; do
            [[ "$a" == -* ]] && break
+           # The API has no such name (a trailing \r, for example): NotFound,
+           # which --ignore-not-found turns into no output.
+           [[ "$a" =~ ^[a-z0-9-]+$ ]] || continue
            if [[ "$skip" == partial ]]; then skip=; continue; fi
            echo "namespace/$a"
          done ;;
@@ -274,6 +277,14 @@ sed -i 's/$/\r/' "${REPO}/kubernetes/platform/charts.lock"
 commit_lock "CRLF line endings, as in a Windows checkout"
 run
 expect "charts.lock with CRLF line endings still works" test "$RC" -eq 0
+reset_lock
+sed -i 's/$/\r/' "${REPO}/kubernetes/platform/traefik/tls-secret-access.yaml"
+commit_lock "CRLF line endings in the TLS Secret access file, as in a Windows checkout"
+run
+expect "TLS file with CRLF line endings: exits 0" test "$RC" -eq 0
+expect "TLS file with CRLF line endings: exact namespace names looked up" logged "get namespace accounts-dev accounts-prod analytics-dev analytics-prod growth-dev growth-prod integrations-dev integrations-prod links-dev links-prod mobile-dev mobile-prod --ignore-not-found -o name --request-timeout=60s$"
+expect "TLS file with CRLF line endings: no carriage return reaches kubectl" bash -c "! grep -q \$'\\r' '$CALLS'"
+expect "TLS file with CRLF line endings: TLS Secret access still applied" output_has "TLS Secret access in 12 squad namespaces"
 reset_lock
 run
 expect "(control) fixture restored" test "$RC" -eq 0
