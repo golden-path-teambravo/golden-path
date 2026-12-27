@@ -17,7 +17,7 @@ spec:
           - $values/platform/monitoring/values.yaml
 
     - repoURL: git@github.com:golden-path-teambravo/golden-path-gitops.git
-      targetRevision: ead0e44e91b2f03ce42be63e3232913cd0b733d1
+      targetRevision: e17d24382e8b6738a5d004f87b911fb155ef064e
       ref: values
 
   destination:
