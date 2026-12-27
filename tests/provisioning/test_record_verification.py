@@ -57,6 +57,8 @@ class RecordTest(unittest.TestCase):
         self.requests = {"orders": ("mobile", ["dev", "prod"], self.issue)}
 
     def fake_api(self, endpoint, method="GET", payload=None):
+        if method == "GET" and "page=" not in endpoint:
+            return {"user": {"login": "priya-dev", "type": "User"}}  # the request issue's author
         if method == "GET":
             page = int(endpoint.rsplit("page=", 1)[1])
             return self.comments[(page - 1) * 100:page * 100]

@@ -137,7 +137,9 @@ PROD_RELEASE = (
 )
 
 # One extra comment that mentions the requester, posted once per state change,
-# because GitHub does not notify anyone when a comment is edited.
+# because GitHub does not notify anyone when a comment is edited. The status
+# comment records a state only after its notice was delivered, so a failed
+# notice is tried again on the next update.
 NOTICE_MARKER = "<!-- linkly-request-notice:v1 -->"
 NOTICE_STATE = re.compile(r"<!-- linkly-request-notice-state:([a-z_-]+) -->\Z")
 LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}")
@@ -263,7 +265,8 @@ def next_action(done):
             "A PR on its own does not mean your service is running.")
 
 
-def render_status(issue, progress, phase, outcome, reason, run_id, dashboard="", waiting=None, grafana=""):
+def render_status(issue, progress, phase, outcome, reason, run_id, dashboard="", waiting=None, grafana="",
+                  notified=None):
     if (
         waiting is not None and waiting not in WAITING
     ) or (
@@ -369,9 +372,8 @@ def render_status(issue, progress, phase, outcome, reason, run_id, dashboard="",
         "",
         f"[Latest workflow run](https://github.com/{REPOSITORY}/actions/runs/{run_id})",
     ])
-    state = notice_state(done, outcome, reason)
-    if state:
-        lines.extend(["", f"<!-- linkly-request-notice-state:{state} -->"])
+    if notified:
+        lines.extend(["", f"<!-- linkly-request-notice-state:{notified} -->"])
     return "\n".join(lines)
 
 
@@ -401,14 +403,17 @@ def stored_state(body):
 
 
 def notice_body(login, state, done, reason):
-    service = done["repository_created"].rsplit("/", 1)[-1]
+    # Early failures (an invalid request form) happen before the service has a repository.
+    service = done["repository_created"].rsplit("/", 1)[-1] if "repository_created" in done else None
+    named = f"your service `{service}`" if service else "your service"
     if state == "ready-dev":
-        text = f"your service `{service}` is live in dev: {done['dev_url_ready']}"
+        text = f"{named} is live in dev: {done['dev_url_ready']}"
     elif state == "ready-prod":
-        text = f"your service `{service}` is live in prod: {done['prod_url_ready']}"
+        text = f"{named} is live in prod: {done['prod_url_ready']}"
     else:
         failure = FAILURES[reason][0]
-        text = (f"your service request for `{service}` needs attention.\n\n"
+        request = f"your service request for `{service}`" if service else "your service request"
+        text = (f"{request} needs attention.\n\n"
                 f"**What went wrong:** {failure}\n\n"
                 f"**Who needs to act:** {FAILURE_OWNERS.get(reason, PLATFORM)}")
     return (f"{NOTICE_MARKER}\n@{login} {text}\n\n"
@@ -417,8 +422,6 @@ def notice_body(login, state, done, reason):
 
 def notify_requester(issue, state, done, reason):
     """Mention the person who opened the request. Skip bots and odd logins."""
-    if "repository_created" not in done:
-        return False
     user = github_api(f"repos/{REPOSITORY}/issues/{issue}").get("user") or {}
     login = user.get("login")
     if user.get("type") != "User" or not isinstance(login, str) or not LOGIN.fullmatch(login):
@@ -436,8 +439,19 @@ def update_status(issue, phase, outcome, reason, run_id, dashboard="", waiting=N
     progress = read_progress(issue)
     if phase == "gitops" and not {"request_validated", "repository_created"} <= verified_steps(progress).keys():
         raise ValueError("GitOps status requires an existing verified service request")
-    body = render_status(issue, progress, phase, outcome, reason, run_id, dashboard, waiting, grafana)
+    done = verified_steps(progress)
+    # Tell the requester once each time they become blocked or their service goes live.
     previous = stored_state(comment["body"]) if comment else None
+    state = notice_state(done, outcome, reason)
+    notified = state if state and state == previous else None
+    if state and state != previous:
+        try:
+            notify_requester(issue, state, done, reason)
+            notified = state
+        except (subprocess.CalledProcessError, OSError, ValueError, KeyError) as error:
+            # Not recorded as delivered, so the next update tries again. The status is still saved.
+            print(f"::warning::requester notice not sent ({type(error).__name__}); retrying on the next update")
+    body = render_status(issue, progress, phase, outcome, reason, run_id, dashboard, waiting, grafana, notified)
     if comment is None:
         github_api(f"repos/{REPOSITORY}/issues/{issue}/comments", method="POST", payload={"body": body})
     elif comment["body"] != body:
@@ -445,10 +459,6 @@ def update_status(issue, phase, outcome, reason, run_id, dashboard="", waiting=N
         if not isinstance(comment_id, int) or isinstance(comment_id, bool) or comment_id < 1:
             raise ValueError("Invalid status comment")
         github_api(f"repos/{REPOSITORY}/issues/comments/{comment_id}", method="PATCH", payload={"body": body})
-    # Tell the requester once each time they become blocked or their service goes live.
-    state = stored_state(body)
-    if state and state != previous:
-        notify_requester(issue, state, verified_steps(progress), reason)
     return body
 
 

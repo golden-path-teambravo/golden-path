@@ -1,3 +1,6 @@
+import subprocess
+import contextlib
+import io
 import unittest
 from unittest.mock import patch
 
@@ -312,6 +315,45 @@ class TestRequestStatus(unittest.TestCase):
         self.assertIn("@priya-dev your service request for `example-service` needs attention.", notices[0])
         self.assertIn("**What went wrong:** The AWS infrastructure request could not be proposed or verified.", notices[0])
         self.assertIn("**Who needs to act:** Whoever looks after the platform", notices[0])
+
+    def test_requester_is_told_about_a_failure_before_the_repository_exists(self):
+        # Imad's P1: an invalid request form fails before any repository is created.
+        self.progress = {"version": 1, "issue": self.issue, "steps": {}}
+        comments = []
+        with patch.object(status, "github_api", side_effect=self.notify_api(comments)), \
+                patch.object(status, "read_progress", return_value=self.progress):
+            status.update_status(self.issue, "setup", "failure", "validation", 12345)
+        (notice,) = self.notices(comments)
+        self.assertIn("@priya-dev your service request needs attention.", notice)
+        self.assertIn("**Who needs to act:** You, the person who requested this service.", notice)
+        self.assertNotIn("`", notice.split("needs attention")[0])
+
+    def test_a_failed_notice_is_retried_and_delivered_once(self):
+        # Imad's P2: a notice that fails to post must not be recorded as delivered.
+        comments = []
+        api = self.notify_api(comments)
+        attempts = []
+
+        def flaky(endpoint, method="GET", payload=None):
+            if method == "POST" and payload["body"].startswith(status.NOTICE_MARKER):
+                attempts.append(1)
+                if len(attempts) == 1:
+                    raise subprocess.CalledProcessError(1, ["gh", "api"])
+            return api(endpoint, method, payload)
+
+        with patch.object(status, "github_api", side_effect=flaky), \
+                patch.object(status, "read_progress", return_value=self.progress), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            status.update_status(self.issue, "resources", "failure", "resources", 12345)
+            self.assertEqual(self.notices(comments), [])
+            self.assertIn("requester notice not sent", out.getvalue())
+            (saved,) = [c for c in comments if c["body"].startswith(status.MARKER)]
+            self.assertIn("Action required", saved["body"])          # the status was still saved
+            self.assertIsNone(status.stored_state(saved["body"]))     # but not marked as delivered
+            status.update_status(self.issue, "resources", "failure", "resources", 12346)
+            status.update_status(self.issue, "resources", "failure", "resources", 12347)
+        self.assertEqual(len(self.notices(comments)), 1)
+        self.assertEqual(len(attempts), 2)
 
     def test_no_notice_while_work_is_in_progress(self):
         comments = []

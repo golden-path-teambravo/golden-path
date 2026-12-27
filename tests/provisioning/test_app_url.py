@@ -100,6 +100,8 @@ class PublishTest(unittest.TestCase):
         self.result = None
 
     def fake_api(self, endpoint, method="GET", payload=None):
+        if method == "GET" and "page=" not in endpoint:
+            return {"user": {"login": "priya-dev", "type": "User"}}  # the request issue's author
         if method == "GET":
             page = int(endpoint.rsplit("page=", 1)[1])
             return self.comments[(page - 1) * 100:page * 100]
@@ -139,6 +141,10 @@ class PublishTest(unittest.TestCase):
         self.assertNotIn("App URL (prod)", body)
         self.record()
         self.assertEqual(self.checked, [DEV_HOST])  # never checked again once recorded
+        # TEAMBRAVO-123: the requester is told once that the service is live.
+        notices = [c["body"] for c in self.comments if c["body"].startswith(status.NOTICE_MARKER)]
+        self.assertEqual(len(notices), 1)
+        self.assertIn(f"@priya-dev your service is live in dev: https://{DEV_HOST}/", notices[0])
 
     def test_next_action_gives_the_live_urls(self):
         self.gitops.releases["prod"] = "d" * 40
