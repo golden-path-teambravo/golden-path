@@ -1,0 +1,82 @@
+# Traefik's RBAC, applied by scripts/bootstrap-platform.sh before the chart
+# (values.yaml turns the chart's own RBAC off with rbac.enabled: false).
+#
+# The rules are the ones traefik chart 43.3.1 renders for values.yaml, with one
+# difference: no Secret access cluster-wide. Traefik reads TLS Secrets only in
+# the namespaces it watches (providers.kubernetesIngress.namespaces): in its own
+# namespace through the Role below, and in the squad namespaces through
+# tls-secret-access.yaml. It cannot read Secrets anywhere else, for example the
+# deploy verifier's GitHub App keys (TEAMBRAVO-116, 117).
+#
+# IngressClasses stay cluster-wide: Traefik routes an Ingress with
+# ingressClassName only if it can read that IngressClass, which is why the
+# chart's rbac.namespaced mode (it turns IngressClass lookup off) is not used.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: linkly-traefik
+  labels:
+    app.kubernetes.io/part-of: traefik
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps", "nodes", "services"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["list", "watch"]
+  - apiGroups: ["extensions", "networking.k8s.io"]
+    resources: ["ingressclasses", "ingresses"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["extensions", "networking.k8s.io"]
+    resources: ["ingresses/status"]
+    verbs: ["update"]
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: linkly-traefik
+  labels:
+    app.kubernetes.io/part-of: traefik
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: linkly-traefik
+subjects:
+  - kind: ServiceAccount
+    name: traefik
+    namespace: traefik
+---
+# The chart's own Role in the release namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: linkly-traefik
+  namespace: traefik
+  labels:
+    app.kubernetes.io/part-of: traefik
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: linkly-traefik
+  namespace: traefik
+  labels:
+    app.kubernetes.io/part-of: traefik
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: linkly-traefik
+subjects:
+  - kind: ServiceAccount
+    name: traefik
+    namespace: traefik

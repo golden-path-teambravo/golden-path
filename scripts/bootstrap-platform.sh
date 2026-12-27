@@ -63,7 +63,8 @@ strip_cr() { local v="$1"; echo "${v//$'\r'/}"; }
 for cmd in aws kubectl helm git "$PYTHON"; do
   command -v "$cmd" >/dev/null || fail "$cmd is not installed"
 done
-for f in "$LOCK_FILE" "${PLATFORM_DIR}/namespaces.yaml"; do
+for f in "$LOCK_FILE" "${PLATFORM_DIR}/namespaces.yaml" "${PLATFORM_DIR}/traefik/rbac.yaml" \
+  "${PLATFORM_DIR}/traefik/tls-secret-access.yaml"; do
   [[ -r "$f" ]] || fail "cannot read $f"
 done
 
@@ -162,6 +163,40 @@ install_release() { # RELEASE [helm arguments...]
 install_release aws-load-balancer-controller \
   --set-string "clusterName=${CLUSTER_NAME}" --set-string "region=${AWS_REGION}" \
   --set-string "vpcId=${vpc_id}"
+# Traefik's RBAC is ours, not the chart's: no Secret access outside the
+# namespaces it watches (kubernetes/platform/traefik/rbac.yaml). Applied before
+# the chart, so a re-run that removes the chart's ClusterRole leaves no gap.
+echo "==> Applying Traefik's RBAC"
+# The squad namespaces are created by scripts/bootstrap-argocd.sh, which then
+# grants TLS Secret access in them. On a re-run they already exist: grant it
+# here too, before the Traefik upgrade removes the chart's cluster-wide Secret
+# access. Stop, before changing anything, on an API error or when only some of
+# them exist, so Traefik never loses access to an active squad's certificates.
+# tr: a Windows checkout (core.autocrlf) has CRLF line endings, and a name
+# ending in \r would be NotFound, so every grant would look unnecessary.
+tls_namespaces="$(sed -n 's/^  namespace: //p' "${PLATFORM_DIR}/traefik/tls-secret-access.yaml" | tr -d '\r' | sort -u)"
+for ns in $tls_namespaces; do
+  [[ "$ns" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || fail "tls-secret-access.yaml: bad namespace name"
+done
+[[ -n "$tls_namespaces" ]] || fail "tls-secret-access.yaml lists no namespaces"
+tls_total="$(wc -w <<<"$tls_namespaces")"
+# shellcheck disable=SC2086 # one argument per namespace
+tls_found="$(kc get namespace $tls_namespaces --ignore-not-found -o name --request-timeout=60s)" \
+  || fail "could not read the squad namespaces; Traefik not changed"
+tls_count="$(grep -c . <<<"$tls_found" || true)"
+if (( tls_count > 0 && tls_count < tls_total )); then
+  missing="$(for ns in $tls_namespaces; do grep -qx "namespace/${ns}" <<<"$tls_found" || printf '%s ' "$ns"; done)"
+  fail "only ${tls_count} of ${tls_total} squad namespaces exist (missing: ${missing% }); run scripts/bootstrap-argocd.sh first. Traefik not changed"
+fi
+kc apply --server-side --field-manager="$FIELD_MANAGER" --request-timeout=60s \
+  -f "${PLATFORM_DIR}/traefik/rbac.yaml" >/dev/null
+if (( tls_count == tls_total )); then
+  kc apply --server-side --field-manager="$FIELD_MANAGER" --request-timeout=60s \
+    -f "${PLATFORM_DIR}/traefik/tls-secret-access.yaml" >/dev/null
+  echo "    TLS Secret access in ${tls_total} squad namespaces"
+else
+  echo "    squad namespaces not created yet: scripts/bootstrap-argocd.sh grants TLS Secret access"
+fi
 # Traefik's CRDs are not installed: only the Kubernetes Ingress provider is on.
 install_release traefik --skip-crds
 # cert-manager installs its CRDs from the chart (crds.enabled, kept on uninstall).

@@ -48,6 +48,8 @@ new_case() { # name
     "$WT/scripts/slack_webhook_secret.py" \
     "$C/repo/scripts/"
   cp -r "$WT/kubernetes/argocd" "$C/repo/kubernetes/"
+  mkdir -p "$C/repo/kubernetes/platform/traefik"
+  cp "$WT/kubernetes/platform/traefik/tls-secret-access.yaml" "$C/repo/kubernetes/platform/traefik/"
   printf '# test pin\n%s\n' "$REV" >"$C/repo/kubernetes/argocd/gitops-revision"
   cp -r "$NSDIR" "$C/fix/tree/platform/namespaces"
   cp -r "$GITOPS/argocd/applicationsets" "$C/fix/tree/argocd/applicationsets"
@@ -131,6 +133,7 @@ order="$(for f in $(ls "$C/applied" | grep -v '\.args$' | sort -n); do
   case "$f" in
     *monitoring-namespace.json) echo mon-ns;;
     *monitoring-application.json) echo mon-app;;
+    *tls-secret-access.yaml) echo tls;;
     *namespaces.json) echo ns;;
     *projects.json) echo proj;;
     *applicationsets.json) echo sets;;
@@ -147,12 +150,15 @@ order="$(for f in $(ls "$C/applied" | grep -v '\.args$' | sort -n); do
 done | tr '\n' ' ')"
 
 ok "resources applied in the expected order ($order)" '
-  [[ "$order" == "ns mon-ns slack-secret proj secret secret secret sets mon-app cm " ]]'
+  [[ "$order" == "ns tls mon-ns slack-secret proj secret secret secret sets mon-app cm " ]]'
 
+ok "Traefik TLS Secret access applied as committed, right after the squad namespaces" '
+  t=$(ls "$C"/applied/*.tls-secret-access.yaml) && cmp -s "$t" "$WT/kubernetes/platform/traefik/tls-secret-access.yaml" &&
+  ! grep -q -- --force-conflicts "${t%.tls-secret-access.yaml}.args"'
 ok "helm install before the first apply" 'awk "/^helm upgrade/{h=NR} /apply/{if(!a)a=NR} END{exit !(h && h<a)}" "$C/log"'
 forced() { local f; f="$(basename "$(ls "$C"/applied/*."$1" | head -1)")"; grep -q -- --force-conflicts "$C/applied/${f%%.*}.args"; }
 ok "projects forced, namespaces and applicationsets not" 'forced projects.json && ! forced namespaces.json && ! forced applicationsets.json'
-ok "all applies use server-side apply as bootstrap-argocd" '[[ $(grep -l -- "--server-side --field-manager=bootstrap-argocd" "$C"/applied/*.args | wc -l) == 10 ]]'
+ok "all applies use server-side apply as bootstrap-argocd" '[[ $(grep -l -- "--server-side --field-manager=bootstrap-argocd" "$C"/applied/*.args | wc -l) == 11 ]]'
 sec="$(stdin_n 2)"
 sec2="$(stdin_n 3)"
 sec3="$(stdin_n 4)"
@@ -403,6 +409,7 @@ devtoprod() { sed -i 's/namespace: links-dev/namespace: links-prod/' "$C/repo/ku
 dirty() { build; commit_repo; echo "# local edit" >>"$C/repo/kubernetes/argocd/projects/dev.yaml"; }
 dirtyscript() { build; commit_repo; echo "# local edit" >>"$C/repo/scripts/argocd_admin_policy.py"; }
 untracked() { build; commit_repo; echo "x" >"$C/repo/kubernetes/argocd/projects/extra.yaml"; }
+dirtytls() { build; commit_repo; echo "# local edit" >>"$C/repo/kubernetes/platform/traefik/tls-secret-access.yaml"; }
 badchart() { export CHART_TGZ="$W/fake.tgz"; echo junk >"$CHART_TGZ"; }
 
 # Pin placeholders and invalid SHAs
@@ -519,6 +526,7 @@ fail_case "monitoring values differ from approved PR" \
 fail_case "uncommitted project change" "uncommitted changes" dirty
 fail_case "uncommitted policy change" "uncommitted changes" dirtyscript
 fail_case "untracked file in kubernetes/argocd" "uncommitted changes" untracked
+fail_case "uncommitted Traefik TLS Secret access change" "uncommitted changes" dirtytls
 fail_case "chart hash mismatch" "is not the pinned file" badchart
 export CHART_TGZ="$CHART_ORIG"
 

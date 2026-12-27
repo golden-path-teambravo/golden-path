@@ -43,6 +43,22 @@ cat >"${BIN}/kubectl" <<'EOF'
 echo "kubectl $*" >>"$CALLS"
 case "$*" in
   *"get service traefik"*) [[ "${FAKE_NLB}" == none ]] || echo "${FAKE_NLB}" ;;
+  # FAKE_SQUAD_NAMESPACES: all (default, a re-run), none (a fresh cluster,
+  # before bootstrap-argocd.sh), partial (the first one missing), error
+  *"get namespace "*)
+    case "${FAKE_SQUAD_NAMESPACES:-all}" in
+      error) echo "error: the server is currently unable to handle the request" >&2; exit 1 ;;
+      none) ;;
+      *) skip="${FAKE_SQUAD_NAMESPACES:-all}"; shift 4   # --context C get namespace
+         for a in "$@"; do
+           [[ "$a" == -* ]] && break
+           # The API has no such name (a trailing \r, for example): NotFound,
+           # which --ignore-not-found turns into no output.
+           [[ "$a" =~ ^[a-z0-9-]+$ ]] || continue
+           if [[ "$skip" == partial ]]; then skip=; continue; fi
+           echo "namespace/$a"
+         done ;;
+    esac ;;
 esac
 EOF
 cat >"${BIN}/helm" <<'EOF'
@@ -169,12 +185,47 @@ expect "order: namespaces, admission policies, controller, Traefik, cert-manager
   c=\$(grep -n 'upgrade --install traefik' '$CALLS' | cut -d: -f1)
   d=\$(grep -n 'upgrade --install cert-manager' '$CALLS' | cut -d: -f1)
   [[ \$a -lt \$b && \$b -lt \$c && \$c -lt \$d ]]"
+expect "Traefik RBAC applied server-side after the controller and before Traefik" bash -c "
+  b=\$(grep -n 'upgrade --install aws-load-balancer-controller' '$CALLS' | cut -d: -f1)
+  r=\$(grep -n 'apply --server-side --field-manager=bootstrap-platform --request-timeout=60s -f .*kubernetes/platform/traefik/rbac.yaml' '$CALLS' | cut -d: -f1)
+  c=\$(grep -n 'upgrade --install traefik' '$CALLS' | cut -d: -f1)
+  [[ -n \$r && \$b -lt \$r && \$r -lt \$c ]]"
+expect "squad namespaces present (a re-run): TLS Secret access applied before Traefik" bash -c "
+  g=\$(grep -n 'get namespace accounts-dev accounts-prod .* mobile-prod' '$CALLS' | cut -d: -f1)
+  t=\$(grep -n 'apply --server-side .*-f .*kubernetes/platform/traefik/tls-secret-access.yaml' '$CALLS' | cut -d: -f1)
+  c=\$(grep -n 'upgrade --install traefik' '$CALLS' | cut -d: -f1)
+  [[ -n \$g && -n \$t && \$g -lt \$t && \$t -lt \$c ]]"
+expect "reports TLS Secret access in 12 squad namespaces" output_has "TLS Secret access in 12 squad namespaces"
 expect "cert-manager installed from its checked chart, no extra flags" logged "helm upgrade --install cert-manager .*/cert-manager-v1.21.4.tgz .*--values .*/kubernetes/platform/cert-manager/values.yaml --wait --timeout 10m$"
 expect "the bootstrap creates no issuer or certificate" bash -c "! grep -Eiq 'clusterissuer|certificate' '$CALLS'"
 expect "uses the checked chart files, not the repository" not_logged "helm pull"
 expect "values from kubernetes/platform" logged "upgrade --install traefik .*--values .*/kubernetes/platform/traefik/values.yaml"
 expect "nothing deleted or uninstalled" bash -c "! grep -Eq 'delete|uninstall' '$CALLS'"
 expect "prints the NLB address" output_has "NLB: k8s-traefik-traefik-0123456789.elb.eu-west-2.amazonaws.com"
+
+
+echo "== fresh cluster: squad namespaces not created yet"
+run FAKE_SQUAD_NAMESPACES=none
+expect "fresh cluster: exits 0" test "$RC" -eq 0
+expect "fresh cluster: namespaces looked up without failing on missing ones" logged "get namespace accounts-dev .* mobile-prod --ignore-not-found -o name"
+expect "fresh cluster: Traefik RBAC still applied" logged "apply --server-side .*-f .*kubernetes/platform/traefik/rbac.yaml"
+expect "fresh cluster: TLS Secret access left to bootstrap-argocd.sh" bash -c "! grep -q 'tls-secret-access.yaml' '$CALLS'"
+expect "fresh cluster: says who grants it" output_has "squad namespaces not created yet: scripts/bootstrap-argocd.sh grants TLS Secret access"
+expect "fresh cluster: Traefik installed" logged "helm upgrade --install traefik"
+
+echo "== some squad namespaces missing"
+run FAKE_SQUAD_NAMESPACES=partial
+expect "partial: refused" test "$RC" -ne 0
+expect "partial: names the missing namespace" output_has "only 11 of 12 squad namespaces exist (missing: accounts-dev)"
+expect "partial: Traefik not upgraded" not_logged "upgrade --install traefik"
+expect "partial: no RBAC applied" bash -c "! grep -Eq 'traefik/(rbac|tls-secret-access).yaml' '$CALLS'"
+
+echo "== API error reading the squad namespaces"
+run FAKE_SQUAD_NAMESPACES=error
+expect "API error: refused" test "$RC" -ne 0
+expect "API error: says Traefik was not changed" output_has "could not read the squad namespaces; Traefik not changed"
+expect "API error: Traefik not upgraded" not_logged "upgrade --install traefik"
+expect "API error: no RBAC applied" bash -c "! grep -Eq 'traefik/(rbac|tls-secret-access).yaml' '$CALLS'"
 
 echo "== downloads with helm pull when CHART_DIR is not set"
 run CHART_DIR=
@@ -226,6 +277,14 @@ sed -i 's/$/\r/' "${REPO}/kubernetes/platform/charts.lock"
 commit_lock "CRLF line endings, as in a Windows checkout"
 run
 expect "charts.lock with CRLF line endings still works" test "$RC" -eq 0
+reset_lock
+sed -i 's/$/\r/' "${REPO}/kubernetes/platform/traefik/tls-secret-access.yaml"
+commit_lock "CRLF line endings in the TLS Secret access file, as in a Windows checkout"
+run
+expect "TLS file with CRLF line endings: exits 0" test "$RC" -eq 0
+expect "TLS file with CRLF line endings: exact namespace names looked up" logged "get namespace accounts-dev accounts-prod analytics-dev analytics-prod growth-dev growth-prod integrations-dev integrations-prod links-dev links-prod mobile-dev mobile-prod --ignore-not-found -o name --request-timeout=60s$"
+expect "TLS file with CRLF line endings: no carriage return reaches kubectl" bash -c "! grep -q \$'\\r' '$CALLS'"
+expect "TLS file with CRLF line endings: TLS Secret access still applied" output_has "TLS Secret access in 12 squad namespaces"
 reset_lock
 run
 expect "(control) fixture restored" test "$RC" -eq 0

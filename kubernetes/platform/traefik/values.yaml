@@ -57,6 +57,23 @@ providers:
     # Ingress status carries the NLB address (used later by ExternalDNS)
     publishedService:
       enabled: true
+    # Watch only Traefik's own namespace (for its published Service) and the
+    # squad namespaces. Traefik then reads Secrets only there; the Roles are in
+    # rbac.yaml and tls-secret-access.yaml. Keep this list and those files equal.
+    namespaces:
+      - traefik
+      - accounts-dev
+      - accounts-prod
+      - analytics-dev
+      - analytics-prod
+      - growth-dev
+      - growth-prod
+      - integrations-dev
+      - integrations-prod
+      - links-dev
+      - links-prod
+      - mobile-dev
+      - mobile-prod
   kubernetesGateway:
     enabled: false
 gateway:
@@ -98,3 +115,10 @@ service:
   spec:
     type: LoadBalancer
     loadBalancerClass: service.k8s.aws/nlb
+
+# The chart's RBAC would let Traefik read Secrets in every namespace. It is
+# replaced by rbac.yaml (applied by scripts/bootstrap-platform.sh) and
+# tls-secret-access.yaml. Not rbac.namespaced: that mode turns IngressClass
+# lookup off, and Traefik then ignores every Ingress with ingressClassName.
+rbac:
+  enabled: false

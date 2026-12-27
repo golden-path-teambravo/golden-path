@@ -89,9 +89,8 @@ for name, d in ns.items():
 
 print("== Traefik")
 t = render("traefik")
-expect("only the expected kinds (no CRD routes, Gateway, dashboard route or Secret)",
-       kinds(t) == ["ClusterRole", "ClusterRoleBinding", "Deployment", "IngressClass", "PodDisruptionBudget",
-                    "Role", "RoleBinding", "Service", "ServiceAccount"], kinds(t))
+expect("only the expected kinds (no CRD routes, Gateway, dashboard route, Secret or chart RBAC)",
+       kinds(t) == ["Deployment", "IngressClass", "PodDisruptionBudget", "Service", "ServiceAccount"], kinds(t))
 svc = one(t, "Service")
 dep = one(t, "Deployment")
 pod = dep["spec"]["template"]["spec"]
@@ -150,6 +149,65 @@ expect("two replicas with a disruption budget",
        dep["spec"]["replicas"] == 2 and one(t, "PodDisruptionBudget")["spec"].get("maxUnavailable") == 1)
 expect("pods meet Pod Security restricted", restricted(pod))
 expect("resource requests set", bool((c.get("resources") or {}).get("requests")))
+
+print("== Traefik RBAC (TEAMBRAVO-116, 117: no Secrets outside the namespaces it watches)")
+sys.path.insert(0, os.path.join(REPO, "scripts", "deploy-verifier"))
+import key_exposure  # noqa: E402  the verifier's own, unchanged exposure check
+
+script = open(os.path.join(REPO, "scripts", "bootstrap-deploy-verifier.sh"), encoding="utf-8").read()
+squads = re.search(r"SQUAD_NAMESPACES=\(([^)]*)\)", script).group(1).split()
+traefik_rbac = [d for d in yaml.safe_load_all(open(os.path.join(PLATFORM, "traefik", "rbac.yaml"), encoding="utf-8")) if d]
+tls_access = [d for d in yaml.safe_load_all(open(os.path.join(PLATFORM, "traefik", "tls-secret-access.yaml"),
+                                                  encoding="utf-8")) if d]
+watched = [a.split("=", 1)[1].split(",") for a in args if a.startswith("--providers.kubernetesingress.namespaces=")]
+expect("Traefik watches exactly its own namespace and the 12 squad namespaces",
+       len(squads) == 12 and watched == [["traefik"] + squads], watched)
+expect("deploy-verifier is never watched", "deploy-verifier" not in sum(watched, []))
+expect("not the chart's namespaced RBAC mode (it turns IngressClass lookup off)",
+       not any("disableClusterScopeResources" in a or "disableingressclasslookup" in a.lower() for a in args))
+
+
+def grants(rules):
+    return {(g, r, v) for rule in rules for g in rule.get("apiGroups", []) for r in rule.get("resources", [])
+            for v in rule.get("verbs", [])}
+
+
+def secret_grants(rules):
+    return {x for x in grants(rules) if x[0] == "" and x[1] in ("secrets", "*")}
+
+
+ours = {(d["kind"], d["metadata"]["name"], d["metadata"].get("namespace")): d for d in traefik_rbac}
+chart_rbac = render("traefik", "--set", "rbac.enabled=true")
+chart_cr, chart_role = one(chart_rbac, "ClusterRole"), one(chart_rbac, "Role")
+our_cr = ours.get(("ClusterRole", "linkly-traefik", None))
+our_role = ours.get(("Role", "linkly-traefik", "traefik"))
+expect("ClusterRole: exactly the chart's rules without Secrets",
+       our_cr is not None and chart_cr is not None and secret_grants(chart_cr["rules"])
+       and grants(our_cr["rules"]) == grants(chart_cr["rules"]) - secret_grants(chart_cr["rules"]))
+expect("Role in traefik: the chart's Role plus Secret read there only",
+       our_role is not None and chart_role is not None
+       and grants(our_role["rules"]) == grants(chart_role["rules"]) | {("", "secrets", v) for v in ("get", "list", "watch")})
+tls_roles = [d for d in tls_access if d["kind"] == "Role"]
+tls_bindings = [d for d in tls_access if d["kind"] == "RoleBinding"]
+expect("TLS Secret access: one Role and RoleBinding in each squad namespace, nowhere else",
+       sorted(d["metadata"]["namespace"] for d in tls_roles) == sorted(squads)
+       and sorted(d["metadata"]["namespace"] for d in tls_bindings) == sorted(squads) and len(tls_access) == 24)
+expect("TLS Roles allow only get, list and watch on Secrets",
+       all(grants(d["rules"]) == {("", "secrets", v) for v in ("get", "list", "watch")} for d in tls_roles))
+bindings = [d for d in traefik_rbac + tls_access if d["kind"].endswith("Binding")]
+expect("every binding is for ServiceAccount traefik/traefik only",
+       bindings and all(d["subjects"] == [{"kind": "ServiceAccount", "name": "traefik", "namespace": "traefik"}]
+                        for d in bindings))
+expect("each binding refers to its own role in the same file",
+       all((d["roleRef"]["kind"], d["roleRef"]["name"],
+            d["metadata"].get("namespace") if d["roleRef"]["kind"] == "Role" else None) in
+           {(k, n, ns) for (k, n, ns) in ours} | {("Role", "linkly-traefik-tls", r["metadata"]["namespace"]) for r in tls_roles}
+           for d in bindings))
+cluster_objs = [d for d in t + traefik_rbac if d["kind"] in ("ClusterRole", "ClusterRoleBinding")]
+exposure = key_exposure.rbac_findings(cluster_objs, [])
+expect("key_exposure.py finds nothing for Traefik", "ServiceAccount:traefik/traefik" not in exposure, exposure)
+chart_exposure = key_exposure.rbac_findings([d for d in chart_rbac if d["kind"] in ("ClusterRole", "ClusterRoleBinding")], [])
+expect("control: the chart's own RBAC is a finding", "ServiceAccount:traefik/traefik" in chart_exposure, chart_exposure)
 
 print("== AWS Load Balancer Controller")
 lbc = render("aws-load-balancer-controller", "--set-string", "clusterName=linkly-eks",
