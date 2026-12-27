@@ -102,12 +102,61 @@ FAILURES = {
     ),
 }
 
+# Who has to act next, in plain words (TEAMBRAVO-123). Never "the platform
+# team": it hands over and leaves, and squads run the golden path without it.
+# Approvals come from the agreed SERVICE_REQUEST_APPROVERS list.
+AUTOMATIC = "Nobody. The platform is doing this step automatically."
+PLATFORM = "Whoever looks after the platform in your organisation. You do not need to change anything yet."
+APPROVER = "An approver from the agreed approver list (not you)."
+SQUAD = "You and your squad."
+LIVE = "Nobody. Your service is running."
+
+FAILURE_OWNERS = {
+    "validation": "You, the person who requested this service. Fix the request form, then ask an approver from the agreed list to retry.",
+    "verification": SQUAD,
+    "url_routing": "You and your squad first: check that your service answers on /healthz. If it does, whoever looks after the platform.",
+}
+
+# Where to look first when a step fails. Never raw logs or API responses.
+RUN_LOGS = "The latest workflow run, linked at the bottom of this comment. Open the step with a red cross next to it."
+FAILURE_PLACES = {
+    "validation": "Your answers in the request form at the top of this issue. The latest workflow run, linked at the bottom of this comment, names the field that failed.",
+    "governance": "The latest workflow run, linked at the bottom of this comment. Open the step called Apply Repository Protections or Grant Squad Team Access.",
+    "verification": "The failed deploy check on the GitOps release, your service's logs (`kubectl logs`) and the service health dashboard below.",
+    "url_dns": "Nothing in your service. Whoever looks after the platform checks ExternalDNS and the project's DNS zone.",
+    "url_certificate": "Nothing in your service. Whoever looks after the platform checks cert-manager and the Let's Encrypt issuer.",
+    "url_routing": "Your service's logs (`kubectl logs`) and the service health dashboard below. If the service is healthy, whoever looks after the platform checks Traefik.",
+}
+
+# How to get to prod today (TEAMBRAVO-118 will make this one action).
+PROD_RELEASE = (
+    "If you asked for prod, release it from the golden-path Actions tab with the "
+    "**Promote Dev Image to Prod** workflow: give your team, service name, the image digest "
+    "running in dev and the link from the *Deployment verified* row. An approver from the agreed list "
+    "(not you) must approve the prod PR."
+)
+
+# One extra comment that mentions the requester, posted once per state change,
+# because GitHub does not notify anyone when a comment is edited. The status
+# comment records a state only after its notice was delivered, so a failed
+# notice is tried again on the next update.
+NOTICE_MARKER = "<!-- linkly-request-notice:v1 -->"
+# The status comment ends with the last delivered state and how many notices have
+# been delivered. Each notice carries the number it was sent as, so a notice that
+# was posted when the status update then failed is found again on retry.
+NOTICE_STATE = re.compile(r"<!-- linkly-request-notice-state:([a-z_-]+):([0-9]+) -->\Z")
+NOTICE_FOR = "<!-- linkly-request-notice-for:{number}:{state} -->"
+LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}")
+
+# Shared Linkly Service Overview dashboard (TEAMBRAVO-88).
+GRAFANA_DASHBOARD = "linkly-service-overview"
+
 # Accept only the shared dashboard's HTTPS origin or applications page.
 # Never publish URL credentials, query strings, fragments or arbitrary paths.
 HOST = re.compile(r"(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?")
 
 
-def dashboard_url(value):
+def safe_origin(value, paths):
     if not value or any(character.isspace() for character in value):
         return None
     try:
@@ -120,14 +169,27 @@ def dashboard_url(value):
             or parsed.password is not None
             or parsed.query
             or parsed.fragment
-            or parsed.path not in ("", "/", "/applications", "/applications/")
+            or parsed.path not in paths
             or parsed.port not in (None, 443)
             or parsed.netloc not in (parsed.hostname, f"{parsed.hostname}:443")
         ):
             return None
     except ValueError:
         return None
-    return f"https://{parsed.netloc}/applications"
+    return f"https://{parsed.netloc}"
+
+
+def dashboard_url(value):
+    origin = safe_origin(value, ("", "/", "/applications", "/applications/"))
+    return f"{origin}/applications" if origin else None
+
+
+def grafana_url(value, team, service, environment):
+    """Link straight to the service on the shared dashboard. Team and service
+    come from verified progress references, so they are always plain names."""
+    origin = safe_origin(value, ("", "/")) or "http://localhost:3000"
+    return (f"{origin}/d/{GRAFANA_DASHBOARD}?var-team={team}&var-environment={environment}"
+            f"&var-namespace={team}-{environment}&var-service={service}")
 
 
 def verified_steps(progress):
@@ -146,6 +208,38 @@ def verified_steps(progress):
         validate_reference(step, entry["reference"])
         completed[step] = entry["reference"]
     return completed
+
+
+def next_owner(done):
+    """Who acts next. Follows the same order as next_action."""
+    if "request_validated" not in done:
+        return "You fill in the request form, then an approver from the agreed list approves it."
+    if not {"repository_created", "source_published", "team_recorded"} <= done.keys():
+        return AUTOMATIC
+    if "image_published" not in done:
+        if {"resource_request_created", "ecr_request_created"} & done.keys() and "infrastructure_applied" not in done:
+            return APPROVER
+        return AUTOMATIC
+    if "gitops_pr_created" not in done:
+        return AUTOMATIC
+    if "prod_url_ready" in done:
+        return LIVE
+    if {"dev_url_ready", "deployment_verified"} & done.keys():
+        return "Nobody for dev. For prod, you start the release, then an approver from the agreed list (not you) approves it."
+    # A new service's first GitOps PR is never approved automatically (TEAMBRAVO-115 covers
+    # later dev image updates only), so a person reviews and merges it.
+    return "An approver from the agreed approver list (not you) reviews and merges the first GitOps PR."
+
+
+def notice_state(done, outcome, reason):
+    """The state the requester is told about, or None while nothing needs them."""
+    if outcome == "failure":
+        return f"blocked-{reason}"
+    if "prod_url_ready" in done:
+        return "ready-prod"
+    if "dev_url_ready" in done:
+        return "ready-dev"
+    return None
 
 
 def next_action(done):
@@ -168,12 +262,18 @@ def next_action(done):
     if "dev_url_ready" in done:
         live = f"Your service is live in dev at {done['dev_url_ready']}"
         if "prod_url_ready" in done:
-            live += f" and in prod at {done['prod_url_ready']}"
-        return live + "."
-    return "Review the initial GitOps PR if still open. After merge, use Argo CD to check sync and health. PR creation alone does not confirm deployment."
+            return live + f" and in prod at {done['prod_url_ready']}."
+        return live + ". " + PROD_RELEASE
+    if "deployment_verified" in done:
+        return "Your service is deployed in dev and passed its checks in the cluster. " + PROD_RELEASE
+    return ("Your first release is waiting for review. The first GitOps PR, linked in the *Initial GitOps PR* row, "
+            "must be reviewed and merged by an approver. After merge, Argo CD deploys it: open the deployment "
+            "dashboard below to see if it is synced and healthy. A PR on its own does not mean your service is running. "
+            "After this first release, new images for dev are merged and deployed automatically.")
 
 
-def render_status(issue, progress, phase, outcome, reason, run_id, dashboard="", waiting=None):
+def render_status(issue, progress, phase, outcome, reason, run_id, dashboard="", waiting=None, grafana="",
+                  notified=None, notices=0):
     if (
         waiting is not None and waiting not in WAITING
     ) or (
@@ -222,16 +322,28 @@ def render_status(issue, progress, phase, outcome, reason, run_id, dashboard="",
             display = f"[Open]({reference})"
         lines.append(f"| {label} | Recorded | {display} |")
 
-    lines.extend(["", "### Next action"])
+    lines.extend(["", "### What happens next"])
     if outcome == "failure":
         failure, action = FAILURES[reason]
-        lines.extend([f"**Reason:** {failure}", "", action])
+        lines.extend([
+            f"**What went wrong:** {failure}",
+            "",
+            f"**What to do:** {action}",
+            "",
+            f"**Who needs to act:** {FAILURE_OWNERS.get(reason, PLATFORM)}",
+            "",
+            f"**Where to look:** {FAILURE_PLACES.get(reason, RUN_LOGS)}",
+        ])
     elif outcome == "cancelled":
-        lines.append("The workflow was cancelled. Review the saved steps and ask an authorised approver to use `/retry` to resume incomplete setup.")
+        lines.extend([
+            "The workflow was cancelled. Review the saved steps and ask an authorised approver to use `/retry` to resume incomplete setup.",
+            "",
+            f"**Who needs to act:** {APPROVER}",
+        ])
     elif waiting is not None:
-        lines.append(WAITING[waiting])
+        lines.extend([WAITING[waiting], "", f"**Who needs to act:** {AUTOMATIC}"])
     else:
-        lines.append(next_action(done))
+        lines.extend([next_action(done), "", f"**Who needs to act:** {next_owner(done)}"])
 
     lines.extend(["", "### Deployment dashboard"])
     dashboard = dashboard_url(dashboard)
@@ -244,47 +356,132 @@ def render_status(issue, progress, phase, outcome, reason, run_id, dashboard="",
             "Shared Argo CD URL is not configured; the local dashboard requires your approved access and port forward.",
         ])
 
-    if {"repository_created", "team_recorded"} <= done.keys():
+    named = {"repository_created", "team_recorded"} <= done.keys()
+    if named:
         service = done["repository_created"].rsplit("/", 1)[-1]
         team = done["team_recorded"].removeprefix("team:")
         lines.append(f"Look for `{team}-{service}-dev` and, if requested, `{team}-{service}-prod`.")
+    lines.append("A GitOps PR is not proof of a synced or healthy application.")
+
+    if named:
+        lines.extend(["", "### Service health dashboard",
+                      "Ready pods, restarts, CPU and memory for your service."])
+        for environment in ("dev", "prod"):
+            lines.append(f"[Grafana: {service} in {environment}]({grafana_url(grafana, team, service, environment)})")
+        if not safe_origin(grafana, ("", "/")):
+            lines.append(
+                "Shared Grafana URL is not configured. With approved cluster access, first run "
+                "`kubectl -n monitoring port-forward --address 127.0.0.1 svc/monitoring-grafana 3000:80`, "
+                "then open the link and sign in with the Grafana access you were given."
+            )
+
     lines.extend([
-        "A GitOps PR is not proof of a synced or healthy application.",
         "",
         f"[Latest workflow run](https://github.com/{REPOSITORY}/actions/runs/{run_id})",
     ])
+    if notified or notices:
+        lines.extend(["", f"<!-- linkly-request-notice-state:{notified or 'none'}:{notices} -->"])
     return "\n".join(lines)
 
 
-def find_status(issue):
+def bot_comments(issue):
+    """Every comment the platform bot wrote on the issue."""
     endpoint = f"repos/{REPOSITORY}/issues/{issue}/comments"
-    matches = []
-    page = 1
+    found, page = [], 1
     while True:
         comments = github_api(f"{endpoint}?per_page=100&page={page}")
-        for comment in comments:
-            if (
-                (comment.get("user") or {}).get("login") == BOT_LOGIN
-                and (comment.get("body") or "").startswith(MARKER + "\n")
-            ):
-                matches.append(comment)
+        found += [c for c in comments if (c.get("user") or {}).get("login") == BOT_LOGIN]
         if len(comments) < 100:
-            break
+            return found
         page += 1
+
+
+def find_status(issue, comments=None):
+    if comments is None:
+        comments = bot_comments(issue)
+    matches = [c for c in comments if (c.get("body") or "").startswith(MARKER + "\n")]
     if len(matches) > 1:
         raise ValueError("Multiple status comments")
     return matches[0] if matches else None
 
 
-def update_status(issue, phase, outcome, reason, run_id, dashboard="", waiting=None):
+def stored_state(body):
+    """(last delivered state or None, number of notices delivered) from a status comment."""
+    match = NOTICE_STATE.search(body or "")
+    if not match:
+        return None, 0
+    state = match.group(1)
+    return (None if state == "none" else state), int(match.group(2))
+
+
+def notice_already_posted(comments, number, state):
+    """True if an earlier try posted this notice but could not save the status."""
+    marker = NOTICE_FOR.format(number=number, state=state)
+    return any((c.get("body") or "").startswith(NOTICE_MARKER + "\n" + marker + "\n") for c in comments)
+
+
+def notice_body(login, state, done, reason, number=1):
+    # Early failures (an invalid request form) happen before the service has a repository.
+    service = done["repository_created"].rsplit("/", 1)[-1] if "repository_created" in done else None
+    named = f"your service `{service}`" if service else "your service"
+    if state == "ready-dev":
+        text = f"{named} is live in dev: {done['dev_url_ready']}"
+    elif state == "ready-prod":
+        text = f"{named} is live in prod: {done['prod_url_ready']}"
+    else:
+        failure = FAILURES[reason][0]
+        request = f"your service request for `{service}`" if service else "your service request"
+        text = (f"{request} needs attention.\n\n"
+                f"**What went wrong:** {failure}\n\n"
+                f"**Who needs to act:** {FAILURE_OWNERS.get(reason, PLATFORM)}")
+    return (f"{NOTICE_MARKER}\n{NOTICE_FOR.format(number=number, state=state)}\n@{login} {text}\n\n"
+            "The status comment on this issue says what to do next and where to look.")
+
+
+def notify_requester(issue, state, done, reason, number=1):
+    """Mention the person who opened the request. Skip bots and odd logins."""
+    user = github_api(f"repos/{REPOSITORY}/issues/{issue}").get("user") or {}
+    login = user.get("login")
+    if user.get("type") != "User" or not isinstance(login, str) or not LOGIN.fullmatch(login):
+        return False
+    github_api(f"repos/{REPOSITORY}/issues/{issue}/comments", method="POST",
+               payload={"body": notice_body(login, state, done, reason, number)})
+    return True
+
+
+def update_status(issue, phase, outcome, reason, run_id, dashboard=None, waiting=None, grafana=None):
     if not isinstance(issue, int) or isinstance(issue, bool) or issue < 1:
         raise ValueError("Invalid issue")
-    comment = find_status(issue)
+    # Every workflow that rebuilds the status keeps the shared dashboards (Imad, #153).
+    if dashboard is None:
+        dashboard = os.environ.get("ARGOCD_DASHBOARD_URL", "")
+    if grafana is None:
+        grafana = os.environ.get("GRAFANA_DASHBOARD_URL", "")
+    comments = bot_comments(issue)
+    comment = find_status(issue, comments)
     # Fetch the machine-readable progress immediately before rendering.
     progress = read_progress(issue)
     if phase == "gitops" and not {"request_validated", "repository_created"} <= verified_steps(progress).keys():
         raise ValueError("GitOps status requires an existing verified service request")
-    body = render_status(issue, progress, phase, outcome, reason, run_id, dashboard, waiting)
+    done = verified_steps(progress)
+    # Tell the requester once each time they become blocked or their service goes live.
+    previous, notices = stored_state(comment["body"]) if comment else (None, 0)
+    state = notice_state(done, outcome, reason)
+    notified = state if state and state == previous else None
+    if state and state != previous:
+        number = notices + 1
+        if notice_already_posted(comments, number, state):
+            # Posted on an earlier try whose status update failed: do not mention twice.
+            notified, notices = state, number
+        else:
+            try:
+                notify_requester(issue, state, done, reason, number)
+                notified, notices = state, number
+            except (subprocess.CalledProcessError, OSError, ValueError, KeyError) as error:
+                # Not recorded as delivered, so the next update tries again. The status is still saved.
+                print(f"::warning::requester notice not sent ({type(error).__name__}); retrying on the next update")
+    body = render_status(issue, progress, phase, outcome, reason, run_id, dashboard, waiting, grafana,
+                         notified, notices)
     if comment is None:
         github_api(f"repos/{REPOSITORY}/issues/{issue}/comments", method="POST", payload={"body": body})
     elif comment["body"] != body:
@@ -306,7 +503,8 @@ def main():
         if os.environ.get("GITHUB_REPOSITORY") != REPOSITORY:
             raise ValueError("Wrong repository")
         update_status(args.issue, args.phase, args.outcome, args.reason,
-                      os.environ["GITHUB_RUN_ID"], os.environ.get("ARGOCD_DASHBOARD_URL", ""))
+                      os.environ["GITHUB_RUN_ID"], os.environ.get("ARGOCD_DASHBOARD_URL", ""),
+                      grafana=os.environ.get("GRAFANA_DASHBOARD_URL", ""))
     except (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.CalledProcessError):
         parser.exit(1, "Error: Could not update service request status. Check the workflow run.\n")
     print("Service request status updated.")

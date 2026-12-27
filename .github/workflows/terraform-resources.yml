@@ -327,4 +327,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO_TOKEN: ${{ steps.repo-token.outputs.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ARGOCD_DASHBOARD_URL: ${{ vars.ARGOCD_DASHBOARD_URL }}
+          GRAFANA_DASHBOARD_URL: ${{ vars.GRAFANA_DASHBOARD_URL }}
         run: python3 -m scripts.provisioning.continue_requests

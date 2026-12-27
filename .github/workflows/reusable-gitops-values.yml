@@ -303,5 +303,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           ARGOCD_DASHBOARD_URL: ${{ vars.ARGOCD_DASHBOARD_URL }}
+          GRAFANA_DASHBOARD_URL: ${{ vars.GRAFANA_DASHBOARD_URL }}
           STATUS_OUTCOME: ${{ job.status }}
         run: python3 -m scripts.provisioning.request_status "$ISSUE_NUMBER" gitops "$STATUS_OUTCOME" gitops
