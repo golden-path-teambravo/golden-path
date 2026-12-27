@@ -317,3 +317,34 @@ run "image_only_service" {
     error_message = "An image-only service must not create queues, buckets or Pod Identity."
   }
 }
+
+run "application_secret_grants" {
+  command = plan
+
+  assert {
+    condition = toset(
+      local.service_access_resources["eid-e2e-web/dev"].secret_arns
+      ) == toset([
+        "arn:aws:secretsmanager:eu-west-2:264724983119:secret:linkly/apps/growth/eid-e2e-web/dev/teambravo-91-test-d7M245"
+    ])
+
+    error_message = "The demo dev service must receive its exact approved secret ARN."
+  }
+
+  assert {
+    condition = length(
+      local.service_access_resources["eid-e2e-web/prod"].secret_arns
+    ) == 0
+
+    error_message = "The demo secret must not be granted to production."
+  }
+
+  assert {
+    condition = alltrue([
+      for key, resources in local.service_access_resources :
+      key == "eid-e2e-web/dev" || length(resources.secret_arns) == 0
+    ])
+
+    error_message = "No other service environment may receive the test secret."
+  }
+}
