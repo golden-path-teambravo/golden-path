@@ -757,3 +757,30 @@ run "service_boundary_secret_reads" {
     error_message = "The service boundary must not grant additional Secrets Manager actions."
   }
 }
+
+# Automatic SQS monitoring discovery (TEAMBRAVO-122).
+run "sqs_monitoring_discovery_permissions" {
+  command = apply
+
+  assert {
+    condition = toset(flatten([
+      for s in jsondecode(data.aws_iam_policy_document.sqs_monitoring.json).Statement :
+      flatten([s.Action])
+      ])) == toset([
+      "cloudwatch:GetMetricStatistics",
+      "cloudwatch:GetMetricData",
+      "cloudwatch:ListMetrics",
+      "tag:GetResources"
+    ])
+    error_message = "SQS monitoring must have only the required discovery and metric-read permissions."
+  }
+
+  assert {
+    condition = alltrue([
+      for s in jsondecode(data.aws_iam_policy_document.sqs_monitoring.json).Statement :
+      s.Effect == "Allow" &&
+      toset(flatten([s.Condition.StringEquals["aws:RequestedRegion"]])) == toset([var.aws_region])
+    ])
+    error_message = "SQS monitoring permissions must remain restricted to the approved AWS region."
+  }
+}
