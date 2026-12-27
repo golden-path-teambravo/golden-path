@@ -134,6 +134,61 @@ class RecordTest(unittest.TestCase):
                          ["<!-- linkly-access-check:21 -->", "<!-- linkly-access-check:22 -->"])
         self.assertEqual(self.steps(), {"access_verified": RUNS + "21"})
 
+    def monitoring_comments(self):
+        return [
+            c for c in self.comments
+            if c["body"].startswith("<!-- linkly-monitoring-check:")
+        ]
+
+    def test_monitoring_success_is_reported_once(self):
+        self.gitops.runs[("monitoring-check", "dev")] = check_run(
+            31, kind="monitoring-check", app=ACCESS_APP
+        )
+
+        self.assertEqual(self.record(), 1)
+
+        (comment,) = self.monitoring_comments()
+        self.assertIn("Monitoring check: passed", comment["body"])
+        self.assertIn(RUNS + "31", comment["body"])
+        self.assertIn("var-team=mobile", comment["body"])
+        self.assertIn("var-environment=dev", comment["body"])
+        self.assertIn("var-namespace=mobile-dev", comment["body"])
+        self.assertIn("var-service=orders", comment["body"])
+
+        self.assertEqual(self.record(), 0)
+        self.assertEqual(len(self.monitoring_comments()), 1)
+
+    def test_monitoring_failure_is_reported(self):
+        self.gitops.runs[("monitoring-check", "dev")] = check_run(
+            31, kind="monitoring-check", app=ACCESS_APP,
+            conclusion="failure", summary="Empty metric result"
+        )
+
+        self.assertEqual(self.record(), 1)
+
+        (comment,) = self.monitoring_comments()
+        self.assertIn("Monitoring check: failed", comment["body"])
+        self.assertIn("Empty metric result", comment["body"])
+        self.assertEqual(self.steps(), {})
+
+        self.assertFalse(any(
+            c["body"].startswith(status.MARKER)
+            for c in self.comments
+        ))
+
+    def test_monitoring_prod_dashboard_is_filtered(self):
+        self.gitops.releases["prod"] = "d" * 40
+        self.gitops.runs[("monitoring-check", "prod")] = check_run(
+            32, kind="monitoring-check", app=ACCESS_APP,
+            env="prod", head="d" * 40
+        )
+
+        self.record()
+
+        (comment,) = self.monitoring_comments()
+        self.assertIn("var-environment=prod", comment["body"])
+        self.assertIn("var-namespace=mobile-prod", comment["body"])
+
     def test_comment_is_bounded(self):
         self.gitops.runs[("access-check", "dev")] = check_run(21, kind="access-check", summary="x" * 70000)
         self.record()
@@ -170,6 +225,21 @@ class GitOpsTest(unittest.TestCase):
         self.assertEqual(self.runs(check_run(2, kind="access-check", app=ACCESS_APP), kind="access-check")["id"], 2)
         # The other App's run does not even count as a conflicting duplicate.
         self.assertEqual(self.runs(check_run(1), check_run(3, app=ACCESS_APP))["id"], 1)
+
+    def test_monitoring_requires_the_access_verifier_app(self):
+        self.assertIsNone(self.runs(
+            check_run(1, kind="monitoring-check", app=APP),
+            kind="monitoring-check",
+        ))
+
+        self.assertEqual(self.asked_app, ACCESS_APP)
+
+        result = self.runs(
+            check_run(2, kind="monitoring-check", app=ACCESS_APP),
+            kind="monitoring-check",
+        )
+
+        self.assertEqual(result["id"], 2)
 
     def test_one_app_for_both_checks_is_refused(self):
         with self.assertRaises(ValueError):
