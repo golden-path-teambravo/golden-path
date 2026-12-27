@@ -21,13 +21,15 @@ on:
         type: string
 
       verified_digest:
-        description: "Image digest verified in dev"
-        required: true
+        description: "Leave empty to release what passed in dev. Or an image digest verified in dev"
+        required: false
+        default: ""
         type: string
 
       verification_evidence:
-        description: "Link to the passing deploy-check/<team>/<service>/dev check run"
-        required: true
+        description: "Leave empty with the digest. Or the passing deploy-check/<team>/<service>/dev check run link"
+        required: false
+        default: ""
         type: string
 
 permissions:
@@ -87,6 +89,7 @@ jobs:
       # TEAMBRAVO-116: only a release the in-cluster deploy verifier passed in
       # dev, for exactly this digest, on the latest dev release, can be promoted.
       - name: Require Passing Dev Deploy Check
+        id: gate
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           DEPLOY_VERIFIER_APP_ID: ${{ vars.DEPLOY_VERIFIER_APP_ID }}
@@ -110,6 +113,10 @@ jobs:
 
       - name: Verify and Copy Dev Digest
         working-directory: gitops
+        env:
+          # Exactly what the gate checked (TEAMBRAVO-118), found or given.
+          VERIFIED_DIGEST: ${{ steps.gate.outputs.verified_digest }}
+          VERIFICATION_EVIDENCE: ${{ steps.gate.outputs.verification_evidence }}
         run: |
           set -euo pipefail
 
@@ -173,6 +180,8 @@ jobs:
         working-directory: gitops
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          VERIFIED_DIGEST: ${{ steps.gate.outputs.verified_digest }}
+          VERIFICATION_EVIDENCE: ${{ steps.gate.outputs.verification_evidence }}
         run: |
           set -euo pipefail
 
@@ -181,6 +190,7 @@ jobs:
 
           if [[ -z "$CHANGED" ]]; then
             echo "No promotion required"
+            echo "Prod already runs \`${VERIFIED_DIGEST}\`. Nothing to release." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
 
@@ -189,18 +199,27 @@ jobs:
 
           BRANCH_PREFIX="ci/promote/${TEAM}/${SERVICE_NAME}/"
 
-          EXISTING_PR=$(gh pr list \
+          EXISTING=$(gh pr list \
             --repo "$GITOPS_REPO" \
             --base main \
             --state open \
             --limit 100 \
-            --json headRefName,url |
-            jq -r --arg prefix "$BRANCH_PREFIX" \
-              '.[] | select(.headRefName | startswith($prefix)) | .url')
+            --json headRefName,url,body |
+            jq -c --arg prefix "$BRANCH_PREFIX" \
+              '[.[] | select(.headRefName | startswith($prefix))]')
 
-          if [[ -n "$EXISTING_PR" ]]; then
-            echo "::error::A promotion PR already exists for this service"
-            echo "$EXISTING_PR"
+          # TEAMBRAVO-118: clicking again reuses the open PR for the same digest.
+          # An open PR for another digest is never silently replaced.
+          if [[ "$(jq length <<< "$EXISTING")" != 0 ]]; then
+            SAME=$(jq -r --arg line "Verified dev digest: ${VERIFIED_DIGEST}" \
+              '[.[] | select((.body // "") | split("\n") | index($line) != null) | .url] | first // empty' <<< "$EXISTING")
+            if [[ -n "$SAME" && "$(jq length <<< "$EXISTING")" == 1 ]]; then
+              echo "A promotion PR for this digest is already open: $SAME"
+              echo "Prod release already waiting for approval: $SAME" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::error::A promotion PR for another digest is open for this service. Close it, then run this again."
+            jq -r '.[].url' <<< "$EXISTING"
             exit 1
           fi
 
@@ -265,4 +284,5 @@ jobs:
             --body "$(printf 'Service: %s/%s\nVerified dev digest: %s\nGitOps source commit: %s\nDev health evidence: %s\nRequested by: @%s\nWorkflow run: %s\n\nIndependent approval is required before merging. No image has been rebuilt.' \
               "$TEAM" "$SERVICE_NAME" "$VERIFIED_DIGEST" \
               "$DEV_COMMIT" "$VERIFICATION_EVIDENCE" \
-              "$GITHUB_ACTOR" "$RUN_URL")"
+              "$GITHUB_ACTOR" "$RUN_URL")" > "$RUNNER_TEMP/promotion-pr-url"
+          echo "Prod release opened for approval: $(cat "$RUNNER_TEMP/promotion-pr-url")" >> "$GITHUB_STEP_SUMMARY"

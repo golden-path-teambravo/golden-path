@@ -27,6 +27,13 @@ release commit. Promotion is allowed only when all of these hold:
 
 promote_image.py separately checks that the verified digest is the dev
 values digest on GitOps main. Exit codes: 0 allowed, 1 refused, 2 bad input.
+
+One-click release (TEAMBRAVO-118): pass an empty --verified-digest and an
+empty --evidence and the gate finds both itself, from the same passing check
+run: the digest the verifier recorded in its external_id and the run's URL.
+Every rule above still applies. With GITHUB_OUTPUT set, the allowed digest and
+evidence are written there as verified_digest and verification_evidence, so
+later workflow steps use exactly what the gate checked.
 Nothing secret is printed; the token is read from GH_TOKEN only.
 """
 
@@ -43,6 +50,7 @@ NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 TEAMS = ("accounts", "analytics", "growth", "integrations", "links", "mobile")
+RUN_URL_RE = re.compile(r"^https://github\.com/golden-path-teambravo/golden-path-gitops/runs/[1-9][0-9]*$")
 
 
 class Refused(Exception):
@@ -65,7 +73,9 @@ def get(api, token, path, params):
 
 
 def check(api, token, repo, team, service, digest, evidence, app_id):
-    """The verified check run's URL; Refused with the reason otherwise."""
+    """(check run URL, verified digest); Refused with the reason otherwise.
+
+    An empty digest and evidence mean: use what the passing run verified."""
     path = f"services/{team}/{service}/values-dev.yaml"
     commits = get(api, token, f"/repos/{repo}/commits", {"sha": "main", "path": path, "per_page": 1})
     if not commits or not SHA_RE.match(str(commits[0].get("sha", ""))):
@@ -87,13 +97,22 @@ def check(api, token, repo, team, service, digest, evidence, app_id):
         raise Refused(f"{where} is still {run.get('status')}: {run.get('html_url')}")
     if run.get("conclusion") != "success":
         raise Refused(f"{where} concluded {run.get('conclusion')}: {run.get('html_url')}")
+    if not digest:
+        # The verifier records the release and digest it checked; take the digest from there.
+        prefix = f"{name}/{release}/"
+        recorded = str(run.get("external_id") or "")
+        if not recorded.startswith(prefix) or not DIGEST_RE.match(recorded[len(prefix):]):
+            raise Refused(f"{where} does not record a verified digest for this release")
+        digest = recorded[len(prefix):]
     expected = f"{name}/{release}/{digest}"
     if run.get("external_id") != expected:
         raise Refused(f"{where} verified {run.get('external_id')!r}, not {expected!r}: the requested digest "
                       "is not the one verified in dev")
-    if evidence != run.get("html_url"):
+    if not RUN_URL_RE.match(str(run.get("html_url"))):
+        raise Refused(f"{where} has an unexpected check run URL")
+    if evidence and evidence != run.get("html_url"):
         raise Refused(f"verification_evidence must be the passing check run, {run.get('html_url')}")
-    return run["html_url"]
+    return run["html_url"], digest
 
 
 def main(argv):
@@ -112,7 +131,10 @@ def main(argv):
     problems = []
     if not NAME_RE.match(args.service):
         problems.append("--service must be a DNS label")
-    if not DIGEST_RE.match(args.verified_digest):
+    if bool(args.verified_digest) != bool(args.evidence):
+        problems.append("give both --verified-digest and --evidence, or leave both empty to use the "
+                        "latest dev release that passed its deploy check")
+    elif args.verified_digest and not DIGEST_RE.match(args.verified_digest):
         problems.append("--verified-digest must be sha256:<64 lowercase hex>")
     if not re.fullmatch(r"[1-9][0-9]*", args.app_id):
         problems.append("--app-id must be the deploy verifier App ID (set vars.DEPLOY_VERIFIER_APP_ID)")
@@ -127,13 +149,18 @@ def main(argv):
             print(f"error: {p}", file=sys.stderr)
         return 2
     try:
-        url = check(args.api, token, args.gitops_repo, args.team, args.service, args.verified_digest,
-                    args.evidence, args.app_id)
+        url, digest = check(args.api, token, args.gitops_repo, args.team, args.service, args.verified_digest,
+                            args.evidence, args.app_id)
     except Refused as e:
         # One line: text from the API can never start another workflow command.
         print("::error::Promotion refused: " + " ".join(str(e).split()))
         return 1
-    print(f"Deploy check passed for {args.team}/{args.service} in dev with {args.verified_digest}: {url}")
+    print(f"Deploy check passed for {args.team}/{args.service} in dev with {digest}: {url}")
+    output = os.environ.get("GITHUB_OUTPUT")
+    if output:
+        # Both values matched strict patterns above, so neither can carry a newline.
+        with open(output, "a", encoding="utf-8") as fh:
+            fh.write(f"verified_digest={digest}\nverification_evidence={url}\n")
     return 0
 
 

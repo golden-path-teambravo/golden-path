@@ -12,6 +12,7 @@ import importlib.util
 import io
 import json
 import os
+import tempfile
 import threading
 import unittest
 import unittest.mock
@@ -96,11 +97,13 @@ class GateTest(unittest.TestCase):
         self.addCleanup(self.gh.close)
 
     def run_gate(self, evidence=None, digest=DIGEST, app=APP, token=TOKEN, service="hello-web",
-                 access_app=ACCESS_APP):
+                 access_app=ACCESS_APP, github_output=None):
         if evidence is None:
             evidence = f"https://github.com/{GITOPS}/runs/1"
         out = io.StringIO()
         env = {"GH_TOKEN": token} if token else {}
+        if github_output:
+            env["GITHUB_OUTPUT"] = github_output
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), \
                 unittest.mock.patch.dict(os.environ, env, clear=True):
             rc = gate.main(["gate", "--team", "links", "--service", service, "--verified-digest", digest,
@@ -234,6 +237,80 @@ class GateTest(unittest.TestCase):
             self.assert_refused("no check run from the deploy verifier")
 
 
+class OneClickTest(unittest.TestCase):
+    """TEAMBRAVO-118: empty digest and evidence mean "release what passed in dev"."""
+
+    setUp = GateTest.setUp
+    run_gate = GateTest.run_gate
+
+    def find(self):
+        fd, path = tempfile.mkstemp()
+        os.close(fd)
+        self.addCleanup(os.remove, path)
+        rc = self.run_gate(digest="", evidence="", github_output=path)
+        with open(path, encoding="utf-8") as fh:
+            return rc, fh.read()
+
+    def test_finds_the_digest_and_evidence_of_the_passing_dev_release(self):
+        self.gh.add()
+        rc, outputs = self.find()
+        self.assertEqual(rc, 0, self.output)
+        self.assertEqual(outputs, f"verified_digest={DIGEST}\n"
+                                  f"verification_evidence=https://github.com/{GITOPS}/runs/1\n")
+
+    def test_finding_keeps_every_gate_rule(self):
+        for setup, words in (
+            (lambda: None, "no check run from the deploy verifier"),
+            (lambda: self.gh.add(conclusion="failure"), "concluded failure"),
+            (lambda: self.gh.add(status="in_progress", conclusion=None), "still in_progress"),
+            (lambda: self.gh.add(head=OLD), "no check run from the deploy verifier"),
+            (lambda: self.gh.add(app=ACCESS_APP), "no check run from the deploy verifier"),
+            (lambda: (self.gh.add(), self.gh.add()), "2 check runs exist"),
+        ):
+            with self.subTest(words=words):
+                self.gh.runs = []
+                setup()
+                rc, outputs = self.find()
+                self.assertEqual(rc, 1, self.output)
+                self.assertIn(words, self.output)
+                self.assertEqual(outputs, "")       # nothing for later steps to use
+
+    def test_finding_needs_a_recorded_digest_for_this_release(self):
+        for ext in (f"{NAME}/{R}", f"{NAME}/{R}/sha256:abc", f"{NAME}/{OLD}/{DIGEST}",
+                    f"{NAME}/{R}/{DIGEST}\nverified_digest=sha256:{'f' * 64}", ""):
+            with self.subTest(ext=ext):
+                self.gh.runs = []
+                self.gh.add(external_id=ext)
+                rc, outputs = self.find()
+                self.assertEqual(rc, 1, self.output)
+                self.assertIn("does not record a verified digest", self.output)
+                self.assertEqual(outputs, "")
+
+    def test_finding_refuses_an_unexpected_run_url(self):
+        run = self.gh.add()
+        run["html_url"] = "https://example.com/runs/1"
+        rc, outputs = self.find()
+        self.assertEqual(rc, 1)
+        self.assertIn("unexpected check run URL", self.output)
+        self.assertEqual(outputs, "")
+
+    def test_digest_and_evidence_go_together(self):
+        self.gh.add()
+        self.assertEqual(self.run_gate(digest=""), 2)
+        self.assertIn("give both", self.output)
+        self.assertEqual(self.run_gate(evidence=""), 2)
+        self.assertEqual(self.gh.calls, [])
+
+    def test_given_values_are_also_passed_on(self):
+        self.gh.add()
+        fd, path = tempfile.mkstemp()
+        os.close(fd)
+        self.addCleanup(os.remove, path)
+        self.assertEqual(self.run_gate(github_output=path), 0, self.output)
+        with open(path, encoding="utf-8") as fh:
+            self.assertIn(f"verified_digest={DIGEST}", fh.read())
+
+
 class WorkflowTest(unittest.TestCase):
     def setUp(self):
         with open(os.path.join(REPO, ".github", "workflows", "promote-image.yml"), encoding="utf-8") as fh:
@@ -274,6 +351,29 @@ class WorkflowTest(unittest.TestCase):
         s = self.step("Checkout Platform Repository")
         self.assertEqual(s["with"], {"path": "platform", "persist-credentials": False})
         self.assertRegex(s["uses"], r"^actions/checkout@[0-9a-f]{40}$")
+
+    def test_one_click_inputs_are_optional(self):
+        inputs = self.workflow[True]["workflow_dispatch"]["inputs"] if True in self.workflow \
+            else self.workflow["on"]["workflow_dispatch"]["inputs"]
+        for name in ("verified_digest", "verification_evidence"):
+            self.assertIs(inputs[name]["required"], False)
+            self.assertEqual(inputs[name]["default"], "")
+        self.assertIs(inputs["team"]["required"], True)
+        self.assertIs(inputs["service_name"]["required"], True)
+
+    def test_later_steps_use_only_what_the_gate_checked(self):
+        self.assertEqual(self.step("Require Passing Dev Deploy Check")["id"], "gate")
+        for name in ("Verify and Copy Dev Digest", "Create Promotion Pull Request"):
+            env = self.step(name)["env"]
+            self.assertEqual(env["VERIFIED_DIGEST"], "${{ steps.gate.outputs.verified_digest }}")
+            self.assertEqual(env["VERIFICATION_EVIDENCE"], "${{ steps.gate.outputs.verification_evidence }}")
+
+    def test_clicking_again_reuses_the_open_pr_for_the_same_digest(self):
+        run = self.step("Create Promotion Pull Request")["run"]
+        self.assertIn('"Verified dev digest: ${VERIFIED_DIGEST}"', run)
+        self.assertIn("already open", run)
+        self.assertIn("for another digest is open", run)
+        self.assertNotIn("A promotion PR already exists for this service", run)
 
     def test_only_from_main(self):
         self.assertIn("github.ref == 'refs/heads/main'", self.workflow["jobs"]["promote"]["if"])
