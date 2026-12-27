@@ -43,8 +43,19 @@ cat >"${BIN}/kubectl" <<'EOF'
 echo "kubectl $*" >>"$CALLS"
 case "$*" in
   *"get service traefik"*) [[ "${FAKE_NLB}" == none ]] || echo "${FAKE_NLB}" ;;
-  # FAKE_NO_SQUAD_NAMESPACES=1: a fresh cluster, before bootstrap-argocd.sh
-  *"get namespace "*) [[ "${FAKE_NO_SQUAD_NAMESPACES:-}" != 1 ]] || exit 1 ;;
+  # FAKE_SQUAD_NAMESPACES: all (default, a re-run), none (a fresh cluster,
+  # before bootstrap-argocd.sh), partial (the first one missing), error
+  *"get namespace "*)
+    case "${FAKE_SQUAD_NAMESPACES:-all}" in
+      error) echo "error: the server is currently unable to handle the request" >&2; exit 1 ;;
+      none) ;;
+      *) skip="${FAKE_SQUAD_NAMESPACES:-all}"; shift 4   # --context C get namespace
+         for a in "$@"; do
+           [[ "$a" == -* ]] && break
+           if [[ "$skip" == partial ]]; then skip=; continue; fi
+           echo "namespace/$a"
+         done ;;
+    esac ;;
 esac
 EOF
 cat >"${BIN}/helm" <<'EOF'
@@ -191,12 +202,27 @@ expect "prints the NLB address" output_has "NLB: k8s-traefik-traefik-0123456789.
 
 
 echo "== fresh cluster: squad namespaces not created yet"
-run FAKE_NO_SQUAD_NAMESPACES=1
+run FAKE_SQUAD_NAMESPACES=none
 expect "fresh cluster: exits 0" test "$RC" -eq 0
+expect "fresh cluster: namespaces looked up without failing on missing ones" logged "get namespace accounts-dev .* mobile-prod --ignore-not-found -o name"
 expect "fresh cluster: Traefik RBAC still applied" logged "apply --server-side .*-f .*kubernetes/platform/traefik/rbac.yaml"
 expect "fresh cluster: TLS Secret access left to bootstrap-argocd.sh" bash -c "! grep -q 'tls-secret-access.yaml' '$CALLS'"
 expect "fresh cluster: says who grants it" output_has "squad namespaces not created yet: scripts/bootstrap-argocd.sh grants TLS Secret access"
 expect "fresh cluster: Traefik installed" logged "helm upgrade --install traefik"
+
+echo "== some squad namespaces missing"
+run FAKE_SQUAD_NAMESPACES=partial
+expect "partial: refused" test "$RC" -ne 0
+expect "partial: names the missing namespace" output_has "only 11 of 12 squad namespaces exist (missing: accounts-dev)"
+expect "partial: Traefik not upgraded" not_logged "upgrade --install traefik"
+expect "partial: no RBAC applied" bash -c "! grep -Eq 'traefik/(rbac|tls-secret-access).yaml' '$CALLS'"
+
+echo "== API error reading the squad namespaces"
+run FAKE_SQUAD_NAMESPACES=error
+expect "API error: refused" test "$RC" -ne 0
+expect "API error: says Traefik was not changed" output_has "could not read the squad namespaces; Traefik not changed"
+expect "API error: Traefik not upgraded" not_logged "upgrade --install traefik"
+expect "API error: no RBAC applied" bash -c "! grep -Eq 'traefik/(rbac|tls-secret-access).yaml' '$CALLS'"
 
 echo "== downloads with helm pull when CHART_DIR is not set"
 run CHART_DIR=

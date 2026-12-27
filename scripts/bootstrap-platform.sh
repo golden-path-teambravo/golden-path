@@ -167,16 +167,27 @@ install_release aws-load-balancer-controller \
 # namespaces it watches (kubernetes/platform/traefik/rbac.yaml). Applied before
 # the chart, so a re-run that removes the chart's ClusterRole leaves no gap.
 echo "==> Applying Traefik's RBAC"
+# The squad namespaces are created by scripts/bootstrap-argocd.sh, which then
+# grants TLS Secret access in them. On a re-run they already exist: grant it
+# here too, before the Traefik upgrade removes the chart's cluster-wide Secret
+# access. Stop, before changing anything, on an API error or when only some of
+# them exist, so Traefik never loses access to an active squad's certificates.
+tls_namespaces="$(sed -n 's/^  namespace: //p' "${PLATFORM_DIR}/traefik/tls-secret-access.yaml" | sort -u)"
+tls_total="$(wc -w <<<"$tls_namespaces")"
+# shellcheck disable=SC2086 # one argument per namespace
+tls_found="$(kc get namespace $tls_namespaces --ignore-not-found -o name --request-timeout=60s)" \
+  || fail "could not read the squad namespaces; Traefik not changed"
+tls_count="$(grep -c . <<<"$tls_found" || true)"
+if (( tls_count > 0 && tls_count < tls_total )); then
+  missing="$(for ns in $tls_namespaces; do grep -qx "namespace/${ns}" <<<"$tls_found" || printf '%s ' "$ns"; done)"
+  fail "only ${tls_count} of ${tls_total} squad namespaces exist (missing: ${missing% }); run scripts/bootstrap-argocd.sh first. Traefik not changed"
+fi
 kc apply --server-side --field-manager="$FIELD_MANAGER" --request-timeout=60s \
   -f "${PLATFORM_DIR}/traefik/rbac.yaml" >/dev/null
-# The squad namespaces are created by scripts/bootstrap-argocd.sh, which then
-# applies these Roles. On a re-run they already exist: apply them here too.
-tls_namespaces="$(sed -n 's/^  namespace: //p' "${PLATFORM_DIR}/traefik/tls-secret-access.yaml" | sort -u)"
-# shellcheck disable=SC2086 # one argument per namespace
-if kc get namespace $tls_namespaces --request-timeout=60s >/dev/null 2>&1; then
+if (( tls_count == tls_total )); then
   kc apply --server-side --field-manager="$FIELD_MANAGER" --request-timeout=60s \
     -f "${PLATFORM_DIR}/traefik/tls-secret-access.yaml" >/dev/null
-  echo "    TLS Secret access in $(wc -w <<<"$tls_namespaces") squad namespaces"
+  echo "    TLS Secret access in ${tls_total} squad namespaces"
 else
   echo "    squad namespaces not created yet: scripts/bootstrap-argocd.sh grants TLS Secret access"
 fi
