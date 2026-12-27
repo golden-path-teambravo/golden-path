@@ -105,3 +105,84 @@ run "queue_only_has_no_s3_statements" {
     error_message = "A service without a bucket must get no S3 permissions."
   }
 }
+
+run "secret_only_role" {
+  command = plan
+
+  variables {
+    queue_arns  = []
+    bucket_arns = []
+
+    secret_arns = [
+      "arn:aws:secretsmanager:eu-west-2:111122223333:secret:linkly/apps/growth/orders-api/dev/config-AbCdEf"
+    ]
+  }
+
+  assert {
+    condition = jsonencode(
+      jsondecode(aws_iam_role_policy.this.policy).Statement
+      ) == jsonencode([{
+        Sid    = "ReadOwnSecrets"
+        Effect = "Allow"
+        Action = [
+          "secretsmanager:GetSecretValue",
+          "secretsmanager:DescribeSecret"
+        ]
+        Resource = "arn:aws:secretsmanager:eu-west-2:111122223333:secret:linkly/apps/growth/orders-api/dev/config-AbCdEf"
+    }])
+
+    error_message = "A secret-only role must have read access to its authorised secret only."
+  }
+}
+
+run "reject_other_service_secret" {
+  command = plan
+
+  variables {
+    secret_arns = [
+      "arn:aws:secretsmanager:eu-west-2:111122223333:secret:linkly/apps/growth/campaigns/dev/config-AbCdEf"
+    ]
+  }
+
+  expect_failures = [var.secret_arns]
+}
+
+run "reject_other_environment_secret" {
+  command = plan
+
+  variables {
+    secret_arns = [
+      "arn:aws:secretsmanager:eu-west-2:111122223333:secret:linkly/apps/growth/orders-api/prod/config-AbCdEf"
+    ]
+  }
+
+  expect_failures = [var.secret_arns]
+}
+run "reject_wildcard_secret" {
+  command = plan
+
+  variables {
+    secret_arns = [
+      "arn:aws:secretsmanager:eu-west-2:111122223333:secret:linkly/apps/growth/orders-api/dev/*"
+    ]
+  }
+
+  expect_failures = [var.secret_arns]
+}
+
+run "no_secret_requested" {
+  command = plan
+
+  variables {
+    secret_arns = []
+  }
+
+  assert {
+    condition = !strcontains(
+      aws_iam_role_policy.this.policy,
+      "secretsmanager:"
+    )
+
+    error_message = "Services without requested secrets must not receive Secrets Manager permissions."
+  }
+}

@@ -60,8 +60,13 @@ variable "bucket_arns" {
   default     = []
 
   validation {
-    condition     = length(var.queue_arns) + length(var.bucket_arns) > 0
-    error_message = "Give at least one queue or bucket ARN; a service role with no resources is not needed."
+    condition = (
+      length(var.queue_arns) +
+      length(var.bucket_arns) +
+      length(var.secret_arns)
+    ) > 0
+
+    error_message = "Give at least one queue, bucket or secret ARN."
   }
 }
 
@@ -88,5 +93,37 @@ variable "tags" {
   validation {
     condition     = contains(["dev", "staging", "prod", "shared"], try(var.tags["environment"], ""))
     error_message = "Environment must be dev, staging, prod or shared."
+  }
+}
+
+variable "secret_arns" {
+  description = "Full ARNs of this service's own Secrets Manager secrets"
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition = alltrue([
+      for arn in var.secret_arns :
+      can(regex(
+        "^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[a-z0-9/-]+-[A-Za-z0-9]{6}$",
+        arn
+      ))
+    ])
+    error_message = "Secret ARNs must be complete Secrets Manager ARNs without wildcards."
+  }
+
+  validation {
+    condition = alltrue([
+      for arn in var.secret_arns :
+      try(
+        split(":", arn)[4] == split(":", var.boundary_arn)[4] &&
+        startswith(
+          split(":", arn)[6],
+          "${var.project_name}/apps/${var.tags.team}/${var.service}/${var.environment}/"
+        ),
+        false
+      )
+    ])
+    error_message = "Secret ARNs must belong to this service, environment and AWS account."
   }
 }

@@ -31,7 +31,7 @@ data "aws_iam_policy_document" "trust" {
   }
 }
 
-# Access to this service's own queues and buckets only
+# Access to this service's own queues, buckets and secrets only
 data "aws_iam_policy_document" "access" {
   dynamic "statement" {
     for_each = length(var.queue_arns) > 0 ? [1] : []
@@ -108,6 +108,22 @@ data "aws_iam_policy_document" "access" {
         variable = "s3:prefix"
         values   = ["_linkly-access-test/*"]
       }
+    }
+  }
+
+  dynamic "statement" {
+    for_each = length(var.secret_arns) > 0 ? [1] : []
+
+    content {
+      sid    = "ReadOwnSecrets"
+      effect = "Allow"
+
+      actions = [
+        "secretsmanager:GetSecretValue",
+        "secretsmanager:DescribeSecret"
+      ]
+
+      resources = var.secret_arns
     }
   }
 }

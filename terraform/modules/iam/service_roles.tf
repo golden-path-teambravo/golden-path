@@ -72,6 +72,20 @@ data "aws_iam_policy_document" "service_boundary" {
       "arn:aws:s3:::${var.state_bucket_name}/*"
     ]
   }
+
+  statement {
+    sid    = "ReadServiceSecrets"
+    effect = "Allow"
+
+    actions = [
+      "secretsmanager:GetSecretValue",
+      "secretsmanager:DescribeSecret"
+    ]
+
+    resources = [
+      "arn:aws:secretsmanager:${var.aws_region}:${data.aws_caller_identity.current.account_id}:secret:${var.project_name}/apps/&{aws:PrincipalTag/team}/&{aws:PrincipalTag/service}/&{aws:PrincipalTag/environment}/*"
+    ]
+  }
 }
 
 resource "aws_iam_policy" "service_boundary" {
