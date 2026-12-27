@@ -200,7 +200,10 @@ def job_manifest(name, namespace, service_account, env, script):
                     "securityContext": {"runAsNonRoot": True, "runAsUser": 65534, "runAsGroup": 65534,
                                         "seccompProfile": {"type": "RuntimeDefault"}},
                     "containers": [{
-                        "name": "probe", "image": IMAGE, "command": ["/bin/sh", "-c", script],
+                        "name": "probe", "image": IMAGE,
+                        # Kubernetes expands $(VAR) and turns $$ into $ in a command; doubling every $
+                        # hands the shell the script exactly as written (its $$ temporary file names).
+                        "command": ["/bin/sh", "-c", script.replace("$", "$$")],
                         "env": [{"name": k, "value": v} for k, v in sorted(env.items())] +
                                [{"name": "HOME", "value": "/tmp"}, {"name": "AWS_REGION", "value": REGION},
                                 {"name": "AWS_PAGER", "value": ""}],
