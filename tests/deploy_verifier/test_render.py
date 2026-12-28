@@ -179,8 +179,9 @@ class RenderTest(unittest.TestCase):
         for name in ("access-verifier-jobs", "access-verifier-job-deletes", "access-test-label-reserved"):
             binding = self.one("ValidatingAdmissionPolicyBinding", name)
             self.assertEqual(binding["spec"], {"policyName": name, "validationActions": ["Deny"]})
-        # The exact committed script, as a CEL list literal.
-        probe = worktree(COMMIT, "scripts/access-test/probe.sh")
+        # The exact committed script, as a CEL list literal, with every $ doubled: Kubernetes turns
+        # $$ back into $ when it runs the command, so the shell gets the committed script unchanged.
+        probe = worktree(COMMIT, "scripts/access-test/probe.sh").replace("$", "$$")
         commands = [v["expression"] for v in policy["spec"]["validations"] if "variables.c.command ==" in v["expression"]]
         self.assertEqual(commands, ["has(variables.c.command) && variables.c.command == "
                                     + json.dumps(["/bin/sh", "-c", probe])])
