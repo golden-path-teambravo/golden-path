@@ -1,0 +1,11 @@
+{
+  "github_repository": "golden-path-teambravo@363236741/imad-e2e-demo@1514425611",
+  "team": "integrations",
+  "environments": [
+    "dev",
+    "prod"
+  ],
+  "queue": true,
+  "bucket": true,
+  "request_issue": 163
+}
