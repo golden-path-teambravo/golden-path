@@ -1,0 +1,11 @@
+{
+  "github_repository": "golden-path-teambravo@363236741/eid-flaskr-demo@1519886731",
+  "team": "growth",
+  "environments": [
+    "dev",
+    "prod"
+  ],
+  "queue": false,
+  "bucket": false,
+  "request_issue": 165
+}
