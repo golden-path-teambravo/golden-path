@@ -1,0 +1,11 @@
+{
+  "github_repository": "golden-path-teambravo@363236741/flask-demo-yo@1520019447",
+  "team": "links",
+  "environments": [
+    "dev",
+    "prod"
+  ],
+  "queue": true,
+  "bucket": true,
+  "request_issue": 168
+}
